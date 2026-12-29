@@ -11,7 +11,7 @@ void annotations() {
     run(*result.design, std::make_unique<tx::GrhVerifyPass>());
     auto restored = roundTrip(*result.design); auto& graph = *restored.findGraph("top");
     const auto records = graph.metadata("firrtl.annotations"), external = graph.metadata("firrtl.pendingExternalAnnotations");
-    require(records && std::get<std::vector<std::string>>(*records).size() == 5, "annotation whitelist lost module records");
+    require(records && std::get<std::vector<std::string>>(*records).size() == 6, "annotation whitelist lost module records");
     require(external && std::get<std::vector<std::string>>(*external).size() == 1, "external annotation binding payload lost");
     require(graph.declaredSymbols().size() == 2, "DontTouch targets were not anchored");
     run(restored, std::make_unique<tx::SimplifyPass>());
@@ -30,6 +30,7 @@ void annotations() {
                 "annotation error does not point to its JSON record");
     };
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top","extra":"x"})JSON", "annotation fields");
+    reject(R"JSON({"class":"firrtl.transforms.NoDedupAnnotation","target":"~|top>field"})JSON", "module target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top|other"})JSON", "annotation target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~wrong|top"})JSON", "another circuit");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|missing"})JSON", "unknown module");

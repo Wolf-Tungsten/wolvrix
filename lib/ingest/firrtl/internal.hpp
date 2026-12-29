@@ -46,6 +46,27 @@ struct ModuleWiring {
 };
 void planWiring(const std::shared_ptr<Source>& source);
 void applyWiring(const Source& source, std::size_t module, ModuleBody& body);
+
+struct ChoiceDomain {
+    unsigned width;
+    std::unordered_map<std::string_view, uint64_t> cases;
+};
+using ChoicePorts = std::map<std::string_view, std::string_view>;
+using ChoiceTargets = std::map<std::string_view, std::string_view>;
+struct ChoiceValue {
+    std::string_view domain;
+    std::string_view input;
+    std::string_view literal;
+};
+struct ChoiceInstance {
+    Range range;
+    std::string_view target;
+    std::map<std::string_view, ChoiceValue> bindings;
+    ChoiceValue selector;
+    ChoiceTargets alternatives;
+};
+using ChoicePlan = std::map<std::string_view, ChoiceInstance>;
+void specializeChoices(Source::Impl& source, const std::map<std::string_view, ChoicePlan>& plans);
 }
 
 struct Source::Impl {
@@ -60,6 +81,10 @@ struct Source::Impl {
     std::string_view annotations;
     Arena arena;
     std::vector<Module> modules;
+    std::unordered_map<std::string_view, detail::ChoiceDomain> choiceDomains;
+    std::unordered_map<std::string_view, detail::ChoicePorts> choicePorts;
+    std::unordered_map<std::string_view, detail::ChoiceTargets> choiceTargets;
+    std::map<std::string, std::string_view, std::less<>> choiceOrigins;
     std::unordered_map<std::size_t, detail::ModuleWiring> wiring;
     std::vector<Layer> layers;
     std::vector<TypeAlias> aliases;

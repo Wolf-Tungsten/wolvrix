@@ -185,6 +185,7 @@ AnnotationIndex parseAnnotations(std::string_view text) { return Reader(text).pa
 void validateAnnotations(const Source& source, const AnnotationIndex& result, bool embedded) {
     std::map<std::string, std::vector<std::string>> schemas{
         {"firrtl.transforms.DedupGroupAnnotation", {"class", "target", "group"}},
+        {"firrtl.transforms.NoDedupAnnotation", {"class", "target"}},
         {"firrtl.transforms.DontTouchAnnotation", {"class", "target"}},
         {"firrtl.passes.InlineAnnotation", {"class", "target"}},
         {"chisel3.util.experimental.decode.DecodeTableAnnotation", {"class", "target", "truthTable", "minimizedTable"}},
@@ -214,15 +215,19 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result, bo
         if (record.kind.starts_with("firrtl.transforms.BlackBox") && source.modules()[*module].kind != ModuleKind::External)
             throw Error(record.range, "blackbox source annotation requires an external module");
         const auto component = record.target.find('>');
+        if (record.kind == "firrtl.transforms.NoDedupAnnotation" && record.target.find_first_of(">/") != std::string::npos)
+            throw Error(record.range, "NoDedupAnnotation requires a module target");
         if (component != std::string::npos && (component + 1 == record.target.size() || record.target.find('>', component + 1) != std::string::npos))
             throw Error(record.range, "malformed annotation component target");
     }
 }
-void applyAnnotations(const Source&, const Module& module, const AnnotationIndex& annotations, core::Graph& graph) {
+void applyAnnotations(const Source& source, const Module& module, const AnnotationIndex& annotations, core::Graph& graph) {
     std::vector<std::string> counts, records;
     for (const auto& [kind, count] : annotations.counts) counts.push_back(kind + "=" + std::to_string(count));
     std::vector<const Annotation*> targets;
-    const auto grouped = annotations.byModule.find(std::string(module.name));
+    const auto& origins = Access::get(source).choiceOrigins;
+    const auto origin = origins.find(module.name);
+    const auto grouped = annotations.byModule.find(std::string(origin == origins.end() ? module.name : origin->second));
     if (grouped != annotations.byModule.end()) for (const auto index : grouped->second) {
         const auto& record = annotations.records[index];
         records.emplace_back(record.raw);

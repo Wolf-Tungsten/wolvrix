@@ -878,6 +878,91 @@ void parallelSvPublication(const std::filesystem::path& output) {
                 "parallel SV completion order changed published graph or diagnostic identity");
     }
 }
+void choiceBlackboxes(const std::filesystem::path& output) {
+    const auto fir = output / "choice.fir";
+    std::ofstream(fir) << R"FIR(FIRRTL version 7.0.0
+circuit top:
+  choice_domain Hart width 2:
+    choice_case First = 1
+    choice_case Second = 3
+  extmodule Reader0:
+    input clk: Clock
+    output value: UInt<32>
+    defname = choice_reader
+    parameter site = "first"
+  extmodule Reader1:
+    input clk: Clock
+    output value: UInt<32>
+    defname = choice_reader
+    parameter site = "second"
+  module Tile:
+    input mode: Choice of Hart
+    input clk: Clock
+    output value: UInt<32>
+    paraminstchoice reader mode of Reader0:
+      Second => Reader1
+    connect reader.clk, clk
+    connect value, reader.value
+  public module top:
+    input clk: Clock
+    output first: UInt<32>
+    output second: UInt<32>
+    inst low of Tile
+    inst high of Tile
+    propassign low.mode, choice(Hart, First)
+    propassign high.mode, choice(Hart, Second)
+    connect low.clk, clk
+    connect high.clk, clk
+    connect first, low.value
+    connect second, high.value
+)FIR";
+    const auto implementation = output / "reader.sv";
+    std::ofstream(implementation) << R"SV(import "DPI-C" function int unsigned choice_init();
+import "DPI-C" function void choice_record(input string site, input int unsigned value);
+module choice_reader #(parameter string site = "unset")(input logic clk, output int unsigned value);
+    initial value = choice_init();
+    always @(posedge clk) choice_record(site, value);
+endmodule
+)SV";
+    ingest::IngestRequest request;
+    request.logLevel = wolvrix::lib::core::LogLevel::Off;
+    request.sources = {{ingest::SourceLanguage::Firrtl, fir, "fir"},
+                       {ingest::SourceLanguage::SystemVerilog, implementation, "sv"}};
+    request.tops = {"Tile"};
+    const auto unbound = ingest::readSources(request);
+    require(!unbound.success() && diagnostics(unbound).find("unbound choice inputs") != std::string::npos,
+            "selected an arbitrary specialization as the top");
+    request.tops = {"top"};
+    auto result = ingest::readSources(request);
+    require(result.success(), diagnostics(result));
+    ::wolvrix::lib::core::SessionStore session;
+    pass(*result.design, session, "hier-flatten");
+    generate(*result.design, output / "choice", R"CPP(#include "model/grhsim_top.hpp"
+#include <cassert>
+#include <string_view>
+static unsigned reads, firstWrites, secondWrites;
+extern "C" unsigned choice_init() { return 100 + ++reads; }
+extern "C" void choice_record(const char* site, unsigned value) {
+    assert(value == 101 || value == 102);
+    if (std::string_view(site) == "first") ++firstWrites;
+    else if (std::string_view(site) == "second") ++secondWrites;
+    else assert(false);
+}
+int main() {
+    GrhSIM_top model;
+    model.init();
+    for (unsigned cycle = 0; cycle < 3; ++cycle) {
+        model.clk = 0;
+        model.eval();
+        model.clk = 1;
+        model.eval();
+        assert(reads == 2 && model.first != model.second && model.first + model.second == 203);
+        assert(firstWrites == cycle + 1 && secondWrites == cycle + 1);
+    }
+}
+)CPP");
+}
+
 void test() {
     prefixPreservesSourceStorage();
     hierarchicalReset();
@@ -1219,7 +1304,8 @@ static unsigned calls;
 extern "C" void ingest_capture(std::uint8_t a,std::uint8_t* y){++calls;*y=(a+3)^85;}
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<100;++a){m.clk=0;m.a=a;m.eval();const auto before=calls;m.clk=1;m.eval();assert(calls==before+1);assert(m.y==(((a+3)&255)^85));m.eval();assert(calls==before+1);}}
 )CPP");
-    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi\nrun: hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi\nhierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi:\n\t$(MAKE) -C $@ -f run.mk run\n";
+    choiceBlackboxes(output);
+    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice\nrun: hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice\nhierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice:\n\t$(MAKE) -C $@ -f run.mk run\n";
 }
 }
 int main(int argc, char** argv) {

@@ -15,6 +15,7 @@
 | `logic a = 1;`（声明初始化） | 支持 | 带 Constant 初始化步骤的 `grh.registerDecl` 和对应的 `grh.registerReadPort` |
 | `initial a = 1;`（简单常量） | 支持 | 在 `grh.registerDecl` 上记录 Constant 初始化步骤 |
 | `initial a = $random;` | 支持 | 在 `grh.registerDecl` 上记录 Random 初始化步骤 |
+| `initial a = read_config();`（无参 DPI 导入函数） | 支持无条件、无延时的整值阻塞赋值 | 以 `procKind=initial` 的 DPI 调用在运行时执行一次，返回值驱动目标 |
 | `initial a = b;`（非常量 RHS） | 不支持 one-shot 写语义 | 不生成 `grh.registerWritePort`，该赋值最终被忽略并告警 |
 | `initial $readmemh(...)` / `$readmemb(...)` | 支持 | 在数组 `grh.registerDecl` 上记录 Readmem 步骤，保存文件、进制和可选地址范围 |
 | `initial $display/...` 等系统任务 | 支持（任务级） | 生成 `grh.systemTask`，`procKind="initial"`；通常无 `eventEdge` |
@@ -49,6 +50,7 @@ end
 ### 4.2 语句级回退路径
 
 - 若整块不可求值，退回逐语句 lowering。
+- DPI 调用不能在编译时求值。配置读取黑盒可直接把无参导入函数的返回值赋给单一输出，不支持将这种读取嵌入任意表达式。
 - 对可识别的简单赋值（字面量、`$random`）记录相应的 `InitSpec` 步骤。
 - 其他赋值会先进入 write-intent，但因 `initial` 没有边沿事件，后续 write-back 阶段会跳过，并给出告警：
   - `Skipping sequential write without edge-sensitive timing control; initial/final assignments are ignored`

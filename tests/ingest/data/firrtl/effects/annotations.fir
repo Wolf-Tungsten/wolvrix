@@ -1,6 +1,7 @@
 FIRRTL version 6.0.0
 circuit top :%[[
   {"class":"firrtl.transforms.DedupGroupAnnotation","target":"~|top","group":"top"},
+  {"class":"firrtl.transforms.NoDedupAnnotation","target":"~|top"},
   {"class":"firrtl.transforms.DontTouchAnnotation","target":"~top|top>observed"},
   {"class":"firrtl.transforms.DontTouchAnnotation","target":"~|top>packet.bytes[1]"},
   {"class":"firrtl.passes.InlineAnnotation","target":"~|top"},

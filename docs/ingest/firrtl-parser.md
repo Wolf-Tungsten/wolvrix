@@ -58,6 +58,51 @@ if (indexed.success()) {
 }
 ```
 
+## Choice parameters
+
+The native reader accepts the Chisel choice-parameter extension. A choice
+is a compile-time property, not a hardware port. For example, given modules
+`Slow` and `Fast` each with a single `output y: UInt<1>`:
+
+```firrtl
+  choice_domain Mode width 3:
+    choice_case Normal = 2
+    choice_case Boost = 5
+  module Cell:
+    input mode: Choice of Mode
+    output y: UInt<1>
+    paraminstchoice impl mode of Slow:
+      Boost => Fast
+    connect y, impl.y
+  public module Top:
+    output a: UInt<1>
+    output b: UInt<1>
+    inst left of Cell
+    inst right of Cell
+    propassign left.mode, choice(Mode, Normal)
+    propassign right.mode, choice(Mode, Boost)
+    connect a, left.y
+    connect b, right.y
+```
+
+Here `left.impl` instantiates `Slow` (the fallback after `of`), while
+`right.impl` instantiates `Fast`. Neither a mux nor a runtime parameter is
+generated. Cases are local to a declared domain and have unique unsigned
+encodings fitting the declared width (1–64 bits). An ordinary child needs
+exactly one `propassign` for each choice input. The source can be a literal
+or a same-domain input of the enclosing module, including across multiple
+levels. Both forms also work directly as selectors.
+
+Indexing inspects modules with choice inputs, bindings or selections before
+interface inference. It checks all target signatures, resolves bindings and
+shares a module implementation when its selected children are identical.
+Additional implementations have unique names and retain the original source
+locations. Body parsing exposes ordinary instances with their selected
+targets. An `extmodule` target retains its own parameters and implementation.
+The circuit top must not require a choice argument. Candidates cannot have
+choice inputs or probe ports. This is static elaboration of a closed design,
+not global `option` / `instchoice` selection.
+
 ## Syntax and references
 
 The lexer emits significant newlines, INDENT and DEDENT, suppressing newlines

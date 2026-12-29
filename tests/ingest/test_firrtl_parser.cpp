@@ -18,6 +18,103 @@ void print(const std::vector<in::IngestDiagnostic>& diagnostics) {
 std::string design(std::string_view body) {
     return "FIRRTL version 6.0.0\ncircuit T :\n  module T :\n    input a : UInt<8>\n    output y : UInt<8>\n" + std::string(body);
 }
+void choiceParameters() {
+    const std::string design = R"(FIRRTL version 7.0.0
+circuit Top:
+  choice_domain Mode width 64:
+    choice_case Base = 7
+    choice_case Fast = 18446744073709551615
+  choice_domain Other width 1:
+    choice_case Fast = 0
+  extmodule Slow:
+    output out: UInt<2>
+    parameter VALUE = 1
+  extmodule Quick:
+    output out: UInt<2>
+    parameter VALUE = 2
+  module Leaf:
+    input mode: Choice of Mode
+    output out: UInt<2>
+    paraminstchoice unit mode of Slow: @[leaf.scala 4:2]
+      Fast => Quick
+    connect out, unit.out
+  module Parent:
+    input mode: Choice of Mode
+    inst child of Leaf
+    propassign child.mode, mode
+  public module Top:
+    inst first of Parent
+    inst second of Parent
+    inst third of Parent
+    propassign first.mode, choice(Mode, Base)
+    propassign second.mode, choice(Mode, Fast)
+    propassign third.mode, choice(Mode, Base)
+    paraminstchoice direct choice(Mode, Fast) of Slow:
+      Fast => Quick
+)";
+    const auto indexed = fi::indexText(design, "choice.fir", "choice");
+    if (!indexed.success()) print(indexed.diagnostics);
+    require(indexed.success() && fi::validate(indexed.source).success(), "choice specialization failed");
+    const auto target = [&](std::string_view module, std::string_view instance) {
+        const auto body = fi::parseModule(indexed.source, indexed.source->findModule(module).value());
+        require(body.success(), "specialized body missing");
+        require(body.body->interface.name == module, "specialized interface has original name");
+        for (const auto& statement : body.body->arena.statements) {
+            require(statement.kind != fi::StmtKind::PropAssign, "binding survived elaboration");
+            if (statement.kind == fi::StmtKind::Instance && statement.name == instance)
+                return std::string(statement.target);
+        }
+        throw std::runtime_error("specialized instance missing");
+    };
+    const auto first = target("Top", "first");
+    const auto second = target("Top", "second");
+    require(first != second && first == target("Top", "third"), "binding cache alias or duplication");
+    require(target(target(first, "child"), "unit") == "Slow" &&
+            target(target(second, "child"), "unit") == "Quick" &&
+            target("Top", "direct") == "Quick", "wrong selected instance");
+    require(indexed.source->modules()[*indexed.source->findModule(second)].ports.empty(),
+            "choice input became hardware");
+
+    const auto reject = [&](std::string_view original, std::string_view replacement) {
+        auto text = design;
+        text.replace(text.find(original), original.size(), replacement);
+        const auto invalid = fi::indexText(text, "invalid-choice.fir", "invalid-choice");
+        if (invalid.success() && fi::validate(invalid.source).success())
+            throw std::runtime_error("accepted invalid choice: " + std::string(replacement));
+    };
+    reject("width 64", "width 65");
+    reject("width 64", "width 63");
+    reject("Base = 7", "Base = -1");
+    reject("Base = 7", "Fast = 7");
+    reject("Base = 7", "Base = 18446744073709551615");
+    reject("input mode:", "output mode:");
+    reject("choice(Mode, Fast)", "choice(Other, Fast)");
+    reject("choice(Mode, Fast)", "choice(Mode, Unknown)");
+    reject("choice(Mode, Fast)", "UInt<1>(1)");
+    reject("propassign child.mode, mode", "skip");
+    reject("propassign child.mode, mode", "connect child.mode, mode");
+    reject("propassign child.mode, mode", "propassign child.mode, mode\n    propassign child.mode, mode");
+    reject("Fast => Quick", "Fast => Quick\n      Fast => Slow");
+    reject("Fast => Quick", "Base => Unknown");
+    reject("Fast => Quick", "Missing => Quick");
+    reject("Fast => Quick", "Fast => Parent");
+    reject("output out: UInt<2>", "output out: UInt<3>");
+    reject("public module Top:", "public module Top:\n    input topMode: Choice of Mode");
+    reject("connect out, unit.out", "node illegal = mode");
+    reject("inst second of Parent", "node illegal = first.mode\n    inst second of Parent");
+    reject("input mode: Choice of Mode", "input mode: Choice of Unknown");
+    reject("paraminstchoice unit mode", "paraminstchoice unit choice(Mode, Missing)");
+    reject("Fast => Quick", "Fast => Quick\n      Base => Slow\n      Base => Quick");
+    reject("mode: Choice of Mode", "mode: const Choice of Mode");
+    reject("module Leaf:", "module Leaf:\n    wire illegal: Choice of Mode");
+    reject("output out: UInt<2>", "input out: UInt<2>");
+    reject("Fast => Quick", "");
+    reject("inst child of Leaf", "inst child of Parent");
+    reject("propassign child.mode, mode", "when UInt<1>(1):\n      propassign child.mode, mode");
+    reject("extmodule Slow:", "extmodule Slow enablelayer Check:");
+    reject("extmodule Quick:", "extmodule Quick enablelayer Check:");
+    reject("output out: UInt<2>", "output out: Probe<UInt<2>>");
+}
 void sourceInfoScanning() {
     for (const auto& [line, expected] : std::vector<std::pair<std::string, std::string>>{
              {"    skip ; @[comment.scala 1:1]", ""},
@@ -315,7 +412,7 @@ void byteIndexedModuleBoundaries() {
 }
 }
 int main() {
-    try { sourceInfoScanning(); validFixture(); errors(); propertiesAndInterning(); memoryPortScope(); signaturesAndRequests(); resourceAndLineBoundaries(); byteIndexedModuleBoundaries(); }
+    try { choiceParameters(); sourceInfoScanning(); validFixture(); errors(); propertiesAndInterning(); memoryPortScope(); signaturesAndRequests(); resourceAndLineBoundaries(); byteIndexedModuleBoundaries(); }
     catch (const std::exception& error) { std::cerr << "[firrtl-parser] " << error.what() << '\n'; return 1; }
     return 0;
 }

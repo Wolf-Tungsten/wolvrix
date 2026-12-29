@@ -89,6 +89,7 @@ fields, and wrong field types fail.
 | Class suffix | Additional fields | Treatment |
 | --- | --- | --- |
 | firrtl.transforms.DedupGroupAnnotation | group | Preserve optimization provenance; functional logic remains authoritative. |
+| firrtl.transforms.NoDedupAnnotation | none | Preserve the module record; distinct external implementations remain separate. |
 | firrtl.transforms.DontTouchAnnotation | none | Anchor resolved declarations/fields; array selection anchors its containing array. |
 | firrtl.passes.wiring.SourceAnnotation | pin | Supply one local source per embedded wiring group. |
 | firrtl.passes.wiring.SinkAnnotation | pin | Route the named source to each matching local sink. |

@@ -118,6 +118,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/source.cpp
     lib/ingest/firrtl/lexer.cpp
     lib/ingest/firrtl/parser.cpp
+    lib/ingest/firrtl/choices.cpp
     lib/ingest/firrtl/semantic.cpp
     lib/ingest/firrtl/memory.cpp
     lib/ingest/firrtl/annotations.cpp

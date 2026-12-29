@@ -99,7 +99,8 @@ public:
         : source_(source), arena_(arena), lexer_(source.text(), begin, end, line, indent), diagnostics_(diagnostics) {}
 
     void index(Source::Impl& output, const FirrtlOptions& options, bool byteOnly = true);
-    ModuleBody module();
+    ModuleBody module(const Module& declaration, bool planning = false);
+    ChoicePlan choices;
 
 private:
     const Token& peek() { return lexer_.peek(); }
@@ -121,8 +122,8 @@ private:
     Parameter parameter();
     TypeId type();
     ExprId expression(bool property = false);
-    ExprId reference(bool dynamic = true);
-    ExprId accessors(ExprId id, bool dynamic);
+    ExprId reference(bool dynamic = true, bool propertySink = false);
+    ExprId accessors(ExprId id, bool dynamic, bool propertySink = false);
     ExprId intrinsic();
     ExprId add(Expression expression) {
         if (arena_.expressions.size() >= std::numeric_limits<ExprId>::max()) fail("too many module expressions");
@@ -136,6 +137,12 @@ private:
     }
     void line(Range& range);
     Module header(bool& indented);
+    void choiceDomain(Source::Impl& output);
+    ChoiceValue choiceValue();
+    std::string_view choicePort(std::string_view instance, std::string_view port) const;
+    bool bindChoice(ExprId destination, Range range);
+    void selection(Statement& statement);
+    const Module& candidate(std::string_view name, Range range);
     std::vector<StmtId> statements();
     std::vector<StmtId> suite(Range& range, bool allowEmpty = false);
     StmtId statement();
@@ -154,6 +161,9 @@ private:
     Lexer lexer_;
     std::vector<IngestDiagnostic>& diagnostics_;
     std::string_view module_;
+    ChoicePorts inputs_;
+    std::string activeLayer_;
+    const Module* declaration_ = nullptr;
     std::size_t depth_ = 0;
     bool indexing_ = false;
     std::unordered_set<std::string_view> allNames_;
@@ -287,16 +297,21 @@ ExprId Parser::stringExpression() {
     Expression result; result.kind = ExprKind::String; result.range = token.range; result.literal = token.text;
     return add(std::move(result));
 }
-ExprId Parser::reference(bool dynamic) {
+ExprId Parser::reference(bool dynamic, bool propertySink) {
     Expression result; result.range = peek().range; result.name = name(); result.kind = ExprKind::Reference;
     requireReference(result.name, result.range);
-    return accessors(add(std::move(result)), dynamic);
+    return accessors(add(std::move(result)), dynamic, propertySink);
 }
-ExprId Parser::accessors(ExprId id, bool dynamic) {
+ExprId Parser::accessors(ExprId id, bool dynamic, bool propertySink) {
     while (at(".") || at("[")) {
         Expression access; access.range = arena_.expressions[id].range; access.operands.push_back(id);
-        if (accept(".")) { access.kind = ExprKind::Field; access.name = name(); }
-        else {
+        if (accept(".")) {
+            access.kind = ExprKind::Field; access.name = name();
+            const auto& base = arena_.expressions[id];
+            if (!choices.empty() && base.kind == ExprKind::Reference && (!propertySink || !at(",")) &&
+                !choicePort(base.name, access.name).empty())
+                throw Error(access.range, "choice input is only valid as a propassign destination");
+        } else {
             expect("["); access.kind = ExprKind::Index;
             if (at(TokenKind::Number)) access.operands.push_back(integerExpression());
             else if (dynamic) access.operands.push_back(expression());
@@ -448,8 +463,20 @@ Module Parser::header(bool& indented) {
         while (at("input") || at("output")) {
             Port port; port.range = peek().range;
             port.direction = accept("input") ? LeafDirection::Input : (expect("output"), LeafDirection::Output);
-            port.name = name(); expect(":"); port.type = type(); line(port.range);
+            port.name = name(); expect(":");
             if (!ports.insert(port.name).second) throw Error(port.range, "duplicate port '" + std::string(port.name) + "'");
+            if (!Access::get(source_).choiceDomains.empty() && accept("Choice")) {
+                if (result.kind != ModuleKind::Module || port.direction != LeafDirection::Input)
+                    throw Error(port.range, "Choice is only allowed on internal module inputs");
+                expect("of");
+                const auto domain = name();
+                if (!Access::get(source_).choiceDomains.contains(domain))
+                    throw Error(port.range, "unknown choice domain '" + std::string(domain) + "'");
+                inputs_.emplace(port.name, domain);
+                line(port.range);
+                continue;
+            }
+            port.type = type(); line(port.range);
             result.ports.push_back(port);
         }
         if (result.kind == ModuleKind::External || result.kind == ModuleKind::Intrinsic || result.kind == ModuleKind::ExternalClass) {
@@ -528,6 +555,143 @@ FormalValue Parser::formalValue() {
     return result;
 }
 
+void Parser::choiceDomain(Source::Impl& output) {
+    auto range = take().range;
+    const auto domainName = name();
+    expect("width");
+    const auto width = integer64(number(), true);
+    if (width < 1 || width > 64) throw Error(range, "choice domain width must be 1 through 64");
+    expect(":"); line(range);
+    if (!accept(TokenKind::Indent)) fail("expected choice_case declarations");
+    ChoiceDomain domain{static_cast<unsigned>(width), {}};
+    std::unordered_set<uint64_t> encodings;
+    do {
+        auto location = expect("choice_case").range;
+        const auto label = name();
+        expect("=");
+        const auto token = number();
+        uint64_t encoding = 0;
+        const auto end = token.text.data() + token.text.size();
+        const auto parsed = std::from_chars(token.text.data(), end, encoding);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || (width < 64 && encoding >= (uint64_t{1} << width)))
+            throw Error(token.range, "choice case encoding does not fit domain width");
+        if (!encodings.insert(encoding).second || !domain.cases.emplace(label, encoding).second)
+            throw Error(location, "duplicate choice case name or encoding");
+        line(location);
+    } while (!accept(TokenKind::Dedent));
+    if (!output.choiceDomains.emplace(domainName, std::move(domain)).second)
+        throw Error(range, "duplicate choice domain");
+}
+
+ChoiceValue Parser::choiceValue() {
+    const auto location = peek().range;
+    const auto literal = at("choice");
+    const auto input = name();
+    if (literal && accept("(")) {
+        const auto domain = name();
+        expect(",");
+        const auto label = name();
+        expect(")");
+        const auto& domains = Access::get(source_).choiceDomains;
+        const auto found = domains.find(domain);
+        if (found == domains.end() || !found->second.cases.contains(label))
+            throw Error(location, "unknown choice domain or case");
+        return {domain, {}, label};
+    }
+    const auto found = inputs_.find(input);
+    if (found == inputs_.end()) throw Error(location, "expected a choice literal or module choice input");
+    return {found->second, input, {}};
+}
+
+std::string_view Parser::choicePort(std::string_view instance, std::string_view port) const {
+    const auto found = choices.find(instance);
+    if (found == choices.end() || !found->second.selector.domain.empty()) return {};
+    const auto& ports = Access::get(source_).choicePorts.at(found->second.target);
+    const auto input = ports.find(port);
+    return input == ports.end() ? std::string_view{} : input->second;
+}
+
+bool Parser::bindChoice(ExprId destination, Range range) {
+    const auto& field = arena_.expressions[destination];
+    if (field.kind != ExprKind::Field) return false;
+    const auto& base = arena_.expressions[field.operands.front()];
+    if (base.kind != ExprKind::Reference) return false;
+    const auto domain = choicePort(base.name, field.name);
+    if (domain.empty()) return false;
+    if (!scopes_.back().contains(base.name))
+        throw Error(range, "choice binding must be in the declaring instance scope");
+    expect(",");
+    const auto value = choiceValue();
+    if (value.domain != domain) throw Error(range, "choice binding domain mismatch");
+    if (!choices.at(base.name).bindings.emplace(field.name, value).second)
+        throw Error(range, "duplicate choice binding");
+    return true;
+}
+
+const Module& Parser::candidate(std::string_view target, Range range) {
+    const auto index = source_.findModule(target);
+    if (!index) throw Error(range, "unknown choice target '" + std::string(target) + "'");
+    const auto& module = source_.modules()[*index];
+    if ((module.kind != ModuleKind::Module && module.kind != ModuleKind::External) ||
+        Access::get(source_).choicePorts.contains(target))
+        throw Error(range, "choice target must be a module or extmodule without choice inputs");
+    return module;
+}
+
+void Parser::selection(Statement& statement) {
+    statement.kind = StmtKind::Instance;
+    statement.name = name();
+    declare(statement.name, statement.range);
+    auto& site = choices[statement.name];
+    site.range = statement.range;
+    site.selector = choiceValue();
+    expect("of");
+    site.target = statement.target = name();
+    const auto& fallback = candidate(site.target, site.range);
+    std::unordered_set<TypeId> checked;
+    const auto containsProbe = [&](auto&& self, TypeId id) -> bool {
+        if (!id || !checked.insert(id).second) return false;
+        const auto& type = source_.arena().types[id];
+        if (type.kind == TypeKind::Probe || type.kind == TypeKind::RWProbe) return true;
+        if (type.kind == TypeKind::Alias) {
+            for (const auto& alias : source_.aliases())
+                if (alias.name == type.name) return self(self, alias.type);
+        }
+        if (self(self, type.element)) return true;
+        return std::any_of(type.fields.begin(), type.fields.end(),
+                           [&](const Field& field) { return self(self, field.type); });
+    };
+    for (const auto& port : fallback.ports) {
+        if (containsProbe(containsProbe, port.type))
+            throw Error(site.range, "choice target cannot have probe ports");
+    }
+    for (const auto required : fallback.enabledLayers) {
+        const auto& layers = declaration_->enabledLayers;
+        if (std::find(layers.begin(), layers.end(), required) == layers.end() &&
+            activeLayer_ != required && !activeLayer_.starts_with(std::string(required) + "."))
+            throw Error(site.range, "choice target requires an inactive layer");
+    }
+    expect(":"); line(statement.range);
+    if (!accept(TokenKind::Indent)) fail("expected choice mappings");
+    const auto& domain = Access::get(source_).choiceDomains.at(site.selector.domain);
+    do {
+        auto location = peek().range;
+        const auto label = name();
+        if (!domain.cases.contains(label)) throw Error(location, "unknown choice mapping case");
+        expect("=>");
+        const auto target = name();
+        if (!site.alternatives.emplace(label, target).second) throw Error(location, "duplicate choice mapping");
+        const auto& alternative = candidate(target, location);
+        if (fallback.enabledLayers != alternative.enabledLayers || fallback.knownLayers != alternative.knownLayers ||
+            !std::equal(fallback.ports.begin(), fallback.ports.end(), alternative.ports.begin(), alternative.ports.end(),
+                        [](const Port& left, const Port& right) {
+                            return left.name == right.name && left.direction == right.direction && left.type == right.type;
+                        }))
+            throw Error(location, "choice target interface mismatch");
+        line(location);
+    } while (!accept(TokenKind::Dedent));
+}
+
 void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byteOnly) {
     indexing_ = true;
     const auto start = expect("FIRRTL"); expect("version");
@@ -552,7 +716,9 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
     while (!at(TokenKind::Dedent) && !at(TokenKind::End) && diagnostics_.size() < kMaxErrors) {
         module_ = {};
         try {
-            if (at("layer")) {
+            if (at("choice_domain")) {
+                choiceDomain(output);
+            } else if (at("layer")) {
                 auto declaration = layer();
                 if (!names.insert(declaration.name).second) throw Error(declaration.range, "duplicate circuit declaration");
                 output.layers.push_back(std::move(declaration));
@@ -575,6 +741,7 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
                 bool indented = false;
                 Module declaration;
                 std::optional<ModuleBytes> bytes;
+                inputs_.clear();
                 if (byteOnly) {
                     const auto start = peek().range;
                     bytes = moduleBytes(source_.text(), start);
@@ -582,8 +749,10 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
                         bytes->interfaceEnd, start.line, start.column - 1);
                     interfaceParser.indexing_ = true;
                     declaration = interfaceParser.header(indented);
+                    inputs_ = std::move(interfaceParser.inputs_);
                 } else declaration = header(indented);
                 module_ = declaration.name;
+                if (!inputs_.empty()) output.choicePorts.emplace(module_, std::move(inputs_));
                 if (!names.insert(declaration.name).second) throw Error(declaration.range, "duplicate circuit declaration");
                 if (bytes) declaration.range.end = bytes->end;
                 else if (indented) {
@@ -632,10 +801,14 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
     for (const auto& declaration : output.modules) for (const auto& port : declaration.ports) checkType(port.type, port.range, 0);
 }
 
-ModuleBody Parser::module() {
+ModuleBody Parser::module(const Module& declaration, bool planning) {
+    declaration_ = &declaration;
     ModuleBody result;
     bool indented = false; result.interface = header(indented);
+    result.interface.name = declaration.name;
+    result.interface.implementation = declaration.implementation;
     scopes_.emplace_back();
+    for (const auto& input : inputs_) allNames_.insert(input.first);
     for (const auto& port : result.interface.ports) declare(port.name, port.range);
     if (indented) {
         if (result.interface.kind == ModuleKind::Module || result.interface.kind == ModuleKind::Class)
@@ -644,6 +817,22 @@ ModuleBody Parser::module() {
         if (!accept(TokenKind::Dedent)) fail("truncated module body");
     }
     if (!at(TokenKind::End)) fail("unexpected content after module body");
+    const auto& impl = Access::get(source_);
+    for (const auto& [instance, site] : choices) {
+        if (!site.selector.domain.empty()) continue;
+        for (const auto& [port, domain] : impl.choicePorts.at(site.target))
+            if (!site.bindings.contains(port))
+                throw Error(site.range, "missing choice binding for " + std::string(instance) + "." + std::string(port));
+    }
+    if (const auto targets = impl.choiceTargets.find(declaration.name); targets != impl.choiceTargets.end()) {
+        for (auto& statement : arena_.statements) {
+            if (statement.kind != StmtKind::Instance) continue;
+            const auto target = targets->second.find(statement.name);
+            if (target != targets->second.end()) statement.target = target->second;
+        }
+    } else if (!choices.empty() && !planning) {
+        throw Error(choices.begin()->second.range, "unresolved choice instance");
+    }
     return result;
 }
 
@@ -711,6 +900,9 @@ StmtId Parser::statement() {
     } else if (word.text == "node") {
         result.kind = StmtKind::Node; result.name = name(); expect("="); result.operands.push_back(expression());
         declare(result.name, result.range);
+    } else if (word.text == "paraminstchoice") {
+        selection(result);
+        return add(std::move(result));
     } else if (word.text == "inst" || word.text == "object") {
         result.kind = word.text == "inst" ? StmtKind::Instance : StmtKind::Object;
         result.name = name(); expect("of"); result.target = name();
@@ -720,10 +912,23 @@ StmtId Parser::statement() {
         const bool isClass = kind == ModuleKind::Class || kind == ModuleKind::ExternalClass;
         if (isClass != (result.kind == StmtKind::Object)) throw Error(result.range, "instance/object target has the wrong declaration kind");
         declare(result.name, result.range);
+        if (Access::get(source_).choicePorts.contains(result.target)) {
+            auto& site = choices[result.name];
+            site.range = result.range;
+            site.target = result.target;
+        }
     } else if (word.text == "connect" || word.text == "invalidate" || word.text == "define" || word.text == "propassign") {
         result.kind = word.text == "connect" ? StmtKind::Connect : word.text == "invalidate" ? StmtKind::Invalidate :
                       word.text == "define" ? StmtKind::Define : StmtKind::PropAssign;
-        result.operands.push_back(reference(word.text == "connect" || word.text == "invalidate"));
+        const auto begin = arena_.expressions.size();
+        const auto destination = reference(word.text == "connect" || word.text == "invalidate", result.kind == StmtKind::PropAssign);
+        if (result.kind == StmtKind::PropAssign && !choices.empty() && bindChoice(destination, result.range)) {
+            line(result.range);
+            arena_.expressions.resize(begin);
+            result.kind = StmtKind::Skip;
+            return add(std::move(result));
+        }
+        result.operands.push_back(destination);
         if (word.text != "invalidate") {
             expect(word.text == "define" ? "=" : ",");
             if (word.text == "define" && !at("probe") && !at("rwprobe")) result.operands.push_back(reference(false));
@@ -740,7 +945,12 @@ StmtId Parser::statement() {
         }
         return add(std::move(result));
     } else if (word.text == "layerblock") {
-        result.kind = StmtKind::LayerBlock; result.target = path(); expect(":"); result.body = suite(result.range, true);
+        result.kind = StmtKind::LayerBlock; result.target = path(); expect(":");
+        const auto previous = activeLayer_;
+        if (!activeLayer_.empty()) activeLayer_ += ".";
+        activeLayer_ += result.target;
+        result.body = suite(result.range, true);
+        activeLayer_ = previous;
         return add(std::move(result));
     } else if (word.text == "match") {
         result.kind = StmtKind::Match; result.operands.push_back(expression()); expect(":"); line(result.range);
@@ -862,12 +1072,31 @@ IndexResult index(std::unique_ptr<Source::Impl> impl, const FirrtlOptions& optio
         // that diagnostic selection/order without rescanning valid inputs.
         output.version = {}; output.circuit = {}; output.annotations = {};
         output.modules.clear(); output.layers.clear(); output.aliases.clear(); output.formals.clear();
+        output.choiceDomains.clear(); output.choicePorts.clear();
         output.moduleNames.clear(); output.arena = Arena{};
         result.diagnostics.clear();
         run(false);
     }
     if (result.diagnostics.empty()) {
-        try { planWiring(source); }
+        try {
+            if (!output.choiceDomains.empty()) {
+                std::map<std::string_view, ChoicePlan> plans;
+                for (const auto& module : output.modules) {
+                    if (module.kind != ModuleKind::Module) continue;
+                    const auto text = output.text.substr(module.range.begin, module.range.end - module.range.begin);
+                    if (!output.choicePorts.contains(module.name) && text.find("propassign") == text.npos &&
+                        text.find("paraminstchoice") == text.npos) continue;
+                    Arena arena;
+                    Parser parser(*source, arena, result.diagnostics, module.range.begin - module.indentation,
+                                  module.range.end, module.range.line, module.indentation);
+                    parser.module(module, true);
+                    if (!result.diagnostics.empty()) return result;
+                    plans.emplace(module.name, std::move(parser.choices));
+                }
+                specializeChoices(output, plans);
+            }
+            planWiring(source);
+        }
         catch (const Error& error) { result.diagnostics.push_back(diagnostic(*source, error)); }
     }
     if (result.diagnostics.empty()) result.source = std::move(source);
@@ -901,7 +1130,7 @@ detail::SharedModuleResult detail::parseSharedModule(std::shared_ptr<const Sourc
         detail::Parser parser(*result.source, body.arena, result.diagnostics,
             declaration.range.begin - declaration.indentation, declaration.range.end,
             declaration.range.line, declaration.indentation);
-        auto parsed = parser.module();
+        auto parsed = parser.module(declaration);
         body.interface = std::move(parsed.interface); body.statements = std::move(parsed.statements);
         applyWiring(*result.source, module, body);
         result.sharedBody = std::make_shared<const ModuleBody>(std::move(body));

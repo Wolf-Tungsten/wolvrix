@@ -2600,6 +2600,7 @@ struct StmtLowererState {
     std::vector<LoopFlowContext> loopFlowStack;
     std::optional<std::string> loopControlFailure;
     EventContext eventContext;
+    const slang::ast::CallExpression* initialDpiRead = nullptr;
     std::string_view coverageOptions;
 
     bool covers(std::string_view kind) const
@@ -4746,6 +4747,7 @@ struct StmtLowererState {
             return;
         }
 
+        const slang::ast::CallExpression* initialCall = nullptr;
         // Try to record memory/register initialization in initial block
         // If handled, don't create write intent (init values are attributes, not writes)
         if (eventContext.procKind == ProcKind::Initial)
@@ -4757,6 +4759,19 @@ struct StmtLowererState {
             if (tryRecordRegisterInit(expr, targets))
             {
                 return;
+            }
+            const auto* call = expr.right().unwrapImplicitConversions().as_if<slang::ast::CallExpression>();
+            if (call && isImportedCall(*call))
+            {
+                if (!call->arguments().empty() || eventContext.hasTiming || expr.isNonBlocking() || expr.op ||
+                    currentPathGuard() != kInvalidPlanIndex || currentFlowGuard() != kInvalidPlanIndex ||
+                    targets.size() != 1 || composite.isComposite || !targets.front().slices.empty() ||
+                    targets.front().isXmr)
+                {
+                    reportUnsupported(expr, "Expected a direct, untimed initial DPI read");
+                    return;
+                }
+                initialCall = call;
             }
         }
 
@@ -4846,7 +4861,9 @@ struct StmtLowererState {
             }
             else
             {
+                initialDpiRead = initialCall;
                 value = lowerExpression(expr.right());
+                initialDpiRead = nullptr;
             }
         }
         if (value == kInvalidPlanIndex)
@@ -4930,7 +4947,7 @@ struct StmtLowererState {
             intent.slices = std::move(targets.front().slices);
             intent.value = value;
             intent.guard = guard;
-            intent.domain = domain;
+            intent.domain = initialCall ? ControlDomain::Combinational : domain;
             intent.isNonBlocking = expr.isNonBlocking();
             intent.isXmr = targets.front().isXmr;
             intent.xmrPath = std::move(targets.front().xmrPath);
@@ -5631,7 +5648,7 @@ private:
                             bool useReturn,
                             const slang::ast::Expression* cacheKey)
     {
-        if (!ensureDpiContext(call.sourceRange.start()))
+        if (initialDpiRead != &call && !ensureDpiContext(call.sourceRange.start()))
         {
             return kInvalidPlanIndex;
         }
@@ -6068,6 +6085,12 @@ private:
             }
         }
         return false;
+    }
+
+    static bool isImportedCall(const slang::ast::CallExpression& call)
+    {
+        const auto* function = std::get_if<const slang::ast::SubroutineSymbol*>(&call.subroutine);
+        return function && *function && (*function)->flags.has(slang::ast::MethodFlags::DPIImport);
     }
 
     bool ensureDpiContext(slang::SourceLocation location)
@@ -11130,9 +11153,14 @@ private:
             return addNode(nullptr, std::move(concatNode));
         };
 
-        auto paramLiteral = [](const slang::ast::ParameterSymbol& param)
+        auto paramLiteral = [](const slang::ast::ParameterSymbol& param, ExprNode& node)
             -> std::optional<std::string> {
             slang::ConstantValue value = param.getValue();
+            if (value.isString())
+            {
+                node.valueType = wolvrix::lib::core::ValueType::String;
+                return value.str();
+            }
             if (value.bad())
             {
                 return std::nullopt;
@@ -11239,7 +11267,7 @@ private:
             if (const auto* param =
                     named->symbol.as_if<slang::ast::ParameterSymbol>())
             {
-                if (auto literal = paramLiteral(*param))
+                if (auto literal = paramLiteral(*param, node))
                 {
                     node.kind = ExprNodeKind::Constant;
                     node.literal = *literal;
@@ -11285,7 +11313,7 @@ private:
             if (const auto* param =
                     hier->symbol.as_if<slang::ast::ParameterSymbol>())
             {
-                if (auto literal = paramLiteral(*param))
+                if (auto literal = paramLiteral(*param, node))
                 {
                     node.kind = ExprNodeKind::Constant;
                     node.literal = *literal;
@@ -13140,6 +13168,7 @@ public:
             void handle(const slang::ast::CallExpression& expr)
             {
                 hasTaskCall |= expr.type->isVoid();
+                hasTaskCall |= isImportedCall(expr);
                 visitDefault(expr);
             }
 

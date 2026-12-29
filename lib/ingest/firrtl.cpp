@@ -186,6 +186,13 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
         auto indexed = firrtl::indexFile(path, unit, request.firrtl);
         result.diagnostics.insert(result.diagnostics.end(), indexed.diagnostics.begin(), indexed.diagnostics.end());
         if (!indexed.success()) continue;
+        const auto& implementation = firrtl::detail::Access::get(*indexed.source);
+        for (const auto& top : request.tops) {
+            if (!implementation.choicePorts.contains(top)) continue;
+            const auto& declaration = implementation.modules.at(implementation.moduleNames.at(top));
+            result.diagnostics.push_back({IngestSeverity::Error, "selected top requires unbound choice inputs",
+                                          top, "ingest-firrtl", top, indexed.source->position(declaration.range)});
+        }
         result.sourceOwners.push_back(indexed.source);
         // Parse each body once during the production interface scan.  The
         // former call to validate() parsed every module only to discard its

@@ -790,7 +790,7 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `-gen-progsynth-p10-arr-bypass`、`-gen-progsynth-p10-bitint-extract`、`-gen-progsynth-p10-dotor-table` | 默认开，控制数组旁路、任意位宽整数提取与按位或查表。 |
 | `-gen-progsynth-p10-sat2-bank`、`-gen-progsynth-p10-shared-unswitch` | 默认开，控制两位饱和计数器组与共享条件外提。 |
 | `-gen-progsynth-p11-multi-chg`、`-gen-progsynth-p11-wide-vec-pub` | 默认开，控制多值变化检测与宽向量发布。 |
-| `-gen-progsynth-p12-bitint-byte-pub`、`-gen-progsynth-p12-bulk-fuse` | 默认开，控制任意位宽整数按字节发布和批量融合。 |
+| `-gen-progsynth-p12-bitint-byte-pub`、`-gen-progsynth-p12-bulk-fuse` | 默认开，控制任意位宽整数按字节发布和批量融合。P9/P12 的字节相等比较、判零和选择条件必须能证明输入可无损表示为字节（字节池、显式字节转换或 0–255 的常量）；结果为字节不代表输入也是字节。例如 `0x79de == 0x29de` 必须保留高位，结果为 0。 |
 | `-gen-progsynth-p13-cam`、`-gen-progsynth-p13-frame-dotor`、`-gen-progsynth-p13-pack72`、`-gen-progsynth-p13-unpack` | 默认开，控制内容寻址匹配、帧内按位或、72 位打包和解包。帧内门控归约先按原宽度判断选择值是否非零，再转为字节；仅连续单字节元素可直接整段复制。 |
 | **生成期：发布与提交** | 生成模型时读取。修改后需要重新生成，不是仿真进程参数。 |
 | `-gen-guard-shared-stores` | 多组且未用分层 State-Cut 时默认 1，其余 0。0 关闭，1 为符合条件的共享写入增加值变化检查，≥ 2 扩展到更多存储块。 |

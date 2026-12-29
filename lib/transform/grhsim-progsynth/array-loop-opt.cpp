@@ -2844,7 +2844,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                     if (p13_detail::runP13NodePasses(sub, stats, uid)) subTouched = true;
                     if (p9_detail::runP9Passes(sub, stats, uid, true, bytePools)) subTouched = true;
                     if (p11_detail::runP11Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
-                    if (p12_detail::runP12Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
+                    if (p12_detail::runP12Passes(sub, stats, uid, true, bytePools)) subTouched = true;
                     if (p8_detail::runAffinePredicateVecPass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runShiftFreePredicatePass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runSparseStructuredWritePass(sub, stats, uid)) subTouched = true;
@@ -2907,7 +2907,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                         if (p9_detail::runSparseWriteBankPass(arm, stats, uid)) c = true;
                         if (p10_detail::runP10Passes(arm, stats, uid)) c = true;
                         if (p11_detail::runWideVectorPublishPass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
-                        if (p12_detail::runBulkFusePass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
+                        if (p12_detail::runBulkFusePass(arm, stats, uid, false, bytePools)) c = true;
                         if (p12_detail::runBitIntBytePublishPass(arm, stats, uid)) c = true;
                         if (p8_detail::runAffinePredicateVecPass(arm, stats, uid)) c = true;
                         if (p8_detail::runShiftFreePredicatePass(arm, stats, uid)) c = true;
@@ -2927,7 +2927,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         // Phase-11 Wave 11: Branch-Free Multi-Byte (u16/u32/u64) AVX2 Vector Publish!
         if (p11_detail::runP11Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
         // Phase-12 Wave 12: Fused `grh_bulk_values` AVX2 Compute-and-Publish + Strided BitInt Byte Publish!
-        if (p12_detail::runP12Passes(fn.statements, stats, uid, /*isSharedHelper=*/false)) touched = true;
+        if (p12_detail::runP12Passes(fn.statements, stats, uid, false, bytePools)) touched = true;
         if (runMemcpyLoopPass(fn.statements, stats)) touched = true;
         if (runWideBitPackPass(fn.statements, stats)) touched = true;
         if (runArrayRevCopyPass(fn.statements, stats)) touched = true;

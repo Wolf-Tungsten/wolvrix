@@ -1,3 +1,4 @@
+#include "core/generation_options.hpp"
 #include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
@@ -2275,7 +2276,7 @@ void testP9WaveTransformsEndToEnd() {
         for (int i = 0; i < 19; ++i) {
             fnPub.statements.emplace_back(
                 "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_0[" +
-                std::to_string(80 + i) + "]) == static_cast<std::uint32_t>(grh_key_s)));\n"
+                std::to_string(80 + i) + "]) == static_cast<std::uint32_t>(static_cast<std::uint8_t>(grh_key_s))));\n"
                 "grh_chg_1 |= static_cast<std::uint8_t>(next != grh_storage_11[" + std::to_string(i) + "]);\n"
                 "grh_storage_11[" + std::to_string(i) + "] = next;\n}");
         }
@@ -2536,6 +2537,11 @@ void testP9WaveTransformsEndToEnd() {
     PS_CHECK(compareRuns({"grh_storage_2", "grh_storage_10"}) == 0);
     PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_10"}) == 0);
     PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_2"}) == 0);
+    for (auto& statement : compare.statements) {
+        const std::string key = "grh_storage_2[50]";
+        statement.code.replace(statement.code.find(key), key.size(), "grh_req");
+    }
+    PS_CHECK(compareRuns({"grh_storage_0", "grh_storage_10"}) == 0);
 
     PS_CHECK(stats.p9VecPubRuns == 9 && stats.p9VecPubElems == 48 + 19 + 24 + 35 + 16 * 5); // 2 negative runs rejected!
     PS_CHECK(stats.p82ContigDotOrs == 1 && stats.p82DotOrTerms == 19);
@@ -3523,7 +3529,7 @@ void testP12WaveTransformsEndToEnd() {
 
     const std::string origP12 = joinFn(fnP12);
     std::vector<emit::ModelFunction> fns{fnP12};
-    const auto stats = progsynth::optimizeNodeFunctions(fns);
+    const auto stats = progsynth::optimizeNodeFunctions(fns, {"grh_shadow_0"});
 
     // Expect: 5 P12E-1 bulkFuse runs (35+32+40+19+16 = 142 elems; case 5 falls back to FillOnly preserving memcmp/memcpy!),
     //         2 P12E-2 biBytePub runs (40+36 = 76 elems)!
@@ -3663,9 +3669,100 @@ int main() {
     PS_CHECK(dis.find("%ymm") != std::string::npos);
 }
 
+emit::ModelFunction bulkPredicates(const std::string& prefix, const std::string& suffix) {
+    emit::ModelFunction match;
+    match.name = "compute_node_60001";
+    match.statements.emplace_back("std::uint8_t grh_bulk_values[16];");
+    for (unsigned lane = 0; lane < 16; ++lane) {
+        const auto index = std::to_string(lane);
+        match.statements.emplace_back("grh_bulk_values[" + index + "] = static_cast<std::uint8_t>((" +
+                                      prefix + "grh_storage_2[" + index + "]" + suffix + "));");
+    }
+    match.statements.emplace_back(
+        "grh_changed |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_10[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+    match.statements.emplace_back("std::memcpy(&grh_storage_10[0], grh_bulk_values, sizeof(grh_bulk_values));");
+    return match;
+}
+
+void testBulkRegionMatches() {
+    const auto equality = [](const std::string& key) {
+        return bulkPredicates("static_cast<std::uint32_t>(" + key + ") == static_cast<std::uint32_t>(", ")");
+    };
+    const auto fused = [](const emit::ModelFunction& candidate, bool byteTags) {
+        std::unordered_set<std::string> pools{"grh_storage_10", "grh_storage_1"};
+        if (byteTags) pools.insert("grh_storage_2");
+        std::vector<emit::ModelFunction> functions{candidate};
+        return progsynth::optimizeNodeFunctions(functions, pools).p12BulkFuseRuns == 1;
+    };
+    const auto match = equality("grh_req");
+    PS_CHECK(!fused(match, true));
+    PS_CHECK(!fused(equality("grh_storage_1[0]"), false));
+    PS_CHECK(fused(equality("grh_storage_1[0]"), true));
+    PS_CHECK(fused(equality("static_cast<std::uint8_t>(grh_req)"), true));
+    PS_CHECK(fused(equality("0xffULL"), true));
+    PS_CHECK(!fused(equality("0x100ULL"), true));
+    for (const auto& candidate : {bulkPredicates("", " != 0"), bulkPredicates("", " == 0"),
+                                  bulkPredicates("static_cast<std::uint32_t>(", ") != static_cast<std::uint32_t>(0x0ULL)"),
+                                  bulkPredicates("__builtin_unpredictable((", " != 0)) ? 1U : 0U")}) {
+        PS_CHECK(!fused(candidate, false));
+        PS_CHECK(fused(candidate, true));
+    }
+
+    std::string source = R"(#include <cstdint>
+#include <cstdio>
+#include <cstring>
+)";
+    for (const bool enabled : {false, true}) {
+        wolvrix::lib::core::GenerationOptions options;
+        std::string error;
+        if (!enabled) PS_CHECK(options.parse("-gen-progsynth-p12-bulk-fuse=0", error));
+        wolvrix::lib::core::GenerationScope scope(&options);
+        std::vector<emit::ModelFunction> functions{match};
+        progsynth::optimizeNodeFunctions(functions, {"grh_storage_10"});
+        source += enabled ? "unsigned optimized" : "unsigned baseline";
+        source += R"((std::uint16_t grh_req, const std::uint16_t* grh_storage_2) {
+    std::uint8_t grh_storage_10[16]{};
+    std::uint8_t grh_changed = 0;
+)";
+        for (const auto& statement : functions.front().statements) source += statement.code + "\n";
+        source += R"(
+    unsigned mask = 0;
+    for (unsigned lane = 0; lane < 16; ++lane) mask |= grh_storage_10[lane] << lane;
+    return grh_changed ? mask : 0;
+}
+)";
+    }
+    source += R"(
+int main() {
+    const std::uint16_t tags[][16] = {
+        {0x7d80, 0x79db, 0x79e3, 0x7e3a, 0x79df, 0x79e1, 0x79e2, 0x29de,
+         0x79de, 0x79d9, 0x7db6, 0x7d81, 0x79dd, 0x79e0, 0x79dc, 0x7e3b},
+        {0x1375, 0x1dce, 0x3fc4, 0x1eaa, 0x695f, 0x1ea7, 0x1e72, 0x3b5a,
+         0x1eab, 0x4672, 0x2afc, 0x1eac, 0x3b5d, 0x136f, 0x6988, 0x5761}
+    };
+    const std::uint16_t requests[] = {0x79de, 0x1e72};
+    const unsigned expected[] = {0x0100, 0x0040};
+    bool failed = false;
+    for (unsigned index = 0; index < 2; ++index) {
+        const unsigned original = baseline(requests[index], tags[index]);
+        const unsigned result = optimized(requests[index], tags[index]);
+        std::fprintf(stderr, "request=%04x baseline=%04x optimized=%04x\n", requests[index], original, result);
+        failed |= original != expected[index] || result != expected[index];
+    }
+    return failed;
+}
+)";
+    const auto testCpp = tmpDir / "bulk_region.cpp";
+    const auto binary = tmpDir / "bulk_region";
+    writeText(testCpp, source);
+    const auto command = cxx + " -std=c++20 -O3 " + testCpp.string() + " -o " + binary.string() + " && " + binary.string();
+    PS_CHECK(std::system(command.c_str()) == 0);
+}
+
 } // namespace
 
 int main() {
+    testBulkRegionMatches();
     testSharedHistogramU8Enable();
     testArrayLoopOptEndToEnd();
     testNegativeSoundness();

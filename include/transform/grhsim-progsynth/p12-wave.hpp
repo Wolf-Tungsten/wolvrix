@@ -171,7 +171,8 @@ inline bool isVecBulkMode(BulkOpPlan::Mode m) noexcept {
 inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                             ArrayLoopOptStats& stats,
                             std::size_t& uid,
-                            bool isSharedHelper) {
+                            bool isSharedHelper,
+                            const std::unordered_set<std::string>& bytePools = {}) {
     if (!core::generationFlag("progsynth-p12-bulk-fuse", true)) return false;
     if (stmts.size() < 9) return false;
 
@@ -285,6 +286,12 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         lane.stmtIdx = idx;
         lane.laneIdx = expectedLane;
 
+        auto parsePredicateOperand = [&](std::string_view token) {
+            auto operand = parseOp(token, idx, blockUses);
+            if (!p9_detail::isBytePredicateOperand(token, operand, bytePools)) return ByteOperand{};
+            return operand;
+        };
+
         // 1. Binary ops: `static_cast<std::uint32_t>(A) OP static_cast<std::uint32_t>(B)`
         constexpr std::string_view kU32 = "static_cast<std::uint32_t>(";
         if (rhsRaw.starts_with(kU32) && rhsRaw.ends_with(")")) {
@@ -300,9 +307,11 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 if (m == std::string_view::npos) continue;
                 auto aTok = trimSv(rhsRaw.substr(kU32.size(), m - kU32.size()));
                 auto bTok = trimSv(rhsRaw.substr(m + bp.mid.size(), rhsRaw.size() - m - bp.mid.size() - 1));
-                // Check `a != 0` / `a == 0` written as `static_cast<u32>(a) == static_cast<u32>(0x0ULL)`
                 auto opA = parseOp(aTok, idx, blockUses);
                 auto opB = parseOp(bTok, idx, blockUses);
+                if (bp.op == BulkLane::Op::EqByte &&
+                    (!p9_detail::isBytePredicateOperand(aTok, opA, bytePools) ||
+                     !p9_detail::isBytePredicateOperand(bTok, opB, bytePools))) return std::nullopt;
                 if (opA.kind != ByteOperand::Kind::None && opB.kind != ByteOperand::Kind::None) {
                     lane.op = bp.op;
                     lane.a = std::move(opA);
@@ -316,7 +325,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 auto bTok = trimSv(rhsRaw.substr(m + kNeMid.size(), rhsRaw.size() - m - kNeMid.size() - 1));
                 auto bLit = parseUintLit(bTok);
                 if (bLit && *bLit == 0ULL) {
-                    auto opA = parseOp(aTok, idx, blockUses);
+                    auto opA = parsePredicateOperand(aTok);
                     if (opA.kind != ByteOperand::Kind::None) {
                         lane.op = BulkLane::Op::NeZero;
                         lane.a = std::move(opA);
@@ -336,7 +345,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 const auto rest = rhsRaw.substr(qm + kMuxMid.size());
                 const auto col = rest.find(" : ");
                 if (col != std::string_view::npos) {
-                    auto opC = parseOp(selTok, idx, blockUses);
+                    auto opC = parsePredicateOperand(selTok);
                     auto opT = parseOp(trimSv(rest.substr(0, col)), idx, blockUses);
                     auto opF = parseOp(trimSv(rest.substr(col + 3)), idx, blockUses);
                     if (opC.kind != ByteOperand::Kind::None &&
@@ -384,7 +393,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
 
         // 4. NeZero / EqZero: `<x> != 0` / `<x> == 0`
         if (rhsRaw.ends_with(" != 0")) {
-            auto opA = parseOp(trimSv(rhsRaw.substr(0, rhsRaw.size() - 5)), idx, blockUses);
+            auto opA = parsePredicateOperand(trimSv(rhsRaw.substr(0, rhsRaw.size() - 5)));
             if (opA.kind != ByteOperand::Kind::None) {
                 lane.op = BulkLane::Op::NeZero;
                 lane.a = std::move(opA);
@@ -393,7 +402,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         }
         if (rhsRaw.ends_with(" == 0") || rhsRaw.ends_with(" == 0x0ULL")) {
             const std::size_t cut = rhsRaw.ends_with(" == 0") ? 5U : 10U;
-            auto opA = parseOp(trimSv(rhsRaw.substr(0, rhsRaw.size() - cut)), idx, blockUses);
+            auto opA = parsePredicateOperand(trimSv(rhsRaw.substr(0, rhsRaw.size() - cut)));
             if (opA.kind != ByteOperand::Kind::None) {
                 lane.op = BulkLane::Op::EqZero;
                 lane.a = std::move(opA);
@@ -1327,7 +1336,8 @@ inline bool runBitIntBytePublishPass(std::vector<emit::ModelStatement>& stmts,
 inline bool runP12Passes(std::vector<emit::ModelStatement>& stmts,
                          ArrayLoopOptStats& stats,
                          std::size_t& uid,
-                         bool isSharedHelper) {
+                         bool isSharedHelper,
+                         const std::unordered_set<std::string>& bytePools) {
     bool hasBundled = false;
     if (!isSharedHelper) {
         for (const auto& st : stmts) {
@@ -1339,7 +1349,7 @@ inline bool runP12Passes(std::vector<emit::ModelStatement>& stmts,
     }
     if (!hasBundled) {
         bool c = false;
-        if (runBulkFusePass(stmts, stats, uid, isSharedHelper)) c = true;
+        if (runBulkFusePass(stmts, stats, uid, isSharedHelper, bytePools)) c = true;
         if (runBitIntBytePublishPass(stmts, stats, uid)) c = true;
         return c;
     }
@@ -1359,7 +1369,7 @@ inline bool runP12Passes(std::vector<emit::ModelStatement>& stmts,
         flat.push_back(st);
     }
     bool c = false;
-    if (runBulkFusePass(flat, stats, uid, isSharedHelper)) c = true;
+    if (runBulkFusePass(flat, stats, uid, isSharedHelper, bytePools)) c = true;
     if (runBitIntBytePublishPass(flat, stats, uid)) c = true;
     if (!c) return false;
     stmts = std::move(flat);

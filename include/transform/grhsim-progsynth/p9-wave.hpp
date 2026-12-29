@@ -104,6 +104,32 @@ struct ByteOperand {
     bool isScalar() const noexcept { return kind == Kind::ScalarIdent || kind == Kind::ConstByte; }
 };
 
+inline bool isByteRef(const AffineByteRef& ref, const std::unordered_set<std::string>& bytePools) {
+    const auto& prefix = ref.arrayPrefix;
+    const auto row = prefix.find('[');
+    if (row == std::string::npos)
+        return bytePools.contains(prefix) || prefix.starts_with("grh_ps_snap_");
+    return prefix.ends_with(']') && prefix.find('[', row + 1) == std::string::npos &&
+           bytePools.contains(prefix.substr(0, row) + "[]");
+}
+
+inline bool isBytePredicateOperand(std::string_view token, const ByteOperand& operand,
+                                   const std::unordered_set<std::string>& bytePools) {
+    token = stripOuterParens(token);
+    constexpr std::string_view byteCast = "static_cast<std::uint8_t>(";
+    if (token.starts_with(byteCast) && token.ends_with(')')) {
+        const auto inner = stripOuterParens(token.substr(byteCast.size(), token.size() - byteCast.size() - 1));
+        return !inner.starts_with("static_cast<");
+    }
+    if (token.starts_with("static_cast<")) return false;
+    if (operand.kind == ByteOperand::Kind::Ref) return isByteRef(operand.ref, bytePools);
+    if (operand.kind == ByteOperand::Kind::ConstByte) {
+        const auto value = parseUintLit(token);
+        return value && *value <= 0xffU;
+    }
+    return false;
+}
+
 struct ParsedPubLane {
     enum class Op {
         CopyMask,     // a & constMask
@@ -500,6 +526,9 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 }
                 auto opA = parseByteOperand(lhsTok, i, lane.ownedStmts, lane.ownedVars, true);
                 auto opB = parseByteOperand(rhsTok, i, lane.ownedStmts, lane.ownedVars, true);
+                if (bp.op == ParsedPubLane::Op::EqByte &&
+                    (!isBytePredicateOperand(lhsTok, opA, bytePools) ||
+                     !isBytePredicateOperand(rhsTok, opB, bytePools))) return std::nullopt;
                 if (opA.kind != ByteOperand::Kind::None && opB.kind != ByteOperand::Kind::None) {
                     lane.op = bp.op;
                     lane.a = std::move(opA);
@@ -544,6 +573,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                         return std::nullopt;
                     }
                     auto opC = parseByteOperand(selTok, i, lane.ownedStmts, lane.ownedVars, true);
+                    if (!isBytePredicateOperand(selTok, opC, bytePools)) return std::nullopt;
                     if (condDefStmt && opC.kind == ByteOperand::Kind::Ref &&
                         writeIdx.hasWriteInRange(opC.ref.arrayPrefix, *condDefStmt, i)) {
                         return std::nullopt;
@@ -649,21 +679,13 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     };
 
     // Collect all publish statements + skip over owned helper statements between them!
-    const auto isByteRef = [&](const AffineByteRef& ref) {
-        const auto& prefix = ref.arrayPrefix;
-        const auto row = prefix.find('[');
-        if (row == std::string::npos)
-            return bytePools.contains(prefix) || prefix.starts_with("grh_ps_snap_");
-        return prefix.ends_with(']') && prefix.find('[', row + 1) == std::string::npos &&
-               bytePools.contains(prefix.substr(0, row) + "[]");
-    };
     const auto isByteOperand = [&](const ByteOperand& operand) {
-        return operand.kind != ByteOperand::Kind::Ref || isByteRef(operand.ref);
+        return operand.kind != ByteOperand::Kind::Ref || isByteRef(operand.ref, bytePools);
     };
     std::vector<std::optional<ParsedPubLane>> parsed(stmts.size());
     for (std::size_t i = 0; i < stmts.size(); ++i) {
         auto lane = parsePublishStmt(i);
-        if (lane && isByteRef(lane->dstRef) && isByteOperand(lane->a) &&
+        if (lane && isByteRef(lane->dstRef, bytePools) && isByteOperand(lane->a) &&
             isByteOperand(lane->b) && isByteOperand(lane->cond))
             parsed[i] = std::move(lane);
     }

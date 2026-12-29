@@ -432,10 +432,11 @@ void writeSignature(std::ostream& out, const ModelFunction& function, std::strin
     auto result = std::string_view(function.result);
     if (!qualifiedResult && result.ends_with("::PerfCounters"))
         result = "PerfCounters";
-    // Keep cold splitting from moving fragments across cluster boundaries.
-    if (function.cacheGroup && !prefix.empty())
+    // Keep cold splitting from moving hot fragments across cluster boundaries,
+    // while letting cold functions land in .text.unlikely instead of .text.grhsim.<g>.
+    if (!function.cold && function.cacheGroup && !prefix.empty())
         out << "GRHSIM_GROUP_TEXT(" << function.cacheGroup << ") ";
-    if (function.pageAligned && !function.isPublic) out << "[[gnu::aligned(4096)]] ";
+    if (!function.cold && function.pageAligned && !function.isPublic) out << "[[gnu::aligned(4096)]] ";
     if (function.cold) out << "[[gnu::cold]] ";
     out << result << ' ' << prefix << function.name << '('
         << function.parameters << ')' << function.qualifiers;
@@ -539,7 +540,10 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         writeSignature(out, function, {}, false);
         out << ";\n";
     }
-    out << "    void sync_observer() {" << (model.deferNegedge ? " flush_negedge(); " : "") << "}\n";
+    out << "    void sync_observer() {"
+        << (model.deferNegedge ? " flush_negedge();" : "")
+        << (model.simThreads > 1 ? " mt_pool_.quiesceHierFast();" : "")
+        << ((model.deferNegedge || model.simThreads > 1) ? " " : "") << "}\n";
     if (model.snapshot)
         out << "    void snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
     out << "    std::size_t grh_mapped_bytes_ = 0;\n";
@@ -586,6 +590,7 @@ void renderSnapshot(std::ostream& out, const Skeleton& model)
         << "\nvoid " << prefix << "Impl::snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading)\n"
         << "{\n";
     if (model.deferNegedge) out << "    flush_negedge();\n";
+    if (model.simThreads > 1) out << "    mt_pool_.quiesceHierFast();\n";
     out << "    GrhSnapshotArchive archive(transfer, loading, UINT64_C(" << snapshotIdentity(model) << "), sizeof(Impl));\n"
         << "    runtime_.snapshot(archive);\n";
     for (const auto& field : model.snapshotFields) out << "    archive.field(" << field << ");\n";
@@ -671,6 +676,7 @@ void renderBackdoor(std::ostream& out, const Skeleton& model)
         backdoorSignature(out, method, prefix);
         out << "\n{\n";
         if (model.deferNegedge) out << "    impl_->flush_negedge();\n";
+        if (model.simThreads > 1) out << "    impl_->mt_pool_.quiesceHierFast();\n";
         out << "    const auto status = backdoorAccess(*impl_, state_id, " << method.argument << ");\n";
         if (method.write)
             out << "    if (status == BackdoorStatus::ok) impl_->backdoor_mark_all_dirty();\n";
@@ -794,6 +800,9 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "    impl_->runtime_.plusargs = options.plusargs;\n"
         << "    if (!options.instancePath.empty()) impl_->runtime_.setScope(options.instancePath);\n}\n"
         << prefix << '~' << model.className << "()\n{\n";
+    if (model.simThreads > 1) {
+        out << "    if (impl_) impl_->mt_pool_.quiesceHierFast();\n";
+    }
     if (model.dynamicCounts) {
         out << R"cpp(    if (impl_) {
         impl_->saveDynamicCounts(".latest.bin");
@@ -860,7 +869,7 @@ void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const M
     const auto prefix = model.className + "::Impl::";
     std::size_t physicalLine = 2;
     // Local call operators do not inherit their enclosing function's section.
-    if (!functions.empty() && functions.front().cacheGroup) {
+    if (!functions.empty() && !functions.front().cold && functions.front().cacheGroup) {
         const auto group = functions.front().cacheGroup;
         out << "#if defined(__ELF__) && defined(__GNUC__)\n"
                "#define GRHSIM_LAMBDA_TEXT __attribute__((section(\".text.grhsim." << group << "\")))\n"

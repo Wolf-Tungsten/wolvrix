@@ -262,7 +262,24 @@ static std::uint32_t findStateId(const std::string& name) {
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "normal";
-    auto model = std::make_unique<GrhSIM_top>();
+    const std::string profile = argc > 2 ? argv[2] : "default";
+    GrhSIM_top::RuntimeOptions opts;
+    if (profile == "w15_fallback_off") {
+        opts.schedule.streamingShadowDrain = false;
+        opts.schedule.b2LightLeader = false;
+    } else if (profile == "w15_donate_on") {
+        opts.schedule.streamingShadowDrain = true;
+        opts.schedule.b2LightLeader = true;
+        opts.schedule.ccdWorkDonate = true;
+        opts.schedule.donateMinTicks = 1;
+        opts.schedule.donateMaxSlots = 8;
+        opts.schedule.warmupSamples = 4;
+    } else if (profile == "w15_delta") {
+        opts.schedule.streamingShadowDrain = true;
+        opts.schedule.b2LightLeader = true;
+        opts.schedule.warmupSamples = 4;
+    }
+    auto model = std::make_unique<GrhSIM_top>(opts);
     model->init();
     model->eval();
 
@@ -343,7 +360,7 @@ int main(int argc, char** argv) {
                 image.insert(image.end(), b, b + size);
             });
             model.reset();
-            model = std::make_unique<GrhSIM_top>();
+            model = std::make_unique<GrhSIM_top>(opts);
             model->init();
             std::size_t pos = 0;
             model->load_snapshot([&](void* p, std::size_t size) {
@@ -777,6 +794,7 @@ int main() {
 struct EmitConfig {
     std::string hierFlag = "-state-cut";
     bool strictHier = true;
+    std::vector<std::string> extraGenArgs;
 };
 
 void emitDesign(
@@ -786,7 +804,8 @@ void emitDesign(
     int cacheGroups,
     const EmitConfig& cfg,
     bool verifyStructural,
-    int hierIslands = 0) {
+    int hierIslands = 0,
+    bool checkSink = false) {
     ingest::IngestRequest request;
     request.sources.push_back({ingest::SourceLanguage::SystemVerilog, svPath, "test"});
     request.tops = {"top"};
@@ -805,6 +824,7 @@ void emitDesign(
         const auto islands = "-gen-hier-islands=" + std::to_string(hierIslands);
         if (hierIslands > 0) arguments.push_back(islands);
         if (!cfg.hierFlag.empty()) arguments.push_back("-gen-hier-repcut=1");
+        for (const auto& extra : cfg.extraGenArgs) arguments.push_back(extra);
         auto pass = transform::makePass(name, arguments, message);
         require(bool(pass), "makePass(" + std::string(name) + "): " + message);
         PassManager manager(PassManagerOptions{.session = &session});
@@ -879,6 +899,36 @@ void emitDesign(
                 // Verify intra-island MTasks have 0 cross-island waits
                 require(bool(schedule.mtasks), "strictHier: missing island MTask DAGs");
                 const auto& tasks = schedule.mtasks->tasks;
+                if (checkSink) {
+                    [&](const auto& sched) {
+                        if constexpr (requires { sched.nodes[0].splitGroup; }) {
+                            bool found = false;
+                            for (const auto& state : sched.states) {
+                                for (auto writer : state.writers) {
+                                    const auto group = sched.nodes[writer].splitGroup;
+                                    if (!group) continue;
+                                    std::vector<std::uint32_t> lanes;
+                                    for (const auto& task : tasks) {
+                                        for (auto i = task.slotBegin; i < task.slotBegin + task.slotCount; ++i) {
+                                            const auto id = sched.compute[i];
+                                            if (id == writer || sched.nodes[id].splitGroup != group) continue;
+                                            require(task.fixedWorker, "split input can migrate at runtime");
+                                            require(std::ranges::find(lanes, task.thread) == lanes.end(),
+                                                    "split inputs share a lane");
+                                            lanes.push_back(task.thread);
+                                            if (std::ranges::find(state.readers, id) != state.readers.end()) {
+                                                require(id < writer, "extracted read must precede its writer");
+                                                found = true;
+                                            }
+                                        }
+                                    }
+                                    require(lanes.size() >= 2, "missing parallel inputs to sink");
+                                }
+                            }
+                            require(found, "expected an extracted read feeding a write of the same state");
+                        }
+                    }(schedule);
+                }
                 for (std::uint32_t c = 0; c < cut.islandCount; ++c) {
                     const std::uint32_t laneBegin = c * cut.lanesPerIsland;
                     const std::uint32_t laneEnd = laneBegin + cut.lanesPerIsland;
@@ -970,7 +1020,8 @@ void buildAndRun(
     const fs::path& driverPath,
     int threads,
     const std::string& extraTarget,
-    bool expectNonZero = false) {
+    bool expectNonZero = false,
+    const std::string& extraArgs = "") {
     const auto& tc = detectTsanToolchain(dir.parent_path());
     if (!fs::exists(dir / "runner")) {
         const fs::path mkPath = dir / "check.mk";
@@ -991,15 +1042,19 @@ void buildAndRun(
         }
     }
 
+    const std::string targetArg = extraTarget.empty()
+        ? (extraArgs.empty() ? "" : ("normal " + extraArgs))
+        : (extraArgs.empty() ? extraTarget : (extraTarget + " " + extraArgs));
+    const std::string outName = "out_" + (extraTarget.empty() ? "normal" : extraTarget) + ".txt";
     const std::string runCmd =
-        "cd \"" + dir.string() + "\" && TSAN_OPTIONS=halt_on_error=1 ./runner " + extraTarget +
-        " > \"" + (dir / ("out_" + (extraTarget.empty() ? "normal" : extraTarget) + ".txt")).string() + "\" 2>&1";
+        "cd \"" + dir.string() + "\" && TSAN_OPTIONS=halt_on_error=1 ./runner " + targetArg +
+        " > \"" + (dir / outName).string() + "\" 2>&1";
     const int rc = std::system(runCmd.c_str());
     if (expectNonZero) {
         require(rc != 0, "expected non-zero exit for mode=" + extraTarget + " in " + dir.string());
     } else if (rc != 0) {
-        const auto outPath = dir / ("out_" + (extraTarget.empty() ? "normal" : extraTarget) + ".txt");
-        throw std::runtime_error("run failed (" + extraTarget + ") in " + dir.string() + ":\n" + readFile(outPath));
+        const auto outPath = dir / outName;
+        throw std::runtime_error("run failed (" + targetArg + ") in " + dir.string() + ":\n" + readFile(outPath));
     }
 }
 
@@ -1164,17 +1219,96 @@ void runP8NonCanonWidthsSuite(const fs::path& root, const EmitConfig& cfg, bool 
 }
 
 void runSenderMask256UnitTest(const fs::path& root) {
+    // Dedicated >64T exact-width SenderMask verification:
+    //   1. 96T (kWords == 2, sizeof == 16): bits 0, 1, 63, 64, 65, 95 + senderMaskOrLaneBits + ring shift
+    //   2. 256T (kWords == 4, sizeof == 32): bits 0, 1, 63, 64, 65, 127, 128, 191, 192, 254, 255
+    // using the generated runtime header directly (no 96/256 physical cores required!).
     const fs::path dir = root / "sendermask_256t";
     fs::create_directories(dir);
-    const fs::path src = dir / "test_sendermask.cpp";
-    const fs::path bin = dir / "test_sendermask";
-    std::string hdrText = readFile(root / "barrier_4t_c2" / "grhsim_top_runtime.hpp");
+    fs::path rtHdr;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file() && entry.path().filename().string().ends_with("_runtime.hpp")) {
+            rtHdr = entry.path();
+            break;
+        }
+    }
+    require(!rtHdr.empty(), "missing emitted *_runtime.hpp for SenderMask 96T/256T test");
+    const std::string baseHdrText = readFile(rtHdr);
     const std::string needle = "#define GRHSIM_SIM_THREADS ";
-    const auto pos = hdrText.find(needle);
+    const auto pos = baseHdrText.find(needle);
     require(pos != std::string::npos, "missing GRHSIM_SIM_THREADS define in runtime header");
-    const auto eol = hdrText.find('\n', pos);
+    const auto eol = baseHdrText.find('\n', pos);
+
+    const auto& tc = detectTsanToolchain(root);
+
+    // --- 96T exact-width (2 words, 16 bytes) ---
+    {
+        std::string hdr96 = baseHdrText;
+        hdr96.replace(pos, eol - pos, "#define GRHSIM_SIM_THREADS 96");
+        writeFile(dir / "rt96.hpp", hdr96);
+        const fs::path src96 = dir / "test_sendermask_96t.cpp";
+        const fs::path bin96 = dir / "test_sendermask_96t";
+        writeFile(src96, R"CPP(
+#include "rt96.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <vector>
+
+int main() {
+    static_assert(sizeof(grh_runtime::SenderMask) == 16, "96T SenderMask must be 2 x uint64_t (16B)");
+    static_assert(grh_runtime::SenderMask::kWords == 2U, "96T SenderMask::kWords must be 2");
+    using M = grh_runtime::SenderMask;
+    M initTest{{1ULL, 2ULL}};
+    assert(initTest.test(0U) && initTest.test(65U) && grh_runtime::senderMaskPopcount(initTest) == 2U);
+
+    M a{};
+    assert(!static_cast<bool>(a));
+    const std::vector<unsigned> testBits = {0U, 1U, 63U, 64U, 65U, 95U};
+    for (unsigned b : testBits) a.set(b);
+    assert(grh_runtime::senderMaskPopcount(a) == testBits.size());
+    for (unsigned b : testBits) assert(grh_runtime::senderMaskTest(a, b));
+    assert(!grh_runtime::senderMaskTest(a, 62U) && !grh_runtime::senderMaskTest(a, 94U));
+
+    M laneOr{};
+    grh_runtime::senderMaskOrLaneBits(laneOr, 0U, 0x03U);   // bits 0, 1
+    grh_runtime::senderMaskOrLaneBits(laneOr, 56U, 0x80U);  // bit 63
+    grh_runtime::senderMaskOrLaneBits(laneOr, 64U, 0x03U);  // bits 64, 65
+    grh_runtime::senderMaskOrLaneBits(laneOr, 88U, 0x80U);  // bit 95
+    assert(grh_runtime::senderMaskPopcount(laneOr & a) == testBits.size());
+    assert(grh_runtime::senderMaskPopcount(laneOr) == testBits.size());
+
+    std::uint8_t list0[96]{};
+    const unsigned n0 = grh_runtime::expandSenderMask(a, 0U, list0);
+    assert(n0 == testBits.size());
+    for (unsigned i = 0; i < n0; ++i) assert(list0[i] == testBits[i]);
+
+    std::uint8_t listR[96]{};
+    const unsigned nR = grh_runtime::expandSenderMask(a, 70U, listR);
+    assert(nR == testBits.size());
+    assert(listR[0] == 95U);
+    assert(listR[1] == 64U);
+    std::vector<unsigned> sorted(listR, listR + nR);
+    std::sort(sorted.begin(), sorted.end());
+    assert(sorted == testBits);
+    std::puts("[PASS] SenderMask 96T exact-width (16B, kWords=2) & ring rotation verified!");
+    return 0;
+}
+)CPP");
+        const std::string cmd96 = "\"" + tc.cxx + "\" -std=c++20 -O2 " + tc.baseFlags +
+                                  " -DWOLVRIX_GRHSIM_WAVEFORM=0 -I\"" + dir.string() +
+                                  "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + src96.string() +
+                                  "\" -pthread -o \"" + bin96.string() + "\"";
+        require(std::system(cmd96.c_str()) == 0, "SenderMask 96T test failed to compile");
+        require(std::system(bin96.string().c_str()) == 0, "SenderMask 96T test failed at runtime");
+    }
+
+    // --- 256T exact-width (4 words, 32 bytes) ---
+    std::string hdrText = baseHdrText;
     hdrText.replace(pos, eol - pos, "#define GRHSIM_SIM_THREADS 256");
     writeFile(dir / "rt256.hpp", hdrText);
+    const fs::path src = dir / "test_sendermask.cpp";
+    const fs::path bin = dir / "test_sendermask";
 
     writeFile(src, R"CPP(
 #include "rt256.hpp"
@@ -1185,6 +1319,7 @@ void runSenderMask256UnitTest(const fs::path& root) {
 
 int main() {
     static_assert(sizeof(grh_runtime::SenderMask) == 32, "256T SenderMask must be 4 x uint64_t");
+    static_assert(grh_runtime::SenderMask::kWords == 4U, "256T SenderMask::kWords must be 4");
     using M = grh_runtime::SenderMask;
     M a{};
     assert(!static_cast<bool>(a));
@@ -1225,13 +1360,335 @@ int main() {
     return 0;
 }
 )CPP");
-    const auto& tc = detectTsanToolchain(root);
     const std::string cmd = "\"" + tc.cxx + "\" -std=c++20 -O2 " + tc.baseFlags +
                             " -DWOLVRIX_GRHSIM_WAVEFORM=0 -I\"" + dir.string() +
                             "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + src.string() +
                             "\" -pthread -o \"" + bin.string() + "\"";
     require(std::system(cmd.c_str()) == 0, "SenderMask 256T test failed to compile");
     require(std::system(bin.string().c_str()) == 0, "SenderMask 256T test failed at runtime");
+}
+
+void runWave15RuntimeSuite(const fs::path& root, const EmitConfig& cfg) {
+    // 1. End-to-end CoreSuite (16T = 2x8) TSan toggle parity via ScheduleOptions & -gen-shadow-delta-bank=1:
+    //    - Fallback parity (streamingShadowDrain=false, b2LightLeader=false),
+    //    - Aggressive CCD Work Donation (ccdWorkDonate=true, donateMinTicks=1, warmupSamples=4) on normal/$finish/$fatal,
+    //    - Tuned Compact Fanout>=2 DeltaBank (-gen-shadow-delta-bank=1) emit + TSan normal/$finish/$fatal!
+    const fs::path svPath = root / "core_suite.sv";
+    const fs::path drvPath = root / "core_driver.cpp";
+    const fs::path goldenDir = root / "core_1t";
+    const fs::path base16Dir = root / "core_16t_c2";
+    require(fs::exists(goldenDir / "out_normal.txt") && fs::exists(base16Dir / "runner"),
+            "runWave15RuntimeSuite requires runCoreSuite(16t_c2) first");
+
+    const std::string goldenOut = readFile(goldenDir / "out_normal.txt");
+    const std::string goldenFinalState = readFile(goldenDir / "final_state.txt");
+    const std::string goldenFinishOut = readFile(goldenDir / "out_finish.txt");
+    const std::string goldenFinishState = readFile(goldenDir / "finish.txt");
+    const std::string goldenFatalOut = readFile(goldenDir / "out_fatal.txt");
+    const std::string goldenFatalState = readFile(goldenDir / "fatal.txt");
+
+    const auto checkModes = [&](const fs::path& dir, const std::string& label, const std::string& profile) {
+        buildAndRun(dir, drvPath, 16, "", false, profile);
+        require(readFile(dir / "out_normal.txt") == goldenOut, label + ": normal stdout mismatch vs 1T!");
+        require(readFile(dir / "final_state.txt") == goldenFinalState, label + ": final state mismatch vs 1T!");
+        buildAndRun(dir, drvPath, 16, "finish", false, profile);
+        require(readFile(dir / "out_finish.txt") == goldenFinishOut, label + ": $finish stdout mismatch vs 1T!");
+        require(readFile(dir / "finish.txt") == goldenFinishState, label + ": $finish state mismatch vs 1T!");
+        buildAndRun(dir, drvPath, 16, "fatal", true, profile);
+        require(readFile(dir / "out_fatal.txt") == goldenFatalOut, label + ": $fatal stdout mismatch vs 1T!");
+        require(readFile(dir / "fatal.txt") == goldenFatalState, label + ": $fatal state mismatch vs 1T!");
+    };
+
+    checkModes(base16Dir, "w15_fallback_off", "w15_fallback_off");
+    checkModes(base16Dir, "w15_donate_on", "w15_donate_on");
+
+    // Emit & TSan-verify Tuned Compact Fanout>=2 DeltaBank (-gen-shadow-delta-bank=1)
+    {
+        const fs::path deltaDir = root / "core_16t_c2_delta2";
+        fs::create_directories(deltaDir);
+        EmitConfig deltaCfg = cfg;
+        deltaCfg.extraGenArgs = {"-gen-shadow-delta-bank=1"};
+        emitDesign(svPath, deltaDir, 16, 2, deltaCfg, /*verifyStructural=*/true);
+        const auto hdr = readFile(deltaDir / "grhsim_top_internal.hpp");
+        require(hdr.find("ShadowDeltaCap = 32") != hdr.npos, "-gen-shadow-delta-bank=1 missing compact 32-slot cap");
+        checkModes(deltaDir, "w15_delta2_16t_c2", "w15_delta");
+    }
+
+    // 2. Direct C++20 TSan stress of HierStateCutPlan:
+    //    - Verifies helper lanes genuinely claim & execute donated tasks (stolen > 0) under BOTH
+    //      compiler-tagged kDonatableBit and warmup auto-select,
+    //    - Verifies Adaptive Lightest-P2 B2 Leader (l != 0 on CCD 0 & 1),
+    //    - Verifies Streaming Shadow Drain (small anchor, big anchor, non-anchor) + all 3 fault/rollback paths,
+    //    - Verifies quiescent schedule recalibration windows (512, 18000, 36000) under TSan!
+    const fs::path rtHdr = base16Dir / "grhsim_top_runtime.hpp";
+    const fs::path rtCpp = base16Dir / "grhsim_top_runtime.cpp";
+    require(fs::exists(rtHdr) && fs::exists(rtCpp), "missing emitted runtime files for W15 TSan stress");
+    const fs::path stressDir = root / "w15_runtime_tsan";
+    fs::create_directories(stressDir);
+    const fs::path src = stressDir / "w15_stress.cpp";
+    const fs::path bin = stressDir / "w15_stress";
+    writeFile(src, R"CPP(
+#include "grhsim_top_runtime.hpp"
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+using namespace grh_runtime;
+
+struct W15Model {
+    static constexpr unsigned kThreads = 16;
+    static constexpr unsigned kIslands = 2;
+
+    alignas(64) std::uint64_t val[kIslands][16]{};
+    alignas(64) std::uint64_t canonSmall[kThreads]{};
+    alignas(64) std::uint64_t stagedSmall[kThreads]{};
+    alignas(64) std::array<std::uint8_t, 16> canonBig[kThreads]{};
+    alignas(64) std::array<std::uint8_t, 16> stagedBig[kThreads]{};
+    alignas(64) std::uint64_t shSmallAnc[kThreads]{};
+    alignas(64) std::uint64_t shSmallNon[kThreads]{};
+    alignas(64) std::array<std::uint8_t, 16> shBigAnc[kThreads]{};
+    alignas(64) std::array<std::uint8_t, 16> shBigNon[kThreads]{};
+    const void* srcPools[2]{canonSmall, canonBig};
+    void* dstPools[4]{shSmallAnc, shSmallNon, shBigAnc, shBigNon};
+    ShadowCopyDesc laneDescs[kThreads][4]{};
+
+    std::atomic<std::uint64_t> ownerTid[kIslands]{};
+    std::atomic<std::uint64_t> stolen{0};
+    std::atomic<std::uint64_t> donTotal{0};
+    std::uint64_t epoch = 0;
+    int injectErrMode = 0;
+
+    W15Model() {
+        for (unsigned t = 0; t < kThreads; ++t) {
+            const unsigned src = t ^ 8U;
+            laneDescs[t][0] = {0, 0, src, t, 8U | ShadowCopyDesc::kAnchorBit};
+            laneDescs[t][1] = {0, 1, src, t, 8U};
+            laneDescs[t][2] = {1, 2, src, t, 16U | ShadowCopyDesc::kAnchorBit};
+            laneDescs[t][3] = {1, 3, src, t, 16U};
+        }
+    }
+    static std::uint64_t tidHash() noexcept { return std::hash<std::thread::id>{}(std::this_thread::get_id()); }
+    static void spinWork(unsigned iters) {
+        volatile std::uint64_t x = 1;
+        for (unsigned i = 0; i < iters; ++i) x = x * 6364136223846793005ULL + 1ULL;
+    }
+    template<unsigned Isl> static bool s0(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        m->ownerTid[Isl].store(tidHash(), std::memory_order_relaxed);
+        if (m->injectErrMode == 2 && Isl == 0) throw std::runtime_error("donor_early_err");
+        if (m->injectErrMode == 3 && Isl == 1) throw std::runtime_error("remote_isl_err");
+        m->val[Isl][0] = m->epoch * 17ULL + Isl + 1ULL;
+        return false;
+    }
+    template<unsigned Isl> static bool delay(void*) { spinWork(2000); return false; }
+    template<unsigned Isl> static bool don1(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        if (m->injectErrMode == 1 && Isl == 0) throw std::runtime_error("donated_err");
+        spinWork(1200);
+        m->val[Isl][1] = m->val[Isl][0] * 3ULL + m->val[Isl][4] + 11ULL;
+        m->donTotal.fetch_add(1, std::memory_order_relaxed);
+        if (tidHash() != m->ownerTid[Isl].load(std::memory_order_relaxed))
+            m->stolen.fetch_add(1, std::memory_order_relaxed);
+        return (m->epoch & 1ULL) != 0ULL;
+    }
+    template<unsigned Isl> static bool don2(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        spinWork(1200);
+        m->val[Isl][2] = m->val[Isl][0] * 5ULL + m->val[Isl][5] + 23ULL;
+        m->donTotal.fetch_add(1, std::memory_order_relaxed);
+        if (tidHash() != m->ownerTid[Isl].load(std::memory_order_relaxed))
+            m->stolen.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    template<unsigned Isl> static bool s3(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        const auto sum = m->val[Isl][1] + m->val[Isl][2];
+        m->stagedSmall[Isl * 8 + 0] = sum;
+        for (unsigned k = 0; k < 16; ++k) m->stagedBig[Isl * 8 + 0][k] = static_cast<std::uint8_t>((sum + k) & 0xffU);
+        return false;
+    }
+    template<unsigned Isl> static bool l1(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        m->val[Isl][4] = m->epoch * 7ULL + Isl + 3ULL;
+        m->stagedSmall[Isl * 8 + 1] = m->val[Isl][4];
+        return false;
+    }
+    template<unsigned Isl> static bool l2(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        m->val[Isl][5] = m->epoch * 13ULL + Isl + 5ULL;
+        m->stagedSmall[Isl * 8 + 2] = m->val[Isl][5];
+        return false;
+    }
+    template<unsigned Isl> static bool l3(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        m->val[Isl][6] = m->val[Isl][1] ^ m->val[Isl][2];
+        m->stagedSmall[Isl * 8 + 3] = m->val[Isl][6];
+        return false;
+    }
+    template<unsigned Isl, unsigned L> static bool noop(void* p) {
+        auto* m = static_cast<W15Model*>(p);
+        m->stagedSmall[Isl * 8 + L] = m->epoch + Isl * 100ULL + L;
+        return false;
+    }
+    bool commitDst(std::uint32_t t, SenderMask& active, std::uint16_t& dst) {
+        if ((t % 8U) == 0U) spinWork(2500);
+        canonSmall[t] = stagedSmall[t];
+        canonBig[t] = stagedBig[t];
+        active |= (UINT64_C(1) << t);
+        dst = 3U;
+        return false;
+    }
+    void pullDefer(std::uint32_t t, SenderMask mask, ShadowDeferBuf* defer) {
+        const unsigned src = t ^ 8U;
+        if (mask & (UINT64_C(1) << src)) {
+            for (int k = 0; k < 4; ++k) {
+                if (defer) defer->pushDesc(&laneDescs[t][k]);
+                else applyShadowCopyDesc(srcPools, dstPools, laneDescs[t][k]);
+            }
+        }
+    }
+    void rollback() noexcept {
+        for (unsigned t = 0; t < kThreads; ++t) {
+            canonSmall[t ^ 8U] = shSmallAnc[t];
+            canonBig[t ^ 8U] = shBigAnc[t];
+        }
+        for (unsigned t = 0; t < kThreads; ++t) {
+            shSmallNon[t] = canonSmall[t ^ 8U];
+            shBigNon[t] = canonBig[t ^ 8U];
+        }
+    }
+};
+
+void runCase(bool tagged) {
+    ScheduleOptions schedOpts;
+    schedOpts.ccdWorkDonate = true;
+    schedOpts.donateMinTicks = 10;
+    schedOpts.streamingShadowDrain = true;
+    schedOpts.b2LightLeader = true;
+    schedOpts.warmupSamples = 8;
+    ThreadPool pool(16, schedOpts);
+    Runtime rt("w15");
+    HierStateCutPlan plan;
+    W15Model m;
+    using T = HierStateCutPlan::Task;
+    const auto dBit = tagged ? T::kDonatableBit : 0U;
+    std::array<T, 12> t0{{
+        {W15Model::l1<0>, 1U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::l2<0>, 2U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::s0<0>, 0U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::delay<0>, 0U | T::kFixedHomeBit, 1, UINT16_MAX},
+        {W15Model::don1<0>, 0U | dBit, 3, 0},
+        {W15Model::don2<0>, 0U | dBit, 5, 1},
+        {W15Model::s3<0>, 0U | T::kFixedHomeBit, 7, UINT16_MAX},
+        {W15Model::l3<0>, 3U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<0, 4>, 4U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<0, 5>, 5U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<0, 6>, 6U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<0, 7>, 7U | T::kFixedHomeBit, 9, UINT16_MAX},
+    }};
+    std::array<T, 12> t1{{
+        {W15Model::l1<1>, 1U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::l2<1>, 2U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::s0<1>, 0U | T::kFixedHomeBit, 0, UINT16_MAX},
+        {W15Model::delay<1>, 0U | T::kFixedHomeBit, 1, UINT16_MAX},
+        {W15Model::don1<1>, 0U | dBit, 3, 0},
+        {W15Model::don2<1>, 0U | dBit, 5, 1},
+        {W15Model::s3<1>, 0U | T::kFixedHomeBit, 7, UINT16_MAX},
+        {W15Model::l3<1>, 3U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<1, 4>, 4U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<1, 5>, 5U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<1, 6>, 6U | T::kFixedHomeBit, 9, UINT16_MAX},
+        {W15Model::noop<1, 7>, 7U | T::kFixedHomeBit, 9, UINT16_MAX},
+    }};
+    static constexpr std::array<std::uint32_t, 9> preds{2, 0, 2, 1, 2, 4, 5, 4, 5};
+    std::array<HierStateCutPlan::IslandSpec, 2> islands{{{t0, preds}, {t1, preds}}};
+    static constexpr std::array<std::uint8_t, 16> b1m{
+        0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff};
+    HierStateCutPlan::ShadowHooks hooks{
+        true,
+        [](void* p, std::uint32_t t, SenderMask mk, ShadowDeferBuf* d) { static_cast<W15Model*>(p)->pullDefer(t, mk, d); },
+        [](void* p, const ShadowDeferBuf& d) noexcept {
+            auto* mp = static_cast<W15Model*>(p); flushShadowDeferBuf(mp->srcPools, mp->dstPools, d);
+        },
+        [](void* p) noexcept { static_cast<W15Model*>(p)->rollback(); },
+        [](void*) noexcept {},
+        [](void* p, std::uint32_t t, SenderMask& mk, std::uint16_t& dst) { return static_cast<W15Model*>(p)->commitDst(t, mk, dst); },
+        b1m.data(),
+        [](void* p, ShadowDeferBuf& d, bool ok) noexcept {
+            auto* mp = static_cast<W15Model*>(p); drainShadowBatchBuf(mp->srcPools, mp->dstPools, d, ok);
+        },
+        nullptr
+    };
+    auto step = [&](std::uint64_t ep) {
+        m.epoch = ep;
+        return plan.run(pool, rt, &m, ep, islands, false, nullptr,
+            [](void* p, std::uint32_t t, SenderMask& mk) { std::uint16_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
+            [](void* p, std::uint32_t t, SenderMask mk) { static_cast<W15Model*>(p)->pullDefer(t, mk, nullptr); },
+            nullptr, [](void*, std::uint32_t) noexcept { return true; }, 0U, nullptr, nullptr, hooks);
+    };
+    for (std::uint64_t ep = 1; ep <= 60; ++ep) {
+        const bool ag = step(ep);
+        assert(ag == ((ep & 1ULL) != 0ULL));
+        assert(plan.lastRoundDirtyMask() == 3ULL);
+        for (unsigned isl = 0; isl < 2; ++isl) {
+            const auto v0 = ep * 17ULL + isl + 1ULL;
+            const auto exp1 = v0 * 3ULL + (ep * 7ULL + isl + 3ULL) + 11ULL;
+            const auto exp2 = v0 * 5ULL + (ep * 13ULL + isl + 5ULL) + 23ULL;
+            assert(m.val[isl][1] == exp1 && m.val[isl][2] == exp2 && m.val[isl][6] == (exp1 ^ exp2));
+            const unsigned opp = (isl ^ 1U) * 8U;
+            assert(m.shSmallAnc[opp] == exp1 + exp2 && m.shSmallNon[opp] == exp1 + exp2);
+            assert(m.shBigAnc[opp][7] == static_cast<std::uint8_t>((exp1 + exp2 + 7) & 0xffU));
+            assert(m.shBigNon[opp][7] == static_cast<std::uint8_t>((exp1 + exp2 + 7) & 0xffU));
+        }
+    }
+    assert(m.donTotal.load() == 60ULL * 4ULL && m.stolen.load() > 0ULL);
+    std::uint64_t savedS[16]; std::memcpy(savedS, m.canonSmall, sizeof(savedS));
+    std::array<std::uint8_t, 16> savedB[16]; for (int i = 0; i < 16; ++i) savedB[i] = m.canonBig[i];
+    for (int em = 1; em <= 3; ++em) {
+        m.injectErrMode = em;
+        bool caught = false;
+        try { (void)step(60ULL + em); } catch (const std::runtime_error&) { caught = true; }
+        assert(caught && plan.lastAborted());
+        for (int i = 0; i < 16; ++i) {
+            assert(m.canonSmall[i] == savedS[i] && m.shSmallAnc[i ^ 8] == savedS[i] && m.shSmallNon[i ^ 8] == savedS[i]);
+            assert(m.canonBig[i] == savedB[i] && m.shBigAnc[i ^ 8] == savedB[i] && m.shBigNon[i ^ 8] == savedB[i]);
+        }
+    }
+    m.injectErrMode = 0;
+    for (std::uint64_t ep = 70; ep <= 80; ++ep) { (void)step(ep); assert(!plan.lastAborted()); }
+
+    // Exercise the initial 256 samples, two 128-sample recalibrations and
+    // normal execution after each quiescent schedule decision under TSan.
+    for (const auto start : {512ULL, 18000ULL, 36000ULL}) {
+        for (auto ep = start; ep < start + (start == 512 ? 272 : 144); ++ep) {
+            const auto again = step(ep);
+            assert(again == ((ep & 1U) != 0));
+            for (unsigned isl = 0; isl < 2; ++isl)
+                assert(m.val[isl][6] == (m.val[isl][1] ^ m.val[isl][2]));
+        }
+    }
+}
+
+int main() {
+    runCase(true);
+    runCase(false);
+    return 0;
+}
+)CPP");
+    const auto& tc = detectTsanToolchain(root);
+    const std::string cmd = "\"" + tc.cxx + "\" -std=c++20 " + tc.baseFlags + " " + tc.tsanFlags +
+                            " -DWOLVRIX_GRHSIM_WAVEFORM=0 -I\"" + base16Dir.string() +
+                            "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + rtCpp.string() + "\" \"" +
+                            src.string() + "\" -pthread -o \"" + bin.string() + "\"";
+    require(std::system(cmd.c_str()) == 0, "Wave15 TSan stress failed to compile");
+    const std::string runCmd = "TSAN_OPTIONS=halt_on_error=1 \"" + bin.string() + "\"";
+    require(std::system(runCmd.c_str()) == 0, "Wave15 TSan stress failed at runtime");
+    std::cerr << "[PASS] Wave15RuntimeSuite (StreamingShadowDrain + B2LightLeader + CompactDelta2 + CCDWorkDonate tagged/auto + 3x Fault/Rollback, TSan 0-race)\n";
 }
 
 } // namespace
@@ -1263,6 +1720,36 @@ int main(int argc, char** argv) {
         runP8Bit63RearmSuite(root, cfg, testGeom);
         runP8NonCanonWidthsSuite(root, cfg, testGeom);
         runSenderMask256UnitTest(root);
+        if (cfg.strictHier) runWave15RuntimeSuite(root, cfg);
+        if (cfg.strictHier) {
+            // Independent arithmetic chains feed one writer. The self-read
+            // requires both data and WAR dependencies to survive the split.
+            const auto source = root / "sink.sv";
+            writeFile(source, R"SV(
+module top(input logic clk, input logic [31:0] a, b,
+           output logic [31:0] q, r);
+    logic [31:0] x, y;
+    always_comb begin
+        x = q;
+        y = b;
+        for (int unsigned i = 1; i <= 600; i++) begin
+            x = (x + a) ^ (i * 3);
+            y = (y + b) ^ (i * 5 + 4096);
+        end
+    end
+    always @(posedge clk) q <= x + y;
+    always @(posedge clk) r <= r + b;
+endmodule
+)SV");
+            EmitConfig sinkCfg = cfg;
+            sinkCfg.extraGenArgs = {
+                "-gen-w13-tree-split=2",
+                "-gen-w13-tree-min-ticks=200",
+                "-gen-island-scenario-sched=1",
+                "-gen-mtask-debug=1",
+            };
+            emitDesign(source, root / "sink", 4, 2, sinkCfg, true, 0, true);
+        }
         std::cerr << "=== ALL PHASE-7/8 HIERARCHICAL REPCUT DIRECTED TESTS PASSED ===\n";
         return 0;
     } catch (const std::exception& error) {

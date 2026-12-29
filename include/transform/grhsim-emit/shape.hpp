@@ -255,6 +255,9 @@ struct ActivityPlan {
         std::size_t elidedValueComparisons = 0;
     };
     std::optional<HotPlan> hotPlan;
+    // Per-supernode wake probabilities in [0, 1] from grhsim-guide (empty when unguided).
+    std::vector<float> nodeWakeBlend;
+    std::vector<float> nodeWakeMax;
 
     WordMask effectiveWordMask(WordMask raw) const;
     bool fallbackHasLiveConsumers(std::size_t row) const;

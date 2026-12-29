@@ -569,7 +569,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 ### S-22 标注同门同使能的候选写组
 
-- **物理打包**　可选 `-pack-narrow=1` 在标组前按相同事件和使能分组。仅处理无符号、二态、常量初值、宽度至多 8 位的单写标量，沿用符号及固定点保护，有调试绑定时跳过。每组至少四项、总宽至多 64 位。例中四个 8 位数据按高至低拼成 `{d3,d2,d1,d0}`，新写口的三个操作数为触发脉冲、使能及拼接结果，读口 0 改读低 8 位。
+- **物理打包**　可选 `-pack-narrow=1` 在标组前按相同事件和使能分组。仅处理无符号、二态、常量初值、宽度至多 8 位的单写标量，沿用符号及固定点保护，有调试绑定时跳过。每组至少四项、总宽至多 64 位。例中四个 8 位数据按高至低拼成 `{d3,d2,d1,d0}`，新写口的三个操作数为触发脉冲、使能及拼接结果，读口 0 改读低 8 位。可选 `-bitplanes=1`（默认 0）进一步对无形状二态单比特标量状态按事件门、写口结构与跨岛消费者签名做至多 64 位的结构化位平面转置，并在图元数据中保留逻辑状态反向投影表，确保 `dumpState`、回门与波形输出保持原逻辑状态视图。
 
 - **做什么**　为同一事件门和使能的剩余写打候选组标签，供分图定序、复制限制和共享守卫规划使用。
 - **何时适用**　写口及声明化简后，六种规范写口可按 `(fire ValueId, enable ValueId)` 跨状态和写种类分组，锁存器的 fire 键为空。至少两成员时，按首成员图序从 1 编号，写 `grhsim.simplify.state.write-group`。开关关或成员落单时移除已有整数注记。实际合组还受容量、`writerOrder`、轮首读、依赖、终止调用边界和 F54 的同组事件门约束。定序据此选候选组，含已标注写口的节点不能接收复制，同组同使能的相邻写可共享守卫。
@@ -683,6 +683,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 | 入口及参数 | 默认 | 行为 | 代码位置 |
 | --- | --- | --- | --- |
 | `-gen-wordmatch-debug` | 关 | 设为 1 时输出匹配诊断，不启用匹配。 | `lib/transform/grhsim-simplify/wordmatch.cpp` |
+| `-gen-bitplane-stats` | 关 | 配合 `-bitplanes=1` 时设为 1 输出位平面转置筛选与分组诊断。 | `lib/transform/grhsim-simplify/bitplane-transpose.cpp` |
 | `-gen-p8-local-reduce`、`-gen-p8-local-reduce-min` | 1、4 | 局部归约开关与最小扇入。0 关闭归约；扇入低于 2 或解析失败时回退到 4。 | `lib/transform/grhsim-simplify/local-rules.cpp` |
 | `-gen-p8-shannon-exit` | 1 | 0 关闭 Shannon 提前退出改写。 | `lib/transform/grhsim-simplify/local-rules.cpp` |
 | `-gen-p8-shannon-min-cost`、`-gen-p8-shannon-cold-cost`、`-gen-p8-shannon-mask-cost`、`-gen-p8-shannon-shared-cost`、`-gen-p8-shannon-two-min` | 40、32、40、40、20 | 分别控制普通、冷谓词、掩码、共享及双侧分支的代价门槛。低于 4 或解析失败时回退到各自默认值。 | `lib/transform/grhsim-simplify/local-rules.cpp` |

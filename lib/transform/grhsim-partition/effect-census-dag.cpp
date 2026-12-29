@@ -27,9 +27,11 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <ranges>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -518,11 +520,10 @@ struct DagEvidence {
     std::size_t writeEffectCount = 0;
 };
 
-Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggregation& aggregation,
-             std::span<const CensusNode> owners, std::size_t nodeCount, DagEvidence* evidence = nullptr,
-             bool trackPureData = false, const StateCut* cut = nullptr)
+void addDagEdges(Dag& dag, const Graph& graph, const EventAnalysis& analysis,
+                 const EffectAggregation& aggregation, std::span<const CensusNode> owners,
+                 DagEvidence* evidence, bool trackPureData, const StateCut* cut)
 {
-    auto dag = Dag(nodeCount);
     const auto opOwner = [&](OperationId operation) {
         return operation ? owners[operation.index] : kNoCensusNode;
     };
@@ -542,10 +543,9 @@ Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggr
             evidence->writeEffectCount += writes;
     }
 
-    for (const auto operation : graph.operations()) {
+    const auto addOperation = [&](OperationId operation) {
         const auto node = opOwner(operation);
-        if (node == kNoCensusNode)
-            continue;
+        if (node == kNoCensusNode) return;
         const auto kind = graph.opKind(operation);
         if (isRead(kind)) {
             if (evidence && !evidence->readExamples[node])
@@ -582,12 +582,20 @@ Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggr
                     evidence->candidates[node].push_back({producer, operation, value});
             }
         }
-    }
+    };
+    for (auto op : graph.operations()) addOperation(op);
     for (const auto& [before, after] : aggregation.writerOrder)
         dag.add(opOwner(before), opOwner(after), writerOrder);
     for (const auto& [before, after] : aggregation.callOrder)
         dag.add(opOwner(before), opOwner(after), effectOrder);
+}
 
+Dag buildDag(const Graph& graph, const EventAnalysis& analysis, const EffectAggregation& aggregation,
+             std::span<const CensusNode> owners, std::size_t nodeCount, DagEvidence* evidence = nullptr,
+             bool trackPureData = false, const StateCut* cut = nullptr)
+{
+    auto dag = Dag(nodeCount);
+    addDagEdges(dag, graph, analysis, aggregation, owners, evidence, trackPureData, cut);
     return dag;
 }
 
@@ -1606,13 +1614,46 @@ struct SerialEventPlan {
     static uint32_t laneOf(CensusNode) { return 0u; }
 };
 
+bool sinkSplitEnabled() noexcept
+{
+    return core::generationFlag("w15-sink-split", true);
+}
+
+bool treeR2SplitEnabled() noexcept
+{
+    return core::generationFlag("w15-tree-r2-split", false);
+}
+
+bool postB1SplitEnabled() noexcept
+{
+    return core::generationFlag("w15-post-b1-split", false);
+}
+
+bool megaConeEnabled() noexcept
+{
+    return treeR2SplitEnabled() || postB1SplitEnabled();
+}
+
+constexpr uint64_t kMaxBoxEmissionCost = 6000;
+constexpr std::size_t kMegaMaxWays = 6;
+constexpr std::size_t kMegaMaxValues = 2560;
+constexpr std::size_t kMegaMaxBytes = 8192;
+
+bool hierMegaBoxGuardEnabled(const Schedule& schedule) noexcept
+{
+    return megaConeEnabled() && schedule.capacity > 1 && schedule.stateCut &&
+           schedule.stateCut->hierarchical && core::generationSize("w13-tree-split", 0) >= 2;
+}
+
 class ParallelEventPlan {
 public:
-    ParallelEventPlan(const Schedule& schedule, const EventNodeOwnership& ownership, const Dag& dag,
-                      std::span<const uint32_t> splitGroups = {})
+    ParallelEventPlan(const Graph& graph, const Schedule& schedule, const EventNodeOwnership& ownership,
+                      const Dag& dag, std::span<const uint32_t> splitGroups = {})
         : finiteSiblings(schedule.stateCut && !schedule.stateCut->hierarchical),
           bundleRegisterWakes(schedule.cacheGroups == 1),
-          splitGroups_(splitGroups)
+          splitGroups_(splitGroups),
+          hierMegaGuard_(hierMegaBoxGuardEnabled(schedule)),
+          maxBoxEmissionCost_(kMaxBoxEmissionCost)
     {
         if (schedule.stateCut) {
             lanes.reserve(ownership.representatives.size());
@@ -1628,6 +1669,17 @@ public:
                 }
             }
         }
+        if (hierMegaGuard_) {
+            emissionCost_.assign(ownership.representatives.size(), 4);
+            for (const auto op : schedule.units) {
+                if (op.index >= ownership.ownerByOp.size()) continue;
+                const auto u = ownership.ownerByOp[op.index];
+                if (u != kNoCensusNode && u < emissionCost_.size()) {
+                    emissionCost_[u] += guide::estimateEmissionSize(
+                        graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
+                }
+            }
+        }
     }
 
     bool canContract(CensusNode from, CensusNode into) const
@@ -1636,7 +1688,21 @@ public:
             ((from < splitGroups_.size() && splitGroups_[from] != 0) ||
              (into < splitGroups_.size() && splitGroups_[into] != 0)))
             return false;
-        if (!lanes.empty()) return lanes[from] == lanes[into];
+        if (!lanes.empty() && lanes[from] != lanes[into])
+            return false;
+        if (hierMegaGuard_ && from < emissionCost_.size() && into < emissionCost_.size()) {
+            const uint64_t cFrom = emissionCost_[from];
+            const uint64_t cInto = emissionCost_[into];
+            constexpr uint64_t kMinSubstantialPiece = 600;
+            constexpr uint64_t kMinLeafOntoFullBox = 160;
+            if (cFrom + cInto > maxBoxEmissionCost_ &&
+                ((cFrom >= kMinSubstantialPiece && cInto >= kMinSubstantialPiece) ||
+                 (std::max(cFrom, cInto) >= maxBoxEmissionCost_ &&
+                  std::min(cFrom, cInto) >= kMinLeafOntoFullBox))) {
+                return false;
+            }
+        }
+        if (!lanes.empty()) return true;
         if (frontiers_.empty()) return true;
         const auto& left = frontiers_[from];
         const auto& right = frontiers_[into];
@@ -1645,6 +1711,8 @@ public:
 
     void contracted(CensusNode from, CensusNode into)
     {
+        if (hierMegaGuard_ && from < emissionCost_.size() && into < emissionCost_.size())
+            emissionCost_[into] += emissionCost_[from];
         if (frontiers_.empty()) return;
         frontiers_[into].releases |= frontiers_[from].releases;
         frontiers_[into].waits |= frontiers_[from].waits;
@@ -1663,6 +1731,9 @@ private:
     };
     std::vector<WarFrontier> frontiers_;
     std::span<const uint32_t> splitGroups_;
+    bool hierMegaGuard_ = false;
+    uint64_t maxBoxEmissionCost_ = kMaxBoxEmissionCost;
+    std::vector<uint64_t> emissionCost_;
 };
 
 template <typename Plan>
@@ -2523,12 +2594,18 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
                 if (arc.kinds & pureData)
                     upstream[rank[arc.to]].push_back(rank[from]);
     }
+    const bool hierMegaGuard = hierMegaBoxGuardEnabled(schedule);
+    const uint64_t maxBoxEmissionCost = kMaxBoxEmissionCost;
+    std::vector<uint64_t> clusterEmissionCost(hierMegaGuard ? count : 0, 4);
     std::vector<Node> clusters(guided ? count : 0);
     for (const auto op : schedule.units) {
         const auto node = ownership.ownerByOp[op.index];
         if (node == kNoCensusNode)
             continue;
         const auto source = rank[dag.owner(node)];
+        if (hierMegaGuard)
+            clusterEmissionCost[source] += guide::estimateEmissionSize(
+                graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
         if (priceSources && analysis.find(op)->selfEvent != emptyEvent)
             fixed[source] = analysis.find(op)->selfEvent;
         if (guided)
@@ -2608,6 +2685,7 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
         auto effect = emptyEvent;
         bool mixed = false;
         std::size_t weight = 0, external = 0, saved = 0;
+        uint64_t emissionWeight = 0;
         if (activity)
             activity->reset();
         for (std::size_t begin = end; begin != 0;) {
@@ -2621,6 +2699,16 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
             const bool oversized = clusterWeight > schedule.capacity;
             if (oversized ? begin + 1 != end : clusterWeight > schedule.capacity - weight)
                 break;
+            if (hierMegaGuard && begin + 1 != end) {
+                const uint64_t cCost = clusterEmissionCost[begin];
+                constexpr uint64_t kMinSubstantialPiece = 600;
+                constexpr uint64_t kMinLeafOntoFullBox = 160;
+                if (emissionWeight + cCost > maxBoxEmissionCost &&
+                    ((cCost >= kMinSubstantialPiece && emissionWeight >= kMinSubstantialPiece) ||
+                     (std::max(cCost, emissionWeight) >= maxBoxEmissionCost &&
+                      std::min(cCost, emissionWeight) >= kMinLeafOntoFullBox)))
+                    break;
+            }
             const auto current = events[order[begin]];
             if (current != event) {
                 if (!structural)
@@ -2638,6 +2726,7 @@ std::vector<CensusNode> packEventClusters(const Graph& graph, const Schedule& sc
             if (effect != emptyEvent && event != effect)
                 break;
             weight += clusterWeight;
+            if (hierMegaGuard) emissionWeight += clusterEmissionCost[begin];
             external += publications[begin];
             long double execution = schedule.fixedCost;
             if (activity)
@@ -3199,282 +3288,750 @@ struct EventPricing {
     StructuralEventCost* cost() { return structural ? &*structural : nullptr; }
 };
 
-// Wave 13 Pillar 1 (-gen-w13-tree-split, default 0): Post-StateCut zero-replication balanced
-// backward-closed splitting of hot monolithic T2 pure expression cones into 2..4 parallel EventNodes
-// inside the SAME CCD island, with strict anti-contraction splitGroup protection.
-std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& schedule,
-                                           const EffectAggregation& aggregation,
-                                           EventNodeOwnership& ownership,
-                                           const guide::Model* costModel)
+// Zero-allocation span check matching StructuralEventCost::sharedTaskEnable:
+// returns the single shared non-returning systemTask predicate when the entire
+// operation span is purely local argument compute for that predicate (so shape.cpp
+// wraps the whole emitted node behind `if (enable)`).
+ValueId sharedTaskEnableSpan(const Graph& graph, std::span<const OperationId> ops)
 {
-    const std::size_t splitWays = core::generationSize("w13-tree-split", 0u);
-    if (splitWays < 2 || !schedule.stateCut || !schedule.stateCut->hierarchical)
-        return {};
-
-    const auto& cut = *schedule.stateCut;
-    const std::size_t minTicks = core::generationSize("w13-tree-min-ticks", 1500u);
-    const std::size_t maxValues = std::clamp<std::size_t>(core::generationSize("w13-tree-max-values", 8u), 1u, 32u);
-    const std::size_t maxBytes = std::clamp<std::size_t>(core::generationSize("w13-tree-max-bytes", 128u), 1u, 2048u);
-    const std::size_t maxPerIsland = splitWays >= 4 ? 24u : 12u;
-    const bool hasGuide = costModel && costModel->sampleCount() > 0;
-
-    const std::size_t numIslands = std::max<std::size_t>(1u, cut.islandCount);
-    std::vector<uint32_t> splitGroupByNode(ownership.representatives.size(), 0u);
-    std::vector<std::size_t> addedInIsland(numIslands, 0u);
-    uint32_t nextSplitGroup = 1u;
-    std::size_t totalSplits = 0;
-    double totalSplitTicks = 0.0;
-
-    auto resultBytes = [&](OperationId op) -> std::optional<std::size_t> {
-        const auto res = graph.opResults(op);
-        if (res.size() != 1) return std::nullopt;
-        const auto val = res.front();
-        if (graph.valueType(val) == ValueType::String) return std::nullopt;
-        const auto width = graph.valueWidth(val);
-        if (width <= 0) return std::nullopt;
-        const std::size_t elemBytes = static_cast<std::size_t>((width + 7) / 8);
-        std::size_t elems = 1;
-        for (const auto dim : graph.valueShape(val)) {
-            if (dim <= 0) return std::nullopt;
-            elems *= static_cast<std::size_t>(dim);
-            if (elems * elemBytes > maxBytes) return std::nullopt;
+    ValueId enable;
+    for (const auto operation : ops) {
+        const auto kind = graph.opKind(operation);
+        if (kind != sim::op::systemTask) {
+            if (isInputSample(graph, operation) || !simplify::removableLocally(graph, operation)) return {};
+            continue;
         }
-        return elems * elemBytes;
+        if (isDelayedDisplay(graph, operation) || !graph.opResults(operation).empty()) return {};
+        const auto process = readAttribute<std::string>(graph, operation, "procKind");
+        if (process == "initial" || process == "final") return {};
+        const auto operands = graph.opOperands(operation);
+        if (operands.size() < 2) return {};
+        const auto predicate = operands[1];
+        if (enable && enable != predicate) return {};
+        enable = predicate;
+    }
+    return enable;
+}
+
+std::pair<double, uint64_t> estimateClusterLiveTicks(const Graph& graph, std::span<const OperationId> ops,
+                                                     const guide::Model* costModel, bool megaCone)
+{
+    uint64_t cost = 4;
+    for (auto op : ops)
+        cost += guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
+    const bool guided = costModel && costModel->sampleCount() > 0;
+    double ticks = static_cast<double>(ops.size());
+    if (guided) {
+        ticks = static_cast<double>(std::clamp<uint64_t>(
+            costModel->calibratedNodeWeight(cost, ops, megaCone ? 0.0 : -1.0),
+            1, std::max<uint64_t>(cost * 8, 65536)));
+    }
+    if (megaCone && ops.size() >= 64) {
+        // Prevent dormant single-predicate systemTask monoliths behind `if (taskEnable)`
+        // from inflating islandCP and masking hot critical-path candidates.
+        if (const auto enable = sharedTaskEnableSpan(graph, ops)) {
+            const double enProb = guided ? std::clamp(costModel->trueProb(enable), 0.0, 1.0) : 0.01;
+            if (enProb < 0.10)
+                ticks = 28.0 + ticks * enProb;
+        }
+    }
+    return {ticks, cost};
+}
+
+bool isStructuralSpineOp(OperationKind kind) noexcept
+{
+    return kind == dialect::grh::op::concat ||
+           kind == dialect::grh::op::arrayCreate ||
+           kind == dialect::grh::op::combArrayUpdate ||
+           kind == dialect::grh::op::replicate ||
+           kind == dialect::grh::op::sliceStatic ||
+           kind == dialect::grh::op::sliceArray ||
+           kind == dialect::grh::op::assign ||
+           kind == sim::op::bitpack;
+}
+
+// A cut is a set of disjoint backward-closed branches and one residual join.
+// The join keeps the original representative, including all visible outputs.
+struct FanInCut {
+    double gain = 0;
+    std::size_t ways = 0;
+    std::vector<uint8_t> branch; // 0 = join, 1..ways = independent producers
+};
+
+template <typename ResolveOwner>
+FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
+                      std::span<const OperationId> ops, OperationId root,
+                      CensusNode owner, ResolveOwner&& resolveOwner,
+                      std::span<const double> finish, double start, double ticks,
+                      std::size_t maxWays, std::size_t maxValues, std::size_t maxBytes,
+                      bool hot, bool megaMode = false,
+                      const std::unordered_set<uint32_t>* anchoredOps = nullptr,
+                      const LocalValues* phaseVisible = nullptr)
+{
+    const auto n = ops.size();
+    if (n < 16 || maxWays < 2) return {};
+    maxWays = std::min<std::size_t>(maxWays, 8);
+    std::unordered_map<uint32_t, uint32_t> local;
+    local.reserve(n);
+    std::unordered_set<OperationId, OperationIdHash> written;
+    std::vector<std::vector<uint32_t>> pred(n), succ(n);
+    std::vector<double> work(n), ready(n), subtree(n);
+    std::vector<uint8_t> join(n);
+    double total = 0;
+    // schedule.units is SSA ordered, but an aggregate's representative is
+    // its FIRST effect, not necessarily the last member or its only sink.
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto op = ops[i];
+        const auto kind = graph.opKind(op);
+        const auto effect = operationEffect(graph, op);
+        bool externalPhaseUse = false;
+        if (phaseVisible) {
+            for (const auto res : graph.opResults(op)) {
+                if (phaseVisible->contains(res) || graph.valueIsOutput(res) || graph.valueIsInout(res)) {
+                    externalPhaseUse = true;
+                    break;
+                }
+                for (const auto& use : graph.valueUsers(res)) {
+                    if (analysis.outsideUserReasons(use.operation, use.operandIndex)) {
+                        externalPhaseUse = true;
+                        break;
+                    }
+                }
+                if (externalPhaseUse) break;
+            }
+        }
+        const bool anchoredDecode = anchoredOps && anchoredOps->contains(op.index);
+        join[i] = op == root || anchoredDecode || externalPhaseUse || kind == simplify::fixedPoint ||
+                  (effect != OpEffect::Pure && effect != OpEffect::ReadState) ||
+                  analysis.find(op)->selfEvent != emptyEvent;
+        if (isWrite(kind)) written.insert(stateDeclaration(graph, op));
+        // No RAW edge kind exists in the census. Keep a possible RAW pair
+        // local. Extracting an earlier read exposes only a forward WAR.
+        if (effect == OpEffect::ReadState &&
+            (!isRead(kind) || written.contains(stateDeclaration(graph, op)))) join[i] = 1;
+        const auto inputs = graph.opOperands(op);
+        for (std::size_t j = 0; j < inputs.size(); ++j) {
+            const auto def = graph.valueDef(inputs[j]);
+            if (!def) continue;
+            const auto source = resolveOwner(def);
+            if (source == owner) {
+                const auto it = local.find(def.index);
+                if (it == local.end() || !analysis.isComputeUse(op, j)) return {};
+                const auto p = it->second;
+                join[i] |= join[p]; // forward closure of every anchored operation
+                pred[i].push_back(p);
+                succ[p].push_back(i);
+            } else if (source < finish.size() && analysis.isComputeUse(op, j)) {
+                ready[i] = std::max(ready[i], finish[source]);
+            }
+        }
+        local.emplace(op.index, i);
+        work[i] = guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
+        total += work[i];
+    }
+    if (total <= 0 || !local.contains(root.index)) return {};
+    if (megaMode) {
+        // Multi-output clusters can have multiple terminal sinks with no intra-cluster
+        // successors; keep all terminal sinks in the join.
+        for (uint32_t i = 0; i < n; ++i)
+            if (succ[i].empty()) join[i] = 1;
+    }
+    std::vector<std::size_t> remaining(n);
+    std::priority_queue<std::pair<double, uint32_t>> sinks;
+    double joinCost = 0, joinReady = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        work[i] *= ticks / total;
+        if (join[i]) {
+            joinCost += work[i];
+            joinReady = std::max(joinReady, ready[i]);
+            continue;
+        }
+        // Every movable member must reach a join through compute uses.
+        if (succ[i].empty()) return {};
+        remaining[i] = std::ranges::count_if(succ[i], [&](auto v) { return !join[v]; });
+        subtree[i] = work[i];
+        for (auto p : pred[i]) subtree[i] += subtree[p] / succ[p].size();
+        if (!remaining[i]) sinks.emplace(subtree[i], i);
+    }
+
+    // Count each distinct published result once, even on a reconvergent path.
+    // Reject unknown sizes and check the product before multiplying array extents.
+    auto resultBytes = [&](uint32_t i) -> std::size_t {
+        const auto res = graph.opResults(ops[i]);
+        if (res.size() != 1 || graph.valueType(res.front()) == ValueType::String) return maxBytes + 1;
+        const auto width = graph.valueWidth(res.front());
+        if (width <= 0) return maxBytes + 1;
+        std::size_t bytes = (static_cast<std::size_t>(width) + 7) / 8;
+        for (auto dim : graph.valueShape(res.front())) {
+            if (dim <= 0 || static_cast<std::size_t>(dim) > maxBytes / bytes) return maxBytes + 1;
+            bytes *= static_cast<std::size_t>(dim);
+        }
+        return bytes;
     };
 
-    const unsigned rounds = splitWays >= 4 ? 2u : 1u;
-    for (unsigned round = 0; round < rounds; ++round) {
-        const std::size_t nNodes = ownership.representatives.size();
-        std::vector<std::vector<OperationId>> nodeOps(nNodes);
-        for (const auto op : schedule.units) {
-            if (op.index >= ownership.ownerByOp.size()) continue;
-            const auto node = ownership.ownerByOp[op.index];
-            if (node == kNoCensusNode || node < aggregation.nodes.size() || node >= nNodes) continue;
-            if (ownership.decodeFamilyByNode[node] != kNoCensusNode) continue;
-            nodeOps[node].push_back(op);
+    struct Component {
+        double cost = 0, release = 0;
+        std::size_t values = 0, bytes = 0;
+        uint32_t id = 0;
+    };
+    FanInCut best;
+    std::vector<uint32_t> component(n), queue;
+    std::vector<Component> pieces;
+    queue.reserve(n);
+    // Start at the whole anchored frontier. Peel sinks only, including
+    // unary chains leading to deeper forks. Shared inputs bind the remaining
+    // users into one component, so branches never depend on one another.
+    const double residualLimit = (megaMode ? 0.68 : (hot ? 0.65 : 0.40)) * ticks;
+    // A lone prefix only helps if it can execute while the join waits for
+    // another input. No speedup is credited for serial work by itself.
+    const std::size_t minWays = (hot || megaMode) && start > 120 ? 1 : 2;
+    const unsigned maxTrials = megaMode
+        ? std::clamp<unsigned>(static_cast<unsigned>(n / 32), hot ? 96u : 64u, 256u)
+        : (hot ? 48u : 24u);
+    auto peelSink = [&](uint32_t u) {
+        join[u] = 1;
+        joinCost += work[u];
+        joinReady = std::max(joinReady, ready[u]);
+        for (auto p : pred[u])
+            if (--remaining[p] == 0) sinks.emplace(subtree[p], p);
+    };
+    bool evaluate = true;
+    for (unsigned trials = 0; !sinks.empty() && trials < maxTrials;) {
+        if (joinCost > residualLimit) break;
+        if (megaMode) {
+            // Unwrap pure structural gather/assembly spines without burning BFS trial budget.
+            while (!sinks.empty()) {
+                const auto topU = sinks.top().second;
+                if (!isStructuralSpineOp(graph.opKind(ops[topU])) || work[topU] > 0.02 * ticks ||
+                    joinCost + work[topU] > residualLimit)
+                    break;
+                sinks.pop();
+                peelSink(topU);
+                if (pred[topU].size() >= 2 || (minWays == 1 && ready[topU] > 0))
+                    evaluate = true;
+            }
+            if (sinks.empty() || joinCost > residualLimit) break;
         }
-
-        struct CandNode {
-            double estTicks;
-            CensusNode node;
-            uint32_t isl;
-        };
-        std::vector<CandNode> candidates;
-        for (CensusNode u = static_cast<CensusNode>(aggregation.nodes.size()); u < nNodes; ++u) {
-            const auto& ops = nodeOps[u];
-            if (ops.size() < 16) continue;
-            const auto rep = ownership.representatives[u];
-            if (rep.index >= cut.operation.size()) continue;
-            const uint32_t isl = cut.operation[rep.index];
-            if (isl >= numIslands || addedInIsland[isl] >= maxPerIsland) continue;
-
-            uint64_t statCost = 4;
-            for (const auto op : ops)
-                statCost += guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
-            double estTicks = static_cast<double>(ops.size());
-            if (hasGuide) {
-                const uint64_t raw = costModel->calibratedNodeWeight(statCost, ops);
-                const uint64_t maxSane = std::max<uint64_t>(statCost * 8, 65536);
-                estTicks = static_cast<double>(std::clamp<uint64_t>(raw, 1u, maxSane));
+        if (!evaluate || sinks.size() < minWays) {
+            const auto u = sinks.top().second;
+            sinks.pop();
+            peelSink(u);
+            evaluate = pred[u].size() >= 2 || (minWays == 1 && ready[u] > 0);
+            if (megaMode && evaluate) {
+                // Fast-forward through lopsided deep priority-mux / glue spines before O(n) BFS.
+                for (unsigned step = 0; step < 3 && !sinks.empty(); ++step) {
+                    const auto [subW, nextU] = sinks.top();
+                    if (subW <= 0.72 * std::max(1.0, ticks - joinCost) || work[nextU] > 0.004 * ticks ||
+                        joinCost + work[nextU] > residualLimit)
+                        break;
+                    sinks.pop();
+                    peelSink(nextU);
+                }
             }
-            const double thresh = (round == 0) ? static_cast<double>(minTicks) : static_cast<double>(minTicks * 2u);
-            if (estTicks < thresh) continue;
-            candidates.push_back({estTicks, u, isl});
+            continue;
         }
-        if (candidates.empty()) break;
-        std::ranges::stable_sort(candidates, std::greater{}, &CandNode::estTicks);
-
-        std::size_t roundSplits = 0;
-        for (const auto& cand : candidates) {
-            if (addedInIsland[cand.isl] >= maxPerIsland) continue;
-            const CensusNode u = cand.node;
-            const auto& uOps = nodeOps[u];
-            const std::size_t N = uOps.size();
-            const OperationId rootOp = ownership.representatives[u];
-
-            std::unordered_map<uint32_t, uint32_t> opToLoc;
-            opToLoc.reserve(N * 2);
-            uint32_t rootLoc = UINT32_MAX;
-            for (uint32_t i = 0; i < N; ++i) {
-                opToLoc.emplace(uOps[i].index, i);
-                if (uOps[i] == rootOp) rootLoc = i;
-            }
-            if (rootLoc == UINT32_MAX) continue;
-
-            std::vector<std::vector<uint32_t>> inPred(N), inSucc(N);
-            std::vector<double> opW(N, 1.0);
-            double totalW = 0.0;
-            for (uint32_t i = 0; i < N; ++i) {
-                opW[i] = static_cast<double>(
-                    guide::estimateEmissionSize(graph.opKind(uOps[i]), guide::emissionSizeWidth(graph, uOps[i])).value_or(1));
-                totalW += opW[i];
-                for (const auto val : graph.opOperands(uOps[i])) {
-                    const auto def = graph.valueDef(val);
-                    if (!def) continue;
-                    if (const auto it = opToLoc.find(def.index); it != opToLoc.end() && it->second != i) {
-                        inPred[i].push_back(it->second);
-                        inSucc[it->second].push_back(i);
-                    }
-                }
-            }
-            if (totalW <= 1e-6) continue;
-            for (uint32_t i = 0; i < N; ++i) {
-                std::ranges::sort(inPred[i]);
-                inPred[i].erase(std::unique(inPred[i].begin(), inPred[i].end()), inPred[i].end());
-                std::ranges::sort(inSucc[i]);
-                inSucc[i].erase(std::unique(inSucc[i].begin(), inSucc[i].end()), inSucc[i].end());
-            }
-
-            // Approximate exclusive subtree weight to shortlist top 24 split-root candidates in O(N).
-            std::vector<double> subW(N, 0.0);
-            for (uint32_t i = 0; i < N; ++i) {
-                double acc = opW[i];
-                for (uint32_t p : inPred[i])
-                    acc += subW[p] / static_cast<double>(std::max<std::size_t>(1u, inSucc[p].size()));
-                subW[i] = acc;
-            }
-            std::vector<std::pair<double, uint32_t>> rootCands;
-            for (uint32_t i = 0; i < N; ++i) {
-                if (i == rootLoc) continue;
-                const double frac = subW[i] / totalW;
-                if (frac < 0.15 || frac > 0.72) continue;
-                const auto bOpt = resultBytes(uOps[i]);
-                if (!bOpt || *bOpt > maxBytes) continue;
-                rootCands.emplace_back(std::abs(frac - 0.48), i);
-            }
-            std::ranges::stable_sort(rootCands, {}, [](const auto& kv) { return kv.first; });
-            if (rootCands.size() > 24) rootCands.resize(24);
-
-            std::vector<uint8_t> inB(N, 0u), bestInB;
-            std::vector<uint32_t> bfsQ;
-            bfsQ.reserve(N);
-            double bestScore = 1e30;
-            std::size_t bestCntB = 0;
-
-            auto evalSubset = [&](const std::vector<uint8_t>& mask, std::size_t cntB) {
-                if (cntB < 4 || N - cntB < 4 || mask[rootLoc]) return;
-                double wB = 0.0;
-                std::size_t nVals = 0, nBytes = 0;
-                for (uint32_t i = 0; i < N; ++i) {
-                    if (!mask[i]) continue;
-                    wB += opW[i];
-                    bool crosses = false;
-                    for (uint32_t s : inSucc[i]) {
-                        if (!mask[s]) { crosses = true; break; }
-                    }
-                    if (crosses) {
-                        const auto bOpt = resultBytes(uOps[i]);
-                        if (!bOpt) return;
-                        ++nVals;
-                        nBytes += *bOpt;
-                        if (nVals > maxValues || nBytes > maxBytes) return;
-                    }
-                }
-                const double frac = wB / totalW;
-                if (nVals == 0 || frac < 0.25 || frac > 0.65) return;
-                const double sc = std::abs(frac - 0.48) + 0.02 * double(nVals) + 0.001 * double(nBytes);
-                if (sc < bestScore) {
-                    bestScore = sc;
-                    bestInB = mask;
-                    bestCntB = cntB;
-                }
+        evaluate = false;
+        ++trials;
+        pieces.clear();
+        std::ranges::fill(component, UINT32_MAX);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (join[i] || component[i] != UINT32_MAX) continue;
+            auto& c = pieces.emplace_back();
+            c.id = static_cast<uint32_t>(pieces.size() - 1);
+            queue.clear();
+            auto visit = [&](uint32_t v) {
+                if (join[v] || component[v] != UINT32_MAX) return;
+                component[v] = c.id;
+                queue.push_back(v);
             };
-
-            // Method 1: Single-root backward-closed cones.
-            for (const auto& [err, seed] : rootCands) {
-                (void)err;
-                std::ranges::fill(inB, 0u);
-                bfsQ.clear();
-                inB[seed] = 1u;
-                bfsQ.push_back(seed);
-                for (std::size_t qh = 0; qh < bfsQ.size(); ++qh) {
-                    const uint32_t cur = bfsQ[qh];
-                    for (uint32_t p : inPred[cur]) {
-                        if (!inB[p]) { inB[p] = 1u; bfsQ.push_back(p); }
-                    }
-                }
-                evalSubset(inB, bfsQ.size());
-            }
-
-            // Method 2: Multi-root union of independent sub-cones (handles 4..16-way fan-in trees).
-            if (bestInB.empty() && maxValues >= 2) {
-                std::vector<std::pair<double, uint32_t>> multiSeeds;
-                for (uint32_t i = 0; i < N; ++i) {
-                    if (i == rootLoc || inSucc[i].size() != 1) continue;
-                    const uint32_t par = inSucc[i].front();
-                    if (subW[par] <= 0.55 * totalW || subW[i] < 0.05 * totalW || subW[i] > 0.45 * totalW) continue;
-                    const auto bOpt = resultBytes(uOps[i]);
-                    if (!bOpt || *bOpt > maxBytes) continue;
-                    multiSeeds.emplace_back(subW[i], i);
-                }
-                std::ranges::stable_sort(multiSeeds, std::greater{}, [](const auto& kv) { return kv.first; });
-                std::ranges::fill(inB, 0u);
-                std::size_t cntB = 0;
-                double wAcc = 0.0;
-                for (const auto& [sw, seed] : multiSeeds) {
-                    (void)sw;
-                    if (inB[seed] || wAcc >= 0.52 * totalW) continue;
-                    bfsQ.clear();
-                    bfsQ.push_back(seed);
-                    std::vector<uint32_t> newlyAdded;
-                    while (!bfsQ.empty()) {
-                        const uint32_t cur = bfsQ.back();
-                        bfsQ.pop_back();
-                        if (inB[cur]) continue;
-                        inB[cur] = 1u;
-                        newlyAdded.push_back(cur);
-                        for (uint32_t p : inPred[cur])
-                            if (!inB[p]) bfsQ.push_back(p);
-                    }
-                    bool hitsRoot = inB[rootLoc] != 0;
-                    double addW = 0.0;
-                    for (uint32_t x : newlyAdded) addW += opW[x];
-                    if (hitsRoot || (wAcc + addW) > 0.65 * totalW) {
-                        for (uint32_t x : newlyAdded) inB[x] = 0u;
-                        continue;
-                    }
-                    cntB += newlyAdded.size();
-                    wAcc += addW;
-                    evalSubset(inB, cntB);
-                    if (!bestInB.empty() && wAcc >= 0.40 * totalW) break;
+            visit(i);
+            for (std::size_t q = 0; q < queue.size(); ++q) {
+                const auto v = queue[q];
+                c.cost += work[v];
+                c.release = std::max(c.release, ready[v]);
+                for (auto p : pred[v]) visit(p);
+                for (auto s : succ[v]) visit(s);
+                if (remaining[v] != succ[v].size()) {
+                    ++c.values;
+                    c.bytes += resultBytes(v);
                 }
             }
-
-            if (bestInB.empty() || bestCntB < 4) continue;
-            // Pick the topologically last op in bestInB as the new semantic node's representative.
-            uint32_t newRootLoc = UINT32_MAX;
-            for (uint32_t i = static_cast<uint32_t>(N); i-- > 0;) {
-                if (bestInB[i]) { newRootLoc = i; break; }
-            }
-            if (newRootLoc == UINT32_MAX) continue;
-
-            const auto newNode = static_cast<CensusNode>(ownership.representatives.size());
-            if (newNode >= kNoCensusNode) break;
-            ownership.representatives.push_back(uOps[newRootLoc]);
-            ownership.decodeFamilyByNode.push_back(kNoCensusNode);
-            const uint32_t grp = splitGroupByNode[u] ? splitGroupByNode[u] : nextSplitGroup++;
-            splitGroupByNode[u] = grp;
-            splitGroupByNode.push_back(grp);
-            for (uint32_t i = 0; i < N; ++i)
-                if (bestInB[i]) ownership.ownerByOp[uOps[i].index] = newNode;
-
-            ++addedInIsland[cand.isl];
-            ++totalSplits;
-            ++roundSplits;
-            totalSplitTicks += cand.estTicks;
         }
-        if (roundSplits == 0) break;
+        if (pieces.size() < minWays) continue;
+        // Keep small or expensive-to-publish inputs local when the whole
+        // frontier exceeds the interface budget. No partial component moves.
+        std::ranges::stable_sort(pieces, std::greater{}, &Component::cost);
+        std::size_t values = 0, bytes = 0;
+        double residual = joinCost, release = joinReady;
+        std::vector<uint8_t> bin(pieces.size());
+        std::erase_if(pieces, [&](const Component& c) {
+            if (!c.values || c.values > maxValues - values || c.bytes > maxBytes - bytes) {
+                residual += c.cost;
+                release = std::max(release, c.release);
+                return true;
+            }
+            values += c.values;
+            bytes += c.bytes;
+            return false;
+        });
+        if (residual > residualLimit) continue;
+        for (std::size_t ways = minWays; ways <= std::min(maxWays, pieces.size()); ++ways) {
+            // Schedule heavy pieces first. All inputs of a packed branch must
+            // be ready before it starts. Charge one cross-lane wait on the
+            // critical branch plus publication and extra dispatch overhead.
+            std::array<double, 8> load{}, arrival{};
+            for (std::size_t j = 0; j < pieces.size(); ++j) {
+                const auto& c = pieces[j];
+                std::size_t b = j < ways ? j : 0;
+                for (std::size_t l = 1; j >= ways && l < ways; ++l)
+                    if (std::max(arrival[l], c.release) + load[l] < std::max(arrival[b], c.release) + load[b])
+                        b = l;
+                load[b] += c.cost;
+                arrival[b] = std::max(arrival[b], c.release);
+                bin[c.id] = static_cast<uint8_t>(b + 1);
+            }
+            double last = 0;
+            for (std::size_t l = 0; l < ways; ++l)
+                last = std::max(last, arrival[l] + load[l]);
+            // Inside one shared-L3 island, all values from branch b to join
+            // share one task-completion atomic wait and contiguous storage lines.
+            const double overhead = megaMode
+                ? (110.0 + 16.0 * ways + 0.08 * values + 0.08 * bytes)
+                : (120.0 + 12.0 * ways + 4.0 * values + 0.25 * bytes);
+            const double gain = start + ticks - (std::max(release, last + overhead) + residual);
+            const double wideMinGain = megaMode ? 220.0 : 400.0;
+            if (gain <= best.gain || ((values > 8 || bytes > 128) && gain < wideMinGain)) continue;
+            best.gain = gain;
+            best.ways = ways;
+            best.branch.resize(n);
+            for (uint32_t i = 0; i < n; ++i)
+                best.branch[i] = join[i] ? 0 : bin[component[i]];
+        }
+    }
+    return best;
+}
+
+std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& schedule,
+                                           const EffectAggregation& aggregation,
+                                           EventNodeOwnership& ownership, const guide::Model* costModel,
+                                           Dag& dag, std::span<const CensusNode> order,
+                                           const EventAnalysis& analysis)
+{
+    const bool sinkSplit = sinkSplitEnabled();
+    const bool r2Split = treeR2SplitEnabled();
+    const bool megaCone = megaConeEnabled();
+    const auto rawSplitWays = core::generationSize("w13-tree-split", 0);
+    const auto splitWays = std::min<std::size_t>(4, rawSplitWays);
+    if (splitWays < 2 || !schedule.stateCut || !schedule.stateCut->hierarchical ||
+        order.size() != ownership.representatives.size()) return {};
+
+    const auto begin = std::chrono::steady_clock::now();
+    const auto& cut = *schedule.stateCut;
+    const auto ways = std::min<std::size_t>(splitWays, cut.lanesPerIsland);
+    if (ways < 2) return {};
+    const auto megaWays = megaCone && rawSplitWays >= 4
+        ? std::min<std::size_t>({std::size_t(8), kMegaMaxWays, std::size_t(cut.lanesPerIsland)})
+        : ways;
+    const auto p = cut.islandCount;
+    const auto minTicks = core::generationSize("w13-tree-min-ticks", 1400);
+    const auto hotTicks = core::generationSize("w13-tree-min-ticks", 600);
+    const bool debug = core::generationFlag("mtask-debug");
+    const auto maxValues = std::min<std::size_t>(16, core::generationSize("w13-tree-max-values", 16));
+    const auto maxBytes = std::min<std::size_t>(256, core::generationSize("w13-tree-max-bytes", 256));
+    const auto megaMaxValues = kMegaMaxValues;
+    const auto megaMaxBytes = kMegaMaxBytes;
+    const std::size_t taskBudget = (megaCone ? 36 : 24) * std::size_t(p);
+
+    std::unordered_set<uint32_t> decodeRowOps;
+    if (megaCone) {
+        for (const auto& fam : schedule.decodeFamilies) {
+            if (const auto inDef = graph.valueDef(fam.input)) decodeRowOps.insert(inDef.index);
+            for (const auto& row : fam.rows) decodeRowOps.insert(row.operation.index);
+        }
     }
 
-    if (totalSplits == 0) return {};
-    if (core::generationFlag("mtask-debug")) {
-        std::fprintf(stderr, "[w13-tree-split] ways=%zu splits=%zu totalEstTicks=%.0f isl=[",
-                     splitWays, totalSplits, totalSplitTicks);
-        for (std::size_t c = 0; c < numIslands; ++c)
-            std::fprintf(stderr, "%s%zu", c ? "," : "", addedInIsland[c]);
+    const auto initialN = order.size();
+    std::vector<uint32_t> groups(initialN, 0);
+    std::unordered_map<uint32_t, std::size_t> groupBranchCount;
+    std::vector<std::size_t> added(p);
+    std::array<std::size_t, 9> counts{};
+    std::size_t sinkSplits = 0;
+    std::size_t round2Splits = 0;
+    uint32_t nextGroup = 1;
+    const unsigned maxRounds = r2Split ? 2u : 1u;
+
+    for (unsigned round = 0; round < maxRounds; ++round) {
+        std::vector<CensusNode> curOrder;
+        if (round == 0) curOrder.assign(order.begin(), order.end());
+        else curOrder = dag.topologicalOrder();
+        const auto curN = ownership.representatives.size();
+        if (curOrder.size() != curN) break;
+
+        // Before lane assignment, estimate input readiness and slack on the current
+        // event DAG, including WAR, writer and effect ordering constraints.
+        std::vector<std::vector<OperationId>> nodeOps(curN);
+        for (auto op : schedule.units) {
+            const auto u = ownership.ownerByOp[op.index];
+            if (u < curN) nodeOps[u].push_back(op);
+        }
+        std::vector<double> start(curN), finish(curN), tail(curN), islandCP(p);
+        std::vector<uint32_t> island(curN);
+        for (auto u : curOrder) {
+            island[u] = cut.operation[ownership.representatives[u].index];
+            const auto [ticks, _] = estimateClusterLiveTicks(graph, nodeOps[u], costModel, megaCone);
+            finish[u] = start[u] + ticks;
+            for (auto arc : dag.outgoing[u]) start[arc.to] = std::max(start[arc.to], finish[u]);
+            if (island[u] < p) islandCP[island[u]] = std::max(islandCP[island[u]], finish[u]);
+        }
+        const double meanCP = std::accumulate(islandCP.begin(), islandCP.end(), 0.0) / std::max(1u, p);
+        struct Candidate {
+            CensusNode node;
+            double priority;
+            bool hot;
+        };
+        std::vector<Candidate> candidates;
+        std::vector<double> peak(p), peakSink(p), peakGain(p);
+        std::vector<std::size_t> considered(p);
+        for (auto it = curOrder.rbegin(); it != curOrder.rend(); ++it) {
+            const auto u = *it;
+            for (auto arc : dag.outgoing[u])
+                tail[u] = std::max(tail[u], finish[arc.to] - start[arc.to] + tail[arc.to]);
+            const double ticks = finish[u] - start[u];
+            const auto c = island[u];
+            if (c >= p || nodeOps[u].size() < 16) continue;
+            if (!sinkSplit && u < aggregation.nodes.size()) continue;
+            if (!megaCone && ownership.decodeFamilyByNode[u] != kNoCensusNode) continue;
+            if (round > 0 && (groups[u] == 0 || nodeOps[u].size() < 512 ||
+                              ticks < std::max<double>(1100.0, static_cast<double>(hotTicks))))
+                continue;
+            const double ratio = islandCP[c] / std::max(1.0, meanCP);
+            const bool hot = ratio > 1.0;
+            peak[c] = std::max(peak[c], ticks);
+            if (u < aggregation.nodes.size()) peakSink[c] = std::max(peakSink[c], ticks);
+            if (ticks < (hot ? hotTicks : minTicks)) continue;
+            const double slack = std::max(0.0, islandCP[c] - finish[u] - tail[u]);
+            const double boost = ratio * ratio;
+            candidates.push_back({u, ticks * boost / (1.0 + slack / ticks), hot});
+        }
+        std::ranges::stable_sort(candidates, std::greater{}, [](const Candidate& c) {
+            return std::pair{c.hot, c.priority};
+        });
+
+        std::vector<CensusNode> joins;
+        std::vector<uint8_t> expectWar;
+        for (const auto& candidate : candidates) {
+            const auto u = candidate.node;
+            const auto c = island[u];
+            const auto& ops = nodeOps[u];
+            const auto ticks = finish[u] - start[u];
+            const bool isMega = megaCone && (ticks >= 1400.0 || ops.size() >= 1800);
+            const bool exposed = candidate.hot;
+            const std::size_t maxPerIsland = megaCone ? (exposed ? 72 : 36) : (exposed ? 48 : 24);
+            if (added[c] >= maxPerIsland || (groups.size() - initialN) >= taskBudget) continue;
+
+            const std::size_t targetMaxWays = (isMega && (ticks >= 2200.0 || ops.size() >= 3600)) ? megaWays : ways;
+            std::size_t groupBudget = targetMaxWays;
+            if (groups[u] != 0) {
+                const auto curProducers = groupBranchCount[groups[u]];
+                if (curProducers >= megaWays) continue;
+                groupBudget = std::min(groupBudget, megaWays - curProducers);
+            }
+            const auto budget = std::min({groupBudget, maxPerIsland - added[c],
+                                          taskBudget - (groups.size() - initialN)});
+            if (budget < 2) continue;
+            if (!std::ranges::all_of(ops, [&](OperationId op) { return cut.operation[op.index] == c; }))
+                continue;
+            const bool deep = candidate.hot && ticks >= 2000;
+            ++considered[c];
+            const std::size_t effMaxValues = isMega ? megaMaxValues : std::min<std::size_t>(maxValues, deep ? 16 : 8);
+            const std::size_t effMaxBytes = isMega ? megaMaxBytes : std::min<std::size_t>(maxBytes, deep ? 256 : 128);
+            const auto resolveDirect = [&](OperationId def) { return ownership.ownerByOp[def.index]; };
+            const auto plan = findFanInCut(graph, analysis, ops, ownership.representatives[u], u, resolveDirect,
+                                           finish, start[u], ticks, budget, effMaxValues, effMaxBytes,
+                                           candidate.hot, isMega, megaCone ? &decodeRowOps : nullptr, nullptr);
+            peakGain[c] = std::max(peakGain[c], plan.gain);
+            const double threshold = (candidate.hot || isMega)
+                ? std::min(180.0, 0.30 * hotTicks)
+                : std::min(250.0, 0.30 * minTicks);
+            if (!plan.ways || plan.gain < threshold) continue;
+            const auto base = ownership.representatives.size();
+            if (base + plan.ways > kNoCensusNode) break;
+            if (round == 0) sinkSplits += u < aggregation.nodes.size();
+            else ++round2Splits;
+            joins.insert(joins.end(), plan.ways, u);
+            if (debug) {
+                expectWar.resize(joins.size());
+                std::unordered_set<OperationId, OperationIdHash> writes;
+                for (auto op : ops)
+                    if (isWrite(graph.opKind(op))) writes.insert(stateDeclaration(graph, op));
+                for (std::size_t i = 0; i < ops.size(); ++i)
+                    if (plan.branch[i] && isRead(graph.opKind(ops[i])) &&
+                        writes.contains(stateDeclaration(graph, ops[i])))
+                        expectWar[base - curN + plan.branch[i] - 1] = 1;
+            }
+            const uint32_t grp = groups[u] ? groups[u] : nextGroup++;
+            groups[u] = grp;
+            groups.insert(groups.end(), plan.ways, grp);
+            groupBranchCount[grp] += plan.ways;
+            ownership.representatives.resize(base + plan.ways);
+            ownership.decodeFamilyByNode.resize(base + plan.ways, kNoCensusNode);
+            for (std::size_t i = 0; i < ops.size(); ++i) {
+                if (!plan.branch[i]) continue;
+                const auto node = static_cast<CensusNode>(base + plan.branch[i] - 1);
+                ownership.ownerByOp[ops[i].index] = node;
+                ownership.representatives[node] = ops[i]; // last in SSA order
+            }
+            if (plan.ways < counts.size()) ++counts[plan.ways];
+            added[c] += plan.ways;
+        }
+        if (debug && round == 0) {
+            for (uint32_t c = 0; c < p; ++c)
+                std::fprintf(stderr, "  [isl %u tree] cp=%.0f peak=%.0f peakSink=%.0f candidates=%zu bestGain=%.0f\n",
+                             c, islandCP[c], peak[c], peakSink[c], considered[c], peakGain[c]);
+        }
+        if (groups.size() == curN) break;
+
+        // All effect owners (including writer/call ordering endpoints) are
+        // unchanged. Rebuild from the final operation owners, including users
+        // outside the cuts. Coalescing ORs data/pureData and WAR on a branch
+        // feeding a write of the same state. The only new internal arcs point
+        // branch -> join, so contracting each group recovers the old DAG.
+        auto split = buildDag(graph, analysis, aggregation, ownership.ownerByOp, groups.size(), nullptr,
+                              schedule.eventContract || schedule.exactWakeSources, &cut);
+        split.coalesce();
+        if (debug) {
+            // Several new arcs can project onto one original pair in this round.
+            const auto project = [&](CensusNode u) { return u < curN ? u : joins[u - curN]; };
+            Dag projected(curN);
+            for (CensusNode u = 0; u < split.outgoing.size(); ++u) {
+                bool feedsJoin = false;
+                for (const auto arc : split.outgoing[u]) {
+                    const auto v = project(arc.to);
+                    if (project(u) == v) {
+                        if (u < curN || arc.to != v || !(arc.kinds & data))
+                            throw std::logic_error("Invalid internal fan-in cut edge");
+                        if (expectWar[u - curN] && !(arc.kinds & readBeforeWrite))
+                            throw std::logic_error("Missing fan-in read-before-write dependency");
+                        feedsJoin = true;
+                    } else {
+                        projected.add(project(u), v, arc.kinds);
+                    }
+                }
+                if (u >= curN && !feedsJoin)
+                    throw std::logic_error("Missing fan-in cut publication");
+            }
+            projected.coalesce();
+            for (CensusNode u = 0; u < curN; ++u)
+                if (!std::ranges::equal(projected.outgoing[u], dag.outgoing[u], [](Arc a, Arc b) {
+                        return a.to == b.to && a.kinds == b.kinds;
+                    }))
+                    throw std::logic_error("Changed dependency mask after fan-in cut");
+        }
+        dag = std::move(split);
+    }
+
+    if (debug) {
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        std::fprintf(stderr,
+                     "[w13-tree-split] ways=%zu/%zu groups(2/3/4/5/6)=%zu/%zu/%zu/%zu/%zu prefixes=%zu sinkSplits=%zu r2Splits=%zu time=%.3fs isl=[",
+                     ways, megaWays, counts[2], counts[3], counts[4], counts[5], counts[6],
+                     counts[1], sinkSplits, round2Splits, seconds);
+        for (uint32_t c = 0; c < p; ++c) std::fprintf(stderr, "%s%zu", c ? "," : "", added[c]);
         std::fprintf(stderr, "]\n");
     }
-    return splitGroupByNode;
+    if (groups.size() == initialN) return {};
+    return groups;
+}
+
+void splitPostB1MegaClusters(const Graph& graph, Schedule& schedule,
+                             const EffectAggregation& aggregation,
+                             EventNodeOwnership& ownership, const guide::Model* costModel,
+                             Dag& dag, EventClusters& clusters, std::vector<uint32_t>& lanes,
+                             std::vector<uint32_t>& splitGroups, std::span<const OperationId> nba,
+                             const EventAnalysis& analysis)
+{
+    if (!hierMegaBoxGuardEnabled(schedule) || !postB1SplitEnabled() || lanes.empty()) return;
+    const auto rawSplitWays = core::generationSize("w13-tree-split", 0);
+    const auto& cut = *schedule.stateCut;
+    const auto maxWays = std::min<std::size_t>({
+        rawSplitWays >= 4 ? kMegaMaxWays : std::size_t(4),
+        std::size_t(8), std::size_t(cut.lanesPerIsland)});
+    if (maxWays < 2) return;
+
+    const auto oldSize = dag.leaders.size();
+    const uint64_t maxBoxEmissionCost = kMaxBoxEmissionCost;
+    const auto hotTicks = core::generationSize("w13-tree-min-ticks", 600);
+    const auto megaMaxValues = kMegaMaxValues;
+    const auto megaMaxBytes = kMegaMaxBytes;
+    const bool debug = core::generationFlag("mtask-debug");
+
+    std::vector<std::vector<OperationId>> leaderOps(oldSize);
+    for (auto op : schedule.units) {
+        if (op.index >= ownership.ownerByOp.size()) continue;
+        const auto u = ownership.ownerByOp[op.index];
+        if (u == kNoCensusNode) continue;
+        const auto leader = dag.owner(u);
+        if (leader < oldSize) leaderOps[leader].push_back(op);
+    }
+
+    for (CensusNode u = 0; u < oldSize; ++u) {
+        if (dag.leaders[u] != u) dag.outgoing[u].clear();
+        else dag.coalesce(u);
+    }
+    auto topo = dag.topologicalOrder();
+    if (topo.size() != oldSize) return;
+    std::erase_if(topo, [&](CensusNode u) { return dag.leaders[u] != u; });
+
+    std::vector<double> start(oldSize), finish(oldSize);
+    std::vector<uint64_t> emitCosts(oldSize);
+    bool anyCandidate = false;
+    for (auto u : topo) {
+        const auto [ticks, eCost] = estimateClusterLiveTicks(graph, leaderOps[u], costModel, true);
+        emitCosts[u] = eCost;
+        finish[u] = start[u] + ticks;
+        for (auto arc : dag.outgoing[u]) start[arc.to] = std::max(start[arc.to], finish[u]);
+        const bool alreadySplit = u < splitGroups.size() && splitGroups[u] != 0;
+        if (!alreadySplit && eCost > maxBoxEmissionCost && ticks >= static_cast<double>(hotTicks) &&
+            leaderOps[u].size() >= 512)
+            anyCandidate = true;
+    }
+    if (!anyCandidate) return;
+
+    std::unordered_set<uint32_t> decodeRowOps;
+    for (const auto& fam : schedule.decodeFamilies) {
+        if (const auto inDef = graph.valueDef(fam.input)) decodeRowOps.insert(inDef.index);
+        for (const auto& row : fam.rows) decodeRowOps.insert(row.operation.index);
+    }
+    const auto phaseVisible = phasePublications(graph, schedule, nba);
+
+    if (splitGroups.size() < oldSize) splitGroups.resize(oldSize, 0);
+    uint32_t nextGroup = 1;
+    for (auto g : splitGroups) nextGroup = std::max(nextGroup, g + 1);
+
+    const auto p = cut.islandCount;
+    std::vector<std::size_t> postAdded(p);
+    std::vector<CensusNode> joins;
+    std::vector<uint8_t> expectWar;
+    std::size_t splitClusters = 0;
+
+    for (auto u : topo) {
+        if (splitGroups[u] != 0 || emitCosts[u] <= maxBoxEmissionCost) continue;
+        const auto& ops = leaderOps[u];
+        const double ticks = finish[u] - start[u];
+        if (ops.size() < 512 || ticks < static_cast<double>(hotTicks)) continue;
+        const auto c = lanes[u];
+        if (c >= p || postAdded[c] + 2 > 24) continue;
+        if (!std::ranges::all_of(ops, [&](OperationId op) { return cut.operation[op.index] == c; }))
+            continue;
+        const auto budget = std::min<std::size_t>(maxWays, 24 - postAdded[c]);
+        if (budget < 2) continue;
+
+        const auto resolveLeader = [&](OperationId def) -> CensusNode {
+            const auto raw = ownership.ownerByOp[def.index];
+            return raw == kNoCensusNode ? kNoCensusNode : dag.owner(raw);
+        };
+        const OperationId rootOp = std::ranges::find(ops, ownership.representatives[u]) != ops.end()
+            ? ownership.representatives[u]
+            : ops.back();
+        const auto plan = findFanInCut(graph, analysis, ops, rootOp, u, resolveLeader,
+                                       finish, start[u], ticks, budget, megaMaxValues, megaMaxBytes,
+                                       true, true, &decodeRowOps, &phaseVisible);
+        const double threshold = std::min(180.0, 0.30 * static_cast<double>(hotTicks));
+        if (!plan.ways || plan.gain < threshold) continue;
+        const auto base = ownership.representatives.size();
+        if (base + plan.ways > kNoCensusNode) break;
+
+        joins.insert(joins.end(), plan.ways, u);
+        if (debug) {
+            expectWar.resize(joins.size());
+            std::unordered_set<OperationId, OperationIdHash> writes;
+            for (auto op : ops)
+                if (isWrite(graph.opKind(op))) writes.insert(stateDeclaration(graph, op));
+            for (std::size_t i = 0; i < ops.size(); ++i)
+                if (plan.branch[i] && isRead(graph.opKind(ops[i])) &&
+                    writes.contains(stateDeclaration(graph, ops[i])))
+                    expectWar[base - oldSize + plan.branch[i] - 1] = 1;
+        }
+
+        const uint32_t grp = nextGroup++;
+        splitGroups[u] = grp;
+        splitGroups.insert(splitGroups.end(), plan.ways, grp);
+        ownership.representatives[u] = rootOp;
+        if (!clusters.roots.empty()) clusters.roots[u] = 1;
+        ownership.representatives.resize(base + plan.ways);
+        ownership.decodeFamilyByNode.resize(base + plan.ways, kNoCensusNode);
+        for (std::size_t w = 0; w < plan.ways; ++w) {
+            const auto node = static_cast<CensusNode>(base + w);
+            dag.leaders.push_back(node);
+            lanes.push_back(c);
+            finish.push_back(finish[u]);
+            clusters.events.push_back(clusters.events[u]);
+            if (!clusters.roots.empty()) clusters.roots.push_back(1);
+        }
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            if (!plan.branch[i]) {
+                ownership.ownerByOp[ops[i].index] = u;
+                continue;
+            }
+            const auto node = static_cast<CensusNode>(base + plan.branch[i] - 1);
+            ownership.ownerByOp[ops[i].index] = node;
+            ownership.representatives[node] = ops[i];
+        }
+        postAdded[c] += plan.ways;
+        ++splitClusters;
+        if (schedule.partitionMetrics.eventContraction)
+            schedule.partitionMetrics.eventContraction->supernodes += plan.ways;
+    }
+
+    if (joins.empty()) return;
+
+    const auto newSize = dag.leaders.size();
+    std::vector<CensusNode> leaderByOp(ownership.ownerByOp.size(), kNoCensusNode);
+    for (std::size_t idx = 0; idx < ownership.ownerByOp.size(); ++idx) {
+        const auto raw = ownership.ownerByOp[idx];
+        if (raw != kNoCensusNode) leaderByOp[idx] = dag.owner(raw);
+    }
+    auto postDag = buildDag(graph, analysis, aggregation, leaderByOp, newSize, nullptr,
+                            schedule.eventContract || schedule.exactWakeSources, &cut);
+    // Remap retired EffectAggregation targets BEFORE coalescing.
+    postDag.leaders = std::move(dag.leaders);
+    for (CensusNode u = 0; u < newSize; ++u)
+        if (postDag.leaders[u] != u && !postDag.outgoing[u].empty())
+            postDag.merge(u, postDag.owner(u));
+    postDag.coalesce();
+
+    if (debug) {
+        const auto project = [&](CensusNode u) { return u < oldSize ? u : joins[u - oldSize]; };
+        Dag projected(oldSize);
+        for (CensusNode u = 0; u < newSize; ++u) {
+            if (postDag.leaders[u] != u) continue;
+            bool feedsJoin = false;
+            for (const auto arc : postDag.outgoing[u]) {
+                const auto v = project(arc.to);
+                if (project(u) == v) {
+                    if (u < oldSize || arc.to != v || !(arc.kinds & data))
+                        throw std::logic_error("Invalid internal post-B1 fan-in cut edge");
+                    if (expectWar[u - oldSize] && !(arc.kinds & readBeforeWrite))
+                        throw std::logic_error("Missing post-B1 fan-in read-before-write dependency");
+                    feedsJoin = true;
+                } else {
+                    projected.add(project(u), v, arc.kinds);
+                }
+            }
+            if (u >= oldSize && !feedsJoin)
+                throw std::logic_error("Missing post-B1 fan-in cut publication");
+        }
+        projected.coalesce();
+        for (CensusNode u = 0; u < oldSize; ++u) {
+            if (postDag.leaders[u] != u) continue;
+            if (!std::ranges::equal(projected.outgoing[u], dag.outgoing[u], [](Arc a, Arc b) {
+                    return a.to == b.to && a.kinds == b.kinds;
+                }))
+                throw std::logic_error("Changed dependency mask after post-B1 fan-in cut");
+        }
+        std::fprintf(stderr, "[w15b-post-b1-split] clusters=%zu added=%zu\n", splitClusters, joins.size());
+    }
+    dag = std::move(postDag);
 }
 
 struct EventPlanning {
@@ -3485,11 +4042,11 @@ struct EventPlanning {
     const guide::Model* jointModel = nullptr;
     EventAnalysis& analysis;
     const EffectAggregation& aggregation;
-    const EventNodeOwnership& ownership;
+    EventNodeOwnership& ownership;
     Dag& dag;
     std::span<const CensusNode> order;
     std::span<const OperationId> nba;
-    std::span<const uint32_t> splitGroups = {};
+    std::vector<uint32_t>& splitGroups;
 
     EventClusters contract(auto& policy) const
     {
@@ -3540,7 +4097,7 @@ struct EventPlanning {
 
     std::vector<uint32_t> originalOrder() const
     {
-        std::vector<uint32_t> positions(order.size(), UINT32_MAX);
+        std::vector<uint32_t> positions(dag.leaders.size(), UINT32_MAX);
         for (uint32_t index = 0; index < schedule.units.size(); ++index) {
             const auto node = ownership.ownerByOp[schedule.units[index].index];
             if (node == kNoCensusNode) continue;
@@ -3597,8 +4154,11 @@ struct EventPlanning {
 
     void planParallel() const
     {
-        ParallelEventPlan plan(schedule, ownership, dag, splitGroups);
+        ParallelEventPlan plan(graph, schedule, ownership, dag, splitGroups);
         auto clusters = contract(plan);
+        const guide::Model* treeCostModel = jointModel ? jointModel : (model.sampleCount() ? &model : nullptr);
+        splitPostB1MegaClusters(graph, schedule, aggregation, ownership, treeCostModel, dag, clusters,
+                                plan.lanes, splitGroups, nba, analysis);
         auto pricing = price(clusters, plan.bundleRegisterWakes);
         auto sequence = orderEventNodes(dag, clusters.events, originalOrder(), pricing.savings, pricing.cost());
         checkOrder(sequence);
@@ -3647,12 +4207,16 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
         auto ownership = formEventNodes(graph, schedule, analysis, aggregation, nba);
         const guide::Model* treeCostModel = jointActivityModel ? jointActivityModel
                                                                : (model.sampleCount() ? &model : nullptr);
-        auto splitGroups = splitGiantEventNodes(graph, schedule, aggregation, ownership, treeCostModel);
-        auto dag = buildDag(graph, analysis, aggregation, ownership.ownerByOp,
-                            ownership.representatives.size(), nullptr, schedule.eventContract || schedule.exactWakeSources,
-                            schedule.stateCut.get());
-        dag.coalesce();
-        auto order = dag.topologicalOrder();
+        auto prepareDag = [&](const EffectAggregation& agg, EventNodeOwnership& own) {
+            auto dag = buildDag(graph, analysis, agg, own.ownerByOp, own.representatives.size(), nullptr,
+                                schedule.eventContract || schedule.exactWakeSources, schedule.stateCut.get());
+            dag.coalesce();
+            auto order = dag.topologicalOrder();
+            auto groups = splitGiantEventNodes(graph, schedule, agg, own, treeCostModel, dag, order, analysis);
+            if (!groups.empty()) order = dag.topologicalOrder();
+            return std::tuple{std::move(dag), std::move(order), std::move(groups)};
+        };
+        auto [dag, order, splitGroups] = prepareDag(aggregation, ownership);
         if (order.size() != dag.outgoing.size()) {
             if (!writers)
                 writers = collectWriterGroups(graph, schedule);
@@ -3677,13 +4241,7 @@ void partitionEventNodes(const Graph& graph, Schedule& schedule, std::size_t thr
                                                       semanticOwnership != nullptr, schedule.simThreads,
                                                       schedule.threadsDpi, schedule.stateCut.get());
             auto seededOwn = formEventNodes(graph, schedule, analysis, seededAgg, seededNba);
-            auto seededSplit = splitGiantEventNodes(graph, schedule, seededAgg, seededOwn, treeCostModel);
-            auto seededDag = buildDag(graph, analysis, seededAgg, seededOwn.ownerByOp,
-                                      seededOwn.representatives.size(), nullptr,
-                                      schedule.eventContract || schedule.exactWakeSources,
-                                      schedule.stateCut.get());
-            seededDag.coalesce();
-            auto seededOrder = seededDag.topologicalOrder();
+            auto [seededDag, seededOrder, seededSplit] = prepareDag(seededAgg, seededOwn);
             if (seededOrder.size() == seededDag.outgoing.size()) {
                 nba = std::move(seededNba);
                 aggregation = std::move(seededAgg);

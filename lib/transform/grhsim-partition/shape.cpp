@@ -2777,6 +2777,18 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 ++shape.activity.hotPlan->elidedValueComparisons;
         }
     }
+    if (guideModel && guideModel->sampleCount() > 0 && eventTwoLayer && gsimByteDispatch &&
+        !dynamicCounts && elidePerfCounters && !sampleState &&
+        !core::detail::firrtlProvenanceEnabled() && core::generationFlag("profile-branch-hints", true)) {
+        const std::size_t nNodes = schedule.nodes.size();
+        shape.activity.nodeWakeBlend.resize(nNodes, 1.0f);
+        shape.activity.nodeWakeMax.resize(nNodes, 1.0f);
+        simplify::parallelFor(nNodes, threads, [&](std::size_t n) {
+            const auto summary = guideModel->summarizeNode(1, schedule.nodes[n].members);
+            shape.activity.nodeWakeBlend[n] = static_cast<float>(std::clamp(summary.wakeBlend, 0.0, 1.0));
+            shape.activity.nodeWakeMax[n] = static_cast<float>(std::clamp(std::max(summary.wakeBlend, summary.wakeMax), 0.0, 1.0));
+        });
+    }
     if (gsimByteDispatch) {
         // An enable can already be high before the first edge. No transition is required.
         shape.initializeBytes.emplace_back("active_.fill(0xffU);");
@@ -2877,6 +2889,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         }
         cells[i] = stateStorage.allocate(storageTypeName, !type.shape.empty() && !smallLeafArray(type));
     }
+    const auto logical = graph.metadata("grhsim.bitplane.order");
+    if (logical && (shape.waveform || backdoor || sampleState))
+        throw std::invalid_argument("Disable bitplanes with waveform, backdoor or state sampling");
+    struct View { std::size_t index; unsigned plane; };
+    std::unordered_map<std::string, View> views;
+    const auto record = [&](const std::string& name, View view) {
+        if (!views.emplace(name, view).second)
+            throw std::invalid_argument("Duplicate logical state " + name);
+    };
     for (std::size_t i = 0; i < schedule.states.size(); ++i) {
         const auto declaration = schedule.states[i].declaration;
         const auto type = grh::stateLogicalType(graph, declaration);
@@ -2888,7 +2909,29 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
-        addState(shape, graph, declaration, states.at(declaration), pool, cell, previousName, zeroedInitializers);
+        addState(shape, graph, declaration, states.at(declaration), pool, zeroedInitializers);
+        const auto names = readAttribute<std::vector<std::string>>(graph, declaration, "grhsim.bitplane.names");
+        if (names) {
+            if (!logical || type.kind != ValueType::Logic || type.isSigned || !type.shape.empty() ||
+                names->empty() || names->size() > 64 || std::size_t(type.width) != names->size())
+                throw std::invalid_argument("Invalid bitplane view");
+            for (unsigned j = 0; j < names->size(); ++j) record((*names)[j], {i, j + 1});
+        } else if (logical) {
+            record(graph.operationDisplayName(declaration), {i, 0});
+        } else {
+            addStateDump(shape, graph, declaration, states.at(declaration), pool, cell,
+                         previousName, graph.operationDisplayName(declaration), 0);
+        }
+    }
+    if (logical) {
+        for (const auto& name : std::get<std::vector<std::string>>(*logical)) {
+            const auto [i, plane] = views.at(name);
+            const auto decl = schedule.states[i].declaration;
+            addStateDump(shape, graph, decl, states.at(decl), cells[i].first, cells[i].second,
+                         previousName, name, plane);
+            views.erase(name);
+        }
+        if (!views.empty()) throw std::invalid_argument("Incomplete state dump order");
     }
     if (shape.residualX) {
         for (const auto& state : schedule.states)
@@ -3348,6 +3391,41 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             bool allAnchors = true;
             bool eventWritesShadowed = false;
             std::vector<uint64_t> laneShadowLoad(static_cast<std::size_t>(C) * B, 0u);
+            const bool hasShadowGuide = guideModel && guideModel->sampleCount() > 0;
+
+            // Exact C++ storage footprint matching privateType(st.type):
+            // arrays store each element in uintType(leafWidth()) (e.g. 1-bit arrays use uint8_t = 1 B/elem!).
+            auto storageBytesOf = [](const LogicalType& type) -> uint64_t {
+                if (type.kind == ValueType::Real) return 8u;
+                if (type.kind == ValueType::String) return 32u;
+                auto uintBytes = [](int64_t w) -> uint64_t {
+                    if (w <= 8) return 1u;
+                    if (w <= 16) return 2u;
+                    if (w <= 32) return 4u;
+                    if (w <= 64) return 8u;
+                    return static_cast<uint64_t>((w + 63) / 64) * 8u;
+                };
+                if (!type.shape.empty()) {
+                    const int64_t lw = std::max<int64_t>(1, type.leafWidth());
+                    const uint64_t elems = static_cast<uint64_t>(std::max<int64_t>(1, type.width / lw));
+                    return elems * uintBytes(lw);
+                }
+                return uintBytes(type.width);
+            };
+
+            struct PendingShadowCopy {
+                uint64_t hotWeight;
+                uint32_t trueBytes;
+                std::size_t state;
+                uint32_t srcLane;
+                uint32_t srcBit;
+                uint32_t dstIsland;
+                uint32_t srcPool;
+                uint32_t srcCell;
+                bool isArray;
+                bool rollbackAnchor;
+            };
+            std::vector<PendingShadowCopy> pendingCopies;
 
             for (std::size_t i = 0; i < schedule.states.size(); ++i) {
                 if (!cut.exported[i]) continue;
@@ -3374,8 +3452,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     if (!ports[i].empty()) allAnchors = false;
                     continue;
                 }
-                const uint64_t rawBytes = std::max<uint64_t>(1, (static_cast<uint64_t>(st.type.width) + 7) / 8);
-                const uint32_t approxBytes = static_cast<uint32_t>(std::min<uint64_t>(rawBytes, UINT32_MAX));
+                const uint64_t rawBytes = storageBytesOf(st.type);
+                const uint32_t trueBytes = static_cast<uint32_t>(std::min<uint64_t>(rawBytes, UINT32_MAX));
+                const double tr = hasShadowGuide ? guideModel->stateToggleRatePerCycle(row.declaration) : 0.05;
+                // Cycle-equivalent pull weight: dynamic memcpy + descriptor cost + static footprint/scan floor.
+                const double physW = tr * (12.0 + double(trueBytes) / 16.0) + 1.5 + double(trueBytes) / 1024.0;
+                const uint64_t hotW = std::max<uint64_t>(1u, static_cast<uint64_t>(std::llround(physW * 256.0)));
                 const uint32_t srcLane = cut.transferOwner(i);
                 const uint32_t srcBit = static_cast<uint32_t>(transfers.entries[i].index);
                 const auto [srcPool, srcCell] = cells[i];
@@ -3384,34 +3466,117 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
 
                 for (uint64_t bits = remMask; bits; bits &= bits - 1) {
                     const uint32_t dst = static_cast<uint32_t>(std::countr_zero(bits));
-                    // Balance shadow copy bytes + per-state overhead evenly across dst's B lanes.
-                    uint32_t bestLocal = 0;
-                    uint64_t bestLoad = UINT64_MAX;
-                    const std::size_t baseLane = static_cast<std::size_t>(dst) * B;
-                    for (uint32_t l = 0; l < B; ++l) {
-                        if (laneShadowLoad[baseLane + l] < bestLoad) {
-                            bestLoad = laneShadowLoad[baseLane + l];
-                            bestLocal = l;
-                        }
-                    }
-                    const uint32_t wLane = static_cast<uint32_t>(baseLane + bestLocal);
-                    laneShadowLoad[wLane] += static_cast<uint64_t>(approxBytes) + 16u;
-
-                    emit::StateTransfers::ShadowCopy sc{};
-                    sc.state = i;
-                    sc.sourceLane = srcLane;
-                    sc.sourceBit = srcBit;
-                    sc.dstIsland = dst;
-                    sc.writerLane = wLane;
-                    sc.srcPool = static_cast<uint32_t>(srcPool);
-                    sc.srcCell = static_cast<uint32_t>(srcCell);
-                    sc.bytes = approxBytes;
-                    sc.isArray = isArr;
-                    sc.rollbackAnchor = firstAnchor;
+                    pendingCopies.push_back({
+                        hotW, trueBytes, i, srcLane, srcBit, dst,
+                        static_cast<uint32_t>(srcPool), static_cast<uint32_t>(srcCell),
+                        isArr, firstAnchor
+                    });
                     firstAnchor = false;
-                    sp.copies.push_back(sc);
                 }
                 if (eventWritesState[i]) eventWritesShadowed = true;
+            }
+
+            // Sender-coalesced LPT assignment across each dst island's B lanes:
+            // - Wide arrays (>= 512 B) are placed individually via LPT so hot multi-KB arrays never collide on 1 lane.
+            // - Small copies (< 512 B) are grouped by (dstIsland, sourceLane) when their sender weight fits
+            //   <= islandSmallWeight / (2*B) (slashing c_pages/c_words & remote exported_changed_ loads by ~6-8x!),
+            //   or subdivided by (dstIsland, sourceLane, srcBit/64) for super-heavy senders (still ~4-6x fewer c_words!).
+            std::vector<uint64_t> islSmallW(C, 0u);
+            std::map<std::pair<uint32_t, uint32_t>, std::vector<std::size_t>> byDstSrc;
+            std::vector<std::size_t> wideIndices;
+            for (std::size_t idx = 0; idx < pendingCopies.size(); ++idx) {
+                const auto& pc = pendingCopies[idx];
+                if (pc.trueBytes >= 512u) {
+                    wideIndices.push_back(idx);
+                } else {
+                    islSmallW[pc.dstIsland] += pc.hotWeight;
+                    byDstSrc[{pc.dstIsland, pc.srcLane}].push_back(idx);
+                }
+            }
+
+            struct ShadowBucket {
+                uint64_t hotWeight;
+                uint32_t maxBytes;
+                uint32_t dstIsland;
+                std::size_t firstState;
+                std::vector<std::size_t> members;
+            };
+            std::vector<ShadowBucket> buckets;
+            buckets.reserve(wideIndices.size() + byDstSrc.size() * 2);
+            for (std::size_t idx : wideIndices) {
+                const auto& pc = pendingCopies[idx];
+                buckets.push_back({pc.hotWeight, pc.trueBytes, pc.dstIsland, pc.state, {idx}});
+            }
+            for (auto& [key, idxs] : byDstSrc) {
+                const uint32_t dst = key.first;
+                uint64_t grpW = 0;
+                uint32_t maxB = 0;
+                std::size_t minSt = SIZE_MAX;
+                for (std::size_t idx : idxs) {
+                    grpW += pendingCopies[idx].hotWeight;
+                    maxB = std::max(maxB, pendingCopies[idx].trueBytes);
+                    minSt = std::min(minSt, pendingCopies[idx].state);
+                }
+                const uint64_t senderCap = std::max<uint64_t>(1u, islSmallW[dst] / std::max<uint32_t>(1u, 2u * B));
+                if (grpW <= senderCap) {
+                    buckets.push_back({grpW, maxB, dst, minSt, std::move(idxs)});
+                } else {
+                    // Subdivide heavy sender lane by 64-bit dirty word (srcBit / 64) so each dirty word
+                    // stays on ONE receiver lane while preserving tight 8-lane balance.
+                    std::map<uint32_t, std::vector<std::size_t>> byWord;
+                    for (std::size_t idx : idxs)
+                        byWord[pendingCopies[idx].srcBit / 64u].push_back(idx);
+                    for (auto& [wIdx, wIdxs] : byWord) {
+                        (void)wIdx;
+                        uint64_t ww = 0;
+                        uint32_t wMaxB = 0;
+                        std::size_t wMinSt = SIZE_MAX;
+                        for (std::size_t idx : wIdxs) {
+                            ww += pendingCopies[idx].hotWeight;
+                            wMaxB = std::max(wMaxB, pendingCopies[idx].trueBytes);
+                            wMinSt = std::min(wMinSt, pendingCopies[idx].state);
+                        }
+                        buckets.push_back({ww, wMaxB, dst, wMinSt, std::move(wIdxs)});
+                    }
+                }
+            }
+
+            std::ranges::stable_sort(buckets, [](const ShadowBucket& a, const ShadowBucket& b) {
+                if (a.hotWeight != b.hotWeight) return a.hotWeight > b.hotWeight;
+                if (a.maxBytes != b.maxBytes) return a.maxBytes > b.maxBytes;
+                if (a.dstIsland != b.dstIsland) return a.dstIsland < b.dstIsland;
+                return a.firstState < b.firstState;
+            });
+
+            sp.copies.reserve(pendingCopies.size());
+            for (const auto& bkt : buckets) {
+                uint32_t bestLocal = 0;
+                uint64_t bestLoad = UINT64_MAX;
+                const std::size_t baseLane = static_cast<std::size_t>(bkt.dstIsland) * B;
+                for (uint32_t l = 0; l < B; ++l) {
+                    if (laneShadowLoad[baseLane + l] < bestLoad) {
+                        bestLoad = laneShadowLoad[baseLane + l];
+                        bestLocal = l;
+                    }
+                }
+                const uint32_t wLane = static_cast<uint32_t>(baseLane + bestLocal);
+                laneShadowLoad[wLane] += bkt.hotWeight;
+
+                for (std::size_t idx : bkt.members) {
+                    const auto& pc = pendingCopies[idx];
+                    emit::StateTransfers::ShadowCopy sc{};
+                    sc.state = pc.state;
+                    sc.sourceLane = pc.srcLane;
+                    sc.sourceBit = pc.srcBit;
+                    sc.dstIsland = pc.dstIsland;
+                    sc.writerLane = wLane;
+                    sc.srcPool = pc.srcPool;
+                    sc.srcCell = pc.srcCell;
+                    sc.bytes = pc.trueBytes;
+                    sc.isArray = pc.isArray;
+                    sc.rollbackAnchor = pc.rollbackAnchor;
+                    sp.copies.push_back(sc);
+                }
             }
 
             // Sort by (writerLane, sourceLane, sourceBit) BEFORE typed Storage allocation so every

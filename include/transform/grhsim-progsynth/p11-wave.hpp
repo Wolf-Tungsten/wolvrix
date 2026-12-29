@@ -367,8 +367,15 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         else if (f.a.kind != WideOperand::Kind::None) code += "const " + T + " " + pfx + "_as = " + emitScalar(f.a, T) + ";\n";
         if (vr.bIsVec) code += "const auto* const " + pfx + "_b = " + f.b.ref.emitPtrAt(f.b.ref.offset) + ";\n";
         else if (f.b.kind != WideOperand::Kind::None) code += "const " + T + " " + pfx + "_bs = " + emitScalar(f.b, T) + ";\n";
+        auto emitRawCond = [&](const WideOperand& op) -> std::string {
+            if (op.kind == WideOperand::Kind::ConstVal)
+                return std::to_string(op.constVal) + "ULL";
+            if (op.kind == WideOperand::Kind::ScalarIdent)
+                return op.ident;
+            return "(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
+        };
         if (vr.cIsVec) code += "const auto* const " + pfx + "_c = " + f.cond.ref.emitPtrAt(f.cond.ref.offset) + ";\n";
-        else if (f.cond.kind != WideOperand::Kind::None) code += "const std::uint8_t " + pfx + "_cs = " + emitScalar(f.cond, "std::uint8_t") + ";\n";
+        else if (f.cond.kind != WideOperand::Kind::None) code += "const std::uint8_t " + pfx + "_cs = static_cast<std::uint8_t>((" + emitRawCond(f.cond) + ") != 0);\n";
 
         auto emitScalarLane = [&](std::size_t k, bool trackSingleChg) -> std::string {
             const std::string ks = std::to_string(k) + "U";

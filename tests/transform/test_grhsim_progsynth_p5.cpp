@@ -2,6 +2,10 @@
 #include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
+#include "transform/grhsim-progsynth/p11-wave.hpp"
+#include "transform/grhsim-progsynth/p13-wave.hpp"
+#include "transform/grhsim-progsynth/p15-wave.hpp"
+#include "transform/grhsim-progsynth/p16-wave.hpp"
 #include "transform/grhsim-progsynth/segment-tile.hpp"
 
 #include <cassert>
@@ -3759,9 +3763,94 @@ int main() {
     PS_CHECK(std::system(command.c_str()) == 0);
 }
 
+void testWideSoundnessDefenseInDepth() {
+    // 1. P11 wide-publish scalar condition >8-bit (`0x0100U` must treat cond != 0 as true, NOT truncate to 0!)
+    emit::ModelFunction p11Fn;
+    p11Fn.name = "compute_node_60002";
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        const auto idx = std::to_string(lane);
+        p11Fn.statements.emplace_back(
+            "{\nauto next = static_cast<std::uint16_t>((__builtin_unpredictable((grh_wide_cond != 0)) ? "
+            "grh_storage_10[" + idx + "] : grh_storage_11[" + idx + "]));\n"
+            "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_16[" + idx + "]);\n"
+            "grh_storage_16[" + idx + "] = next;\n}");
+    }
+    progsynth::ArrayLoopOptStats p11Stats;
+    std::size_t uid = 0;
+    PS_CHECK(progsynth::p11_detail::runWideVectorPublishPass(p11Fn.statements, p11Stats, uid, false));
+    PS_CHECK(p11Stats.p11WideVecPubRuns == 1);
+
+    // 2. P13 CAM Mode B wide-tag (`uint16_t` `0x79de` vs `0x29de`) `if constexpr (sizeof == 1U)` fallback!
+    emit::ModelFunction camFn;
+    camFn.name = "compute_node_60003";
+    std::string decls;
+    for (unsigned lane = 0; lane < 8; ++lane)
+        decls += "std::uint8_t grh_eq_" + std::to_string(lane) + "{};\n";
+    camFn.statements.emplace_back(std::move(decls));
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        const auto idx = std::to_string(lane);
+        camFn.statements.emplace_back(
+            "grh_eq_" + idx + " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_20[" + idx +
+            "]) == static_cast<std::uint32_t>(grh_req)));");
+        camFn.statements.emplace_back(
+            "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_eq_" + idx +
+            ") & static_cast<std::uint32_t>(grh_storage_21[" + idx + "])));\n"
+            "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_22[" + idx + "]);\n"
+            "grh_storage_22[" + idx + "] = next;\n}");
+    }
+    progsynth::ArrayLoopOptStats camStats;
+    PS_CHECK(progsynth::p13_detail::runCamModeBPass(camFn.statements, camStats, uid));
+    PS_CHECK(camStats.p13CamModeBRuns == 1);
+
+    // 3. W16 same-predicate plain-if fusion smoke check (`-gen-progsynth-w16-guarded-cone` default ON)
+    emit::ModelFunction w16Fn;
+    w16Fn.name = "compute_node_60004";
+    w16Fn.statements.emplace_back("if ((grh_gate != 0U)) {\n    grh_out0 = 1U;\n}");
+    w16Fn.statements.emplace_back("if ((grh_gate != 0U)) {\n    grh_out1 = 2U;\n}");
+    progsynth::ArrayLoopOptStats w16Stats;
+    PS_CHECK(progsynth::w16_detail::runW16GuardedConePasses(w16Fn.statements, w16Stats, uid));
+    PS_CHECK(w16Stats.w16IfFusions == 1 && w16Stats.w16IfBlocksFused == 2);
+
+    std::string src = R"(#include <cstdint>
+#include <cstring>
+unsigned run_p11(std::uint16_t grh_wide_cond) {
+    std::uint16_t grh_storage_10[8] = {10,11,12,13,14,15,16,17};
+    std::uint16_t grh_storage_11[8] = {20,21,22,23,24,25,26,27};
+    std::uint16_t grh_storage_16[8]{};
+    std::uint8_t grh_chg = 0;
+)";
+    for (const auto& st : p11Fn.statements) src += st.code + "\n";
+    src += R"(    return grh_chg ? grh_storage_16[0] : 0U;
+}
+unsigned run_cam(std::uint16_t grh_req) {
+    const std::uint16_t grh_storage_20[8] = {0x29de, 0x79de, 0x00de, 0x79df, 0x1111, 0x2222, 0x3333, 0x4444};
+    const std::uint8_t grh_storage_21[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    std::uint8_t grh_storage_22[8]{};
+    std::uint8_t grh_chg = 0;
+)";
+    for (const auto& st : camFn.statements) src += st.code + "\n";
+    src += R"(    unsigned mask = 0;
+    for (unsigned k = 0; k < 8; ++k) mask |= static_cast<unsigned>(grh_storage_22[k]) << k;
+    return grh_chg ? mask : 0U;
+}
+int main() {
+    if (run_p11(0x0100U) != 10U) return 1;
+    if (run_p11(0x0000U) != 20U) return 2;
+    if (run_cam(0x79deU) != 0x02U) return 3;
+    return 0;
+}
+)";
+    const auto cppPath = tmpDir / "wide_defense.cpp";
+    const auto binPath = tmpDir / "wide_defense";
+    writeText(cppPath, src);
+    const auto cmd = cxx + " -std=c++20 -O3 " + cppPath.string() + " -o " + binPath.string() + " && " + binPath.string();
+    PS_CHECK(std::system(cmd.c_str()) == 0);
+}
+
 } // namespace
 
 int main() {
+    testWideSoundnessDefenseInDepth();
     testBulkRegionMatches();
     testSharedHistogramU8Enable();
     testArrayLoopOptEndToEnd();

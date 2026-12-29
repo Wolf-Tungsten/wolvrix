@@ -27,6 +27,7 @@ namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
 constexpr std::pair<std::string_view, bool StateOptions::*> stateFlags[] = {
+    {"-bitplanes", &StateOptions::bitplanes},
     {"-coalesce", &StateOptions::coalesce}, {"-self-hold", &StateOptions::selfHold},
     {"-identity", &StateOptions::identity},
     {"-invariant", &StateOptions::invariant}, {"-unread", &StateOptions::unread},
@@ -55,6 +56,8 @@ struct StateReport {
     StateCounts before;
     StateCounts after;
     StateStats stats;
+    int64_t planes = 0;
+    int64_t planeFields = 0;
     bool present = false;
 };
 
@@ -221,6 +224,8 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
             while (foldClockGates(graph, options, stats)) {}
         }
     }
+    if (options.bitplanes && !before.hasLatch && !roundProtection(graph).unread)
+        changed |= transposeBitPlanes(graph, threads, options.keepDeclared);
     if (options.packNarrow)
         changed |= packNarrowStates(graph, threads, options.keepDeclared);
     const auto after = changed ? countState(graph, threads) : before;
@@ -351,7 +356,10 @@ void writeStats(const std::filesystem::path& path, std::size_t operationCount,
         writePoint("before", state.before);
         writePoint("after", state.after);
         output << "\n    \"matches\": {";
-        bool first = true;
+        if (state.planes)
+            output << "\n      \"bitplanes\": " << state.planes
+                   << ",\n      \"bitplane-fields\": " << state.planeFields;
+        bool first = !state.planes;
         for (const auto& [name, member] : stateCounters) {
             output << (first ? "\n" : ",\n") << "      \"" << name << "\": " << state.stats.*member;
             first = false;
@@ -487,6 +495,8 @@ public:
                                     "grhsim.simplify.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
                             if (graph->metadata(stateCountKey("before", "states"))) {
                                 state.present = true;
+                                state.planes += std::get<int64_t>(graph->metadata("grhsim.bitplane.count").value_or(int64_t{}));
+                                state.planeFields += std::get<int64_t>(graph->metadata("grhsim.bitplane.fields").value_or(int64_t{}));
                                 accumulateStateCounts(*graph, "before", state.before);
                                 accumulateStateCounts(*graph, "after", state.after);
                                 for (const auto& [key, member] : stateCounters)
@@ -754,6 +764,18 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
+    }
+    // Logical dump order must be captured before any state-removing rewrite.
+    // Keep explicit conflicts visible, and allow -bitplanes=1 on its own.
+    if (options.state.bitplanes) {
+        for (const auto& [key, member] : stateFlags) {
+            if (member == &StateOptions::bitplanes || member == &StateOptions::groups) continue;
+            if (seen.contains(key) && options.state.*member) {
+                error = "Cannot combine -bitplanes=1 with " + std::string(key) + "=1";
+                return nullptr;
+            }
+            options.state.*member = false;
+        }
     }
     if (options.allGraphs && !options.top.empty()) {
         error = "Cannot combine -all-graphs with -top";

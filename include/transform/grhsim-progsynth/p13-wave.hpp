@@ -1575,9 +1575,14 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
         std::string queryExpr;
         std::vector<std::string> tags;
         std::vector<std::string> valids;
+        std::vector<std::size_t> tagCheckFrom;
+        std::vector<std::size_t> valCheckFrom;
         std::vector<std::size_t> deadStmts;
         std::vector<std::string> deadVars;
     };
+
+    const bool p15SmallCam = core::generationFlag("progsynth-p15-pla", true);
+    const std::size_t minGroupQueries = p15SmallCam ? 4U : 8U;
 
     std::vector<CamQuery> queries;
     std::unordered_set<std::size_t> claimed;
@@ -1626,6 +1631,7 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
         };
         std::vector<std::pair<ResolvedOp, ResolvedOp>> eqPairs; // (op0, op1) resolved with def stmt
         std::vector<std::string> validExprs;
+        std::vector<std::size_t> valFroms;
         std::size_t firstStmt = rootStmt;
         std::size_t firstEqStmt = rootStmt;
         for (const auto& lf : leaves) {
@@ -1666,13 +1672,39 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
                 return {tok, useStmt};
             };
             eqPairs.emplace_back(resolveLoad(eqDef.a, eqDef.stmtIdx), resolveLoad(eqDef.b, eqDef.stmtIdx));
+
+            // P15E-2d: Also canonicalize single-use per-query `en_p = vA & vB` (`andMap`) when both
+            // operands are stable identifiers/loads, unifying port valid signatures across queries!
+            if (p15SmallCam) {
+                if (const auto itVAnd = andMap.find(valRaw);
+                    itVAnd != andMap.end() && isSingleUse(valRaw) && !claimed.contains(itVAnd->second.stmtIdx)) {
+                    auto ra = resolveLoad(itVAnd->second.a, itVAnd->second.stmtIdx);
+                    auto rb = resolveLoad(itVAnd->second.b, itVAnd->second.stmtIdx);
+                    const bool aOk = (ra.defStmt <= itA->second.stmtIdx &&
+                                      !writeIdx.hasWriteInOpenRange(ra.expr, ra.defStmt, rootStmt));
+                    const bool bOk = (rb.defStmt <= itA->second.stmtIdx &&
+                                      !writeIdx.hasWriteInOpenRange(rb.expr, rb.defStmt, rootStmt));
+                    if (aOk && bOk && isValidIdentSv(ra.expr) && isValidIdentSv(rb.expr)) {
+                        dStmts.push_back(itVAnd->second.stmtIdx);
+                        dVars.push_back(valRaw);
+                        firstStmt = std::min(firstStmt, itVAnd->second.stmtIdx);
+                        std::string e0 = ra.expr, e1 = rb.expr;
+                        if (e1 < e0) std::swap(e0, e1);
+                        validExprs.push_back("static_cast<std::uint8_t>(static_cast<std::uint32_t>(" + e0 +
+                                             ") & static_cast<std::uint32_t>(" + e1 + "))");
+                        valFroms.push_back(std::min(ra.defStmt, rb.defStmt));
+                        continue;
+                    }
+                }
+            }
             auto rv = resolveLoad(valRaw, itA->second.stmtIdx);
-            if (rv.defStmt < itA->second.stmtIdx &&
-                writeIdx.hasWriteInOpenRange(rv.expr, rv.defStmt, itA->second.stmtIdx)) {
+            if (rv.defStmt < rootStmt &&
+                writeIdx.hasWriteInOpenRange(rv.expr, rv.defStmt, rootStmt)) {
                 ok = false;
                 break;
             }
             validExprs.push_back(std::move(rv.expr));
+            valFroms.push_back(rv.defStmt);
         }
         if (!ok) continue;
 
@@ -1691,7 +1723,9 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
         else continue;
 
         std::vector<std::string> tags;
+        std::vector<std::size_t> tagFroms;
         tags.reserve(eqPairs.size());
+        tagFroms.reserve(eqPairs.size());
         std::size_t queryEarliestStmt = firstEqStmt;
         for (const auto& [x, y] : eqPairs) {
             const auto& qOp = (x.expr == queryExpr) ? x : y;
@@ -1702,6 +1736,7 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
                 break;
             }
             tags.push_back(tOp.expr);
+            tagFroms.push_back(tOp.defStmt);
         }
         if (!ok) continue;
         if (writeIdx.hasWriteInOpenRange(queryExpr, queryEarliestStmt, rootStmt)) continue;
@@ -1709,10 +1744,11 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
         queries.push_back(CamQuery{
             rootVar, rootStmt, firstStmt, std::move(queryExpr),
             std::move(tags), std::move(validExprs),
+            std::move(tagFroms), std::move(valFroms),
             std::move(dStmts), std::move(dVars)});
     }
 
-    if (queries.size() < 8U) return false;
+    if (queries.size() < minGroupQueries) return false;
 
     // Group queries by identical `(tags, valids)` signature!
     std::map<std::pair<std::vector<std::string>, std::vector<std::string>>, std::vector<std::size_t>> groups;
@@ -1722,33 +1758,61 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
 
     bool anyChanged = false;
     std::unordered_set<std::string> deadVarsAll;
-    for (const auto& [sig, qIdxs] : groups) {
-        if (qIdxs.size() < 8U) continue; // Astra §5.2 Mode A threshold: >= 8 ports & >= 8 queries!
+    for (auto& [sig, qIdxs] : groups) {
+        if (qIdxs.size() < minGroupQueries) continue;
+        std::sort(qIdxs.begin(), qIdxs.end(), [&](std::size_t a, std::size_t b) {
+            return queries[a].rootStmt < queries[b].rootStmt;
+        });
 
         const auto& tags = sig.first;
         const auto& valids = sig.second;
         const std::size_t P = tags.size();
         const std::size_t vecW = (P > 16U) ? 32U : 16U;
 
-        std::size_t minStmt = SIZE_MAX, maxStmt = 0;
-        for (std::size_t qi : qIdxs) {
-            minStmt = std::min(minStmt, queries[qi].firstStmt);
-            maxStmt = std::max(maxStmt, queries[qi].rootStmt);
-        }
+        // P15E-2d: Hoist `vTags` & `vVal1` right before `queries[qIdxs.front()].rootStmt` (where Query 0
+        // is evaluated!) rather than `queries[0].firstStmt`, so SSA port `tag_p`/`valid_p` definitions
+        // interleaved inside Query 0's statement window (`[firstStmt, rootStmt)`) have already executed!
+        const std::size_t hoistStmt = p15SmallCam
+            ? queries[qIdxs.front()].rootStmt
+            : [&]() {
+                  std::size_t ms = SIZE_MAX;
+                  for (std::size_t qi : qIdxs) ms = std::min(ms, queries[qi].firstStmt);
+                  return ms;
+              }();
+        const std::size_t maxStmt = queries[qIdxs.back()].rootStmt;
 
-        // Verify ZERO intervening writes to ANY tag or valid prefix across `[minStmt, maxStmt]`!
+        // Verify ZERO intervening writes to ANY tag or valid operand from Query 0's read point through `maxStmt`!
         bool invariant = true;
-        auto checkInvariantExpr = [&](const std::string& expr) -> bool {
+        auto checkInvariantExpr = [&](const std::string& expr, std::size_t fromStmt) -> bool {
+            const std::size_t lo = std::min(fromStmt, hoistStmt);
             if (auto r = parseP13ArrayRef(expr, /*allowFrame=*/true, /*allow2D=*/true)) {
-                return !writeIdx.hasWriteInOpenRange(r->prefix, minStmt, maxStmt);
+                return !writeIdx.hasWriteInOpenRange(r->prefix, lo, maxStmt);
             }
             if (isValidIdentSv(expr)) {
-                return !writeIdx.hasWriteInOpenRange(expr, minStmt, maxStmt);
+                return !writeIdx.hasWriteInOpenRange(expr, lo, maxStmt);
+            }
+            // Compound `static_cast<std::uint8_t>(static_cast<std::uint32_t>(e0) & static_cast<std::uint32_t>(e1))`
+            constexpr std::string_view kPfx = "static_cast<std::uint8_t>(static_cast<std::uint32_t>(";
+            constexpr std::string_view kMid = ") & static_cast<std::uint32_t>(";
+            constexpr std::string_view kSfx = "))";
+            const std::string_view sv(expr);
+            if (p15SmallCam && sv.starts_with(kPfx) && sv.ends_with(kSfx)) {
+                const auto mid = sv.find(kMid, kPfx.size());
+                if (mid != std::string_view::npos) {
+                    const auto e0 = sv.substr(kPfx.size(), mid - kPfx.size());
+                    const auto e1 = sv.substr(mid + kMid.size(), sv.size() - (mid + kMid.size()) - kSfx.size());
+                    if (isValidIdentSv(e0) && isValidIdentSv(e1)) {
+                        return !writeIdx.hasWriteInOpenRange(std::string(e0), lo, maxStmt) &&
+                               !writeIdx.hasWriteInOpenRange(std::string(e1), lo, maxStmt);
+                    }
+                }
             }
             return false;
         };
+        const auto& qFirst = queries[qIdxs.front()];
         for (std::size_t p = 0; p < P; ++p) {
-            if (!checkInvariantExpr(tags[p]) || !checkInvariantExpr(valids[p])) {
+            if (!checkInvariantExpr(tags[p], qFirst.tagCheckFrom[p]) ||
+                !checkInvariantExpr(valids[p], qFirst.valCheckFrom[p])) {
                 invariant = false;
                 break;
             }
@@ -1845,7 +1909,15 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
             std::string rep;
             rep.reserve(512);
             rep += "{\n";
-            rep += "if constexpr (sizeof(" + tags[0] + ") == 1U && sizeof(" + q.queryExpr + ") == 1U) {\n";
+            rep += "if constexpr (sizeof(" + q.queryExpr + ") == 1U";
+            if (contigTags) {
+                rep += " && sizeof(" + tags[0] + ") == 1U";
+            } else {
+                for (std::size_t p = 0; p < P; ++p) {
+                    rep += " && sizeof(" + tags[p] + ") == 1U";
+                }
+            }
+            rep += ") {\n";
             rep += "const std::uint8_t grh_q = static_cast<std::uint8_t>(" + q.queryExpr + ");\n";
             rep += "const " + vTy + " vq = ";
             rep += "{";
@@ -1882,8 +1954,8 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
             stmts[q.rootStmt].code = std::move(rep);
         }
 
-        // Prepend hoist right before the earliest non-empty statement at or after `minStmt`!
-        std::size_t hoistTarget = minStmt;
+        // Prepend hoist right before the earliest non-empty statement at or after `hoistStmt`!
+        std::size_t hoistTarget = hoistStmt;
         while (hoistTarget < stmts.size() && stmts[hoistTarget].code.empty()) ++hoistTarget;
         if (hoistTarget < stmts.size()) {
             stmts[hoistTarget].code = hoist + stmts[hoistTarget].code;
@@ -2097,7 +2169,15 @@ inline bool runCamModeBPass(std::vector<emit::ModelStatement>& stmts,
             const std::size_t cid = uid++;
 
             out += "{\n";
-            out += "if constexpr (sizeof(" + run[off].tagExpr + ") == 1U && sizeof(" + run[off].queryExpr + ") == 1U) {\n";
+            out += "if constexpr (sizeof(grh_ps_cb_dst[0]) == 1U";
+            std::unordered_set<std::string> checkedSizes;
+            for (std::size_t k = 0; k < chunkW; ++k) {
+                if (checkedSizes.insert(run[off + k].tagExpr).second)
+                    out += " && sizeof(" + run[off + k].tagExpr + ") == 1U";
+                if (checkedSizes.insert(run[off + k].queryExpr).second)
+                    out += " && sizeof(" + run[off + k].queryExpr + ") == 1U";
+            }
+            out += ") {\n";
             out += "using V = std::uint8_t __attribute__((vector_size(" + std::to_string(vecW) + ")));\n";
             out += "using S = char __attribute__((vector_size(" + std::to_string(vecW) + ")));\n";
             auto emitVecInit = [&](const char* name, auto getter) {

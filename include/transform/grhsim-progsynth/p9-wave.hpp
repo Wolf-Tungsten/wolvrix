@@ -167,7 +167,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                                  ArrayLoopOptStats& stats,
                                  std::size_t& uid,
                                  bool isSharedHelper,
-                                 const std::unordered_set<std::string>& bytePools) {
+                                 const std::unordered_set<std::string>& bytePools = {}) {
     if (!core::generationFlag("progsynth-p9-vec-pub", true)) return false;
     if (stmts.size() < 8) return false;
 
@@ -302,7 +302,8 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                                 bool resolveLoadToRef) -> ByteOperand {
         tok = unwrapStaticCast(tok);
         if (auto lit = parseUintLit(tok)) {
-            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit & 0xFFULL)};
+            if (*lit > 0xFFULL) return {};
+            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit)};
         }
         if (auto ref = parseAffineByteRef(tok)) {
             return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0};
@@ -825,11 +826,11 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
 
     if (runs.empty()) return false;
 
-    auto emitScalarVal = [](const ByteOperand& op) -> std::string {
+    auto emitRawScalarVal = [](const ByteOperand& op) -> std::string {
         if (op.kind == ByteOperand::Kind::ConstByte)
             return "static_cast<std::uint8_t>(" + std::to_string(op.constVal) + "U)";
         if (op.kind == ByteOperand::Kind::ScalarIdent)
-            return "static_cast<std::uint8_t>(" + op.ident + ")";
+            return op.ident;
         return "(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
     };
 
@@ -840,13 +841,14 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         const std::string pfx = "grh_ps_vp_" + std::to_string(uid++);
         std::string code = "{\nstd::uint8_t* const " + pfx + "_d = " + f.dstRef.emitPtrAt(f.dstRef.offset) + ";\n";
 
-        // Hoist vector pointers and invariant scalar bytes BEFORE writing dst!
+        // Hoist vector pointers and invariant scalars BEFORE writing dst — preserving exact scalar width (`const auto`)
+        // so `EqByte` / `NeZero` / `EqZero` / `Mux.cond` NEVER truncate a >8-bit `ScalarIdent` (or Ref)!
         if (vr.aIsVec) code += "const std::uint8_t* const " + pfx + "_a = " + f.a.ref.emitPtrAt(f.a.ref.offset) + ";\n";
-        else if (f.a.kind != ByteOperand::Kind::None) code += "const std::uint8_t " + pfx + "_as = " + emitScalarVal(f.a) + ";\n";
+        else if (f.a.kind != ByteOperand::Kind::None) code += "const auto " + pfx + "_as = " + emitRawScalarVal(f.a) + ";\n";
         if (vr.bIsVec) code += "const std::uint8_t* const " + pfx + "_b = " + f.b.ref.emitPtrAt(f.b.ref.offset) + ";\n";
-        else if (f.b.kind != ByteOperand::Kind::None) code += "const std::uint8_t " + pfx + "_bs = " + emitScalarVal(f.b) + ";\n";
+        else if (f.b.kind != ByteOperand::Kind::None) code += "const auto " + pfx + "_bs = " + emitRawScalarVal(f.b) + ";\n";
         if (vr.cIsVec) code += "const std::uint8_t* const " + pfx + "_c = " + f.cond.ref.emitPtrAt(f.cond.ref.offset) + ";\n";
-        else if (f.cond.kind != ByteOperand::Kind::None) code += "const std::uint8_t " + pfx + "_cs = " + emitScalarVal(f.cond) + ";\n";
+        else if (f.cond.kind != ByteOperand::Kind::None) code += "const auto " + pfx + "_cs = " + emitRawScalarVal(f.cond) + ";\n";
 
         if (f.op == ParsedPubLane::Op::WordBitUnpack) {
             std::string wExpr = "static_cast<std::uint64_t>(" + f.wordVar + ")";
@@ -880,11 +882,11 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 code += vty + " " + name + "; __builtin_memcpy(&" + name + ", " + ptr + " + " + oStr + "U, " + wStr + ");\n";
             };
             if (vr.aIsVec) loadVec("va", pfx + "_a");
-            else if (f.a.kind != ByteOperand::Kind::None) code += "const " + vty + " va = vz + " + pfx + "_as;\n";
+            else if (f.a.kind != ByteOperand::Kind::None) code += "const " + vty + " va = vz + static_cast<std::uint8_t>(" + pfx + "_as);\n";
             if (vr.bIsVec) loadVec("vb", pfx + "_b");
-            else if (f.b.kind != ByteOperand::Kind::None) code += "const " + vty + " vb = vz + " + pfx + "_bs;\n";
+            else if (f.b.kind != ByteOperand::Kind::None) code += "const " + vty + " vb = vz + static_cast<std::uint8_t>(" + pfx + "_bs);\n";
             if (vr.cIsVec) loadVec("vc", pfx + "_c");
-            else if (f.cond.kind != ByteOperand::Kind::None) code += "const " + vty + " vc = vz + " + pfx + "_cs;\n";
+            else if (f.cond.kind != ByteOperand::Kind::None) code += "const " + vty + " vc = vz + static_cast<std::uint8_t>(" + pfx + "_cs);\n";
 
             if (f.op == ParsedPubLane::Op::CopyMask) {
                 if (f.constMask == 0xFFU) code += "const " + vty + " vn = va;\n";
@@ -984,42 +986,63 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
             }
         };
 
+        auto emitTailRhs = [&](const std::string& kStr) -> std::string {
+            const std::string rawA = vr.aIsVec ? (pfx + "_a[" + kStr + "]") : (pfx + "_as");
+            const std::string rawB = vr.bIsVec ? (pfx + "_b[" + kStr + "]") : (pfx + "_bs");
+            const std::string rawC = vr.cIsVec ? (pfx + "_c[" + kStr + "]") : (pfx + "_cs");
+            const std::string scA = "static_cast<std::uint8_t>(" + rawA + ")";
+            const std::string scB = "static_cast<std::uint8_t>(" + rawB + ")";
+            switch (f.op) {
+            case ParsedPubLane::Op::CopyMask:
+                return (f.constMask == 0xFFU) ? scA : ("static_cast<std::uint8_t>(" + scA + " & " + std::to_string(f.constMask) + "U)");
+            case ParsedPubLane::Op::ConstFill:
+                return "static_cast<std::uint8_t>(" + std::to_string(f.constMask) + "U)";
+            case ParsedPubLane::Op::NotMask:
+                return "static_cast<std::uint8_t>((~" + scA + ") & " + std::to_string(f.constMask) + "U)";
+            case ParsedPubLane::Op::NeZero:
+                return "static_cast<std::uint8_t>(" + rawA + " != 0)";
+            case ParsedPubLane::Op::EqZero:
+                return "static_cast<std::uint8_t>(" + rawA + " == 0)";
+            case ParsedPubLane::Op::BitAnd:
+                return "static_cast<std::uint8_t>(" + scA + " & " + scB + ")";
+            case ParsedPubLane::Op::BitOr:
+                return "static_cast<std::uint8_t>(" + scA + " | " + scB + ")";
+            case ParsedPubLane::Op::BitXor:
+                return "static_cast<std::uint8_t>(" + scA + " ^ " + scB + ")";
+            case ParsedPubLane::Op::EqByte:
+                return "static_cast<std::uint8_t>(static_cast<std::uint32_t>(" + rawA + ") == static_cast<std::uint32_t>(" + rawB + "))";
+            case ParsedPubLane::Op::Mux:
+                return "static_cast<std::uint8_t>((" + rawC + " != 0) ? " + scA + " : " + scB + ")";
+            case ParsedPubLane::Op::WordBitUnpack:
+                return "static_cast<std::uint8_t>((" + pfx + "_w >> " + kStr + ") & 1ULL)";
+            }
+            return "0U";
+        };
+
+        // Compile-time width guard for any width-sensitive scalar operand (`EqByte` a/b, `NeZero`/`EqZero` a, `Mux` cond)!
+        std::string vpWidthCond;
+        auto addVpScalarCheck = [&](bool isVec, const ByteOperand& op, const std::string& sName) {
+            if (!isVec && (op.kind == ByteOperand::Kind::ScalarIdent || op.kind == ByteOperand::Kind::Ref)) {
+                if (!vpWidthCond.empty()) vpWidthCond += " && ";
+                vpWidthCond += "sizeof(" + sName + ") == 1U";
+            }
+        };
+        if (f.op == ParsedPubLane::Op::EqByte) {
+            addVpScalarCheck(vr.aIsVec, f.a, pfx + "_as");
+            addVpScalarCheck(vr.bIsVec, f.b, pfx + "_bs");
+        } else if (f.op == ParsedPubLane::Op::NeZero || f.op == ParsedPubLane::Op::EqZero) {
+            addVpScalarCheck(vr.aIsVec, f.a, pfx + "_as");
+        } else if (f.op == ParsedPubLane::Op::Mux) {
+            addVpScalarCheck(vr.cIsVec, f.cond, pfx + "_cs");
+        }
+
         if (!multiChg) code += "std::uint64_t " + pfx + "_chg = 0ULL;\n";
+        if (!vpWidthCond.empty()) code += "if constexpr (" + vpWidthCond + ") {\n";
         std::size_t off = 0;
         while (off + 32U <= N) { emitChunk(32U, off); off += 32U; }
         if (off + 16U <= N) { emitChunk(16U, off); off += 16U; }
         if (off + 8U <= N) { emitChunk(8U, off); off += 8U; }
         if (off < N) {
-            auto emitTailRhs = [&](const std::string& kStr) -> std::string {
-                auto scA = vr.aIsVec ? (pfx + "_a[" + kStr + "]") : (pfx + "_as");
-                auto scB = vr.bIsVec ? (pfx + "_b[" + kStr + "]") : (pfx + "_bs");
-                auto scC = vr.cIsVec ? (pfx + "_c[" + kStr + "]") : (pfx + "_cs");
-                switch (f.op) {
-                case ParsedPubLane::Op::CopyMask:
-                    return (f.constMask == 0xFFU) ? scA : ("static_cast<std::uint8_t>(" + scA + " & " + std::to_string(f.constMask) + "U)");
-                case ParsedPubLane::Op::ConstFill:
-                    return "static_cast<std::uint8_t>(" + std::to_string(f.constMask) + "U)";
-                case ParsedPubLane::Op::NotMask:
-                    return "static_cast<std::uint8_t>((~" + scA + ") & " + std::to_string(f.constMask) + "U)";
-                case ParsedPubLane::Op::NeZero:
-                    return "static_cast<std::uint8_t>(" + scA + " != 0U)";
-                case ParsedPubLane::Op::EqZero:
-                    return "static_cast<std::uint8_t>(" + scA + " == 0U)";
-                case ParsedPubLane::Op::BitAnd:
-                    return "static_cast<std::uint8_t>(" + scA + " & " + scB + ")";
-                case ParsedPubLane::Op::BitOr:
-                    return "static_cast<std::uint8_t>(" + scA + " | " + scB + ")";
-                case ParsedPubLane::Op::BitXor:
-                    return "static_cast<std::uint8_t>(" + scA + " ^ " + scB + ")";
-                case ParsedPubLane::Op::EqByte:
-                    return "static_cast<std::uint8_t>(" + scA + " == " + scB + ")";
-                case ParsedPubLane::Op::Mux:
-                    return "static_cast<std::uint8_t>((" + scC + " != 0U) ? " + scA + " : " + scB + ")";
-                case ParsedPubLane::Op::WordBitUnpack:
-                    return "static_cast<std::uint8_t>((" + pfx + "_w >> " + kStr + ") & 1ULL)";
-                }
-                return "0U";
-            };
             if (!multiChg) {
                 code += "for (std::size_t k = " + std::to_string(off) + "U; k < " + std::to_string(N) + "U; ++k) {\n"
                         "    const std::uint8_t vn = " + emitTailRhs("k") + ";\n"
@@ -1033,6 +1056,23 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                             "    " + pfx + "_d[" + ks + "] = vn;\n}\n";
                 }
             }
+        }
+        if (!vpWidthCond.empty()) {
+            code += "} else {\n";
+            if (!multiChg) {
+                code += "for (std::size_t k = 0U; k < " + std::to_string(N) + "U; ++k) {\n"
+                        "    const std::uint8_t vn = " + emitTailRhs("k") + ";\n"
+                        "    " + pfx + "_chg |= static_cast<std::uint64_t>(vn ^ " + pfx + "_d[k]);\n"
+                        "    " + pfx + "_d[k] = vn;\n}\n";
+            } else {
+                for (std::size_t k = 0U; k < N; ++k) {
+                    const std::string ks = std::to_string(k) + "U";
+                    code += "{\n    const std::uint8_t vn = " + emitTailRhs(ks) + ";\n"
+                            "    " + vr.lanes[k].chgVar + " |= static_cast<std::uint8_t>(vn != " + pfx + "_d[" + ks + "]);\n"
+                            "    " + pfx + "_d[" + ks + "] = vn;\n}\n";
+                }
+            }
+            code += "}\n";
         }
         if (multiChg) {
             code += "}";
@@ -2038,7 +2078,7 @@ inline bool runP9Passes(std::vector<emit::ModelStatement>& stmts,
                         ArrayLoopOptStats& stats,
                         std::size_t& uid,
                         bool isSharedHelper,
-                        const std::unordered_set<std::string>& bytePools) {
+                        const std::unordered_set<std::string>& bytePools = {}) {
     bool hasBundled = false;
     if (!isSharedHelper) {
         for (const auto& st : stmts) {

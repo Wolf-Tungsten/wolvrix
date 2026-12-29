@@ -4,6 +4,7 @@
 #include "internal.hpp"
 
 #include "../scalar-logic.hpp"
+#include "core/attributes.hpp"
 #include "core/detail/serialization_ids.hpp"
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/comb_array_update.hpp"
@@ -140,6 +141,7 @@ struct SrcTrace {
 
     // Mapping between trace field index and dense local state index [0..nStates).
     std::vector<std::uint32_t> fieldToState;
+    std::vector<std::uint8_t> fieldToBit; // 0xff for normal states; 0..63 for bit-plane lanes
     std::vector<std::uint32_t> stateToField;
 
     // Precomputed scalar state bit-plane layout for this trace.
@@ -150,6 +152,8 @@ struct SrcTrace {
 
 SrcTrace loadSrcTrace(const std::filesystem::path& path,
                       const std::unordered_map<std::string, std::uint32_t>& stateSymToIdx,
+                      const std::unordered_map<std::string, std::pair<std::uint32_t, std::uint8_t>>& bitplaneSymToStateBit,
+                      const std::vector<std::uint8_t>& stateBitplaneWidth,
                       std::size_t numStates)
 {
     std::ifstream in(path, std::ios::binary);
@@ -173,6 +177,7 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
     tr.fieldLeafBytes.resize(tr.nFields);
     tr.fieldIsArr.resize(tr.nFields);
     tr.fieldToState.assign(tr.nFields, noState);
+    tr.fieldToBit.assign(tr.nFields, 0xff);
     tr.stateToField.assign(numStates, noState);
 
     for (std::uint32_t i = 0; i < tr.nFields; ++i) {
@@ -189,6 +194,11 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         if (const auto it = stateSymToIdx.find(tr.fieldNames[i]); it != stateSymToIdx.end()) {
             tr.fieldToState[i] = it->second;
             tr.stateToField[it->second] = i;
+        } else if (!bitplaneSymToStateBit.empty()) {
+            if (const auto bpIt = bitplaneSymToStateBit.find(tr.fieldNames[i]); bpIt != bitplaneSymToStateBit.end()) {
+                tr.fieldToState[i] = bpIt->second.first;
+                tr.fieldToBit[i] = bpIt->second.second;
+            }
         }
     }
 
@@ -244,6 +254,12 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
     tr.scWidth.assign(numStates, 0);
     tr.scTotalPlanes = 0;
     for (std::size_t s = 0; s < numStates; ++s) {
+        if (s < stateBitplaneWidth.size() && stateBitplaneWidth[s] > 0) {
+            tr.scPlaneOff[s] = static_cast<std::uint32_t>(tr.scTotalPlanes);
+            tr.scWidth[s] = std::min<std::uint32_t>(stateBitplaneWidth[s], maxTrackedBits);
+            tr.scTotalPlanes += tr.scWidth[s];
+            continue;
+        }
         const std::uint32_t fi = tr.stateToField[s];
         if (fi == noState || tr.fieldIsArr[fi])
             continue;
@@ -343,6 +359,8 @@ struct PrecomputedGraph {
 
     std::vector<std::uint32_t> stateDeclOpOrd;
     std::unordered_map<std::string, std::uint32_t> stateSymToIdx;
+    std::unordered_map<std::string, std::pair<std::uint32_t, std::uint8_t>> bitplaneSymToStateBit;
+    std::vector<std::uint8_t> stateBitplaneWidth;
     std::unordered_map<std::uint32_t, std::uint32_t> declOpOrdToState;
     std::vector<std::vector<std::uint32_t>> stateArrayShape;
 
@@ -436,7 +454,15 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
             const std::uint32_t sIdx = static_cast<std::uint32_t>(pg.stateDeclOpOrd.size());
             pg.stateDeclOpOrd.push_back(ord);
             pg.declOpOrdToState.emplace(ord, sIdx);
-            pg.stateSymToIdx.emplace(graph.operationDisplayName(op), sIdx);
+            const auto bpNames = core::readAttribute<std::vector<std::string>>(graph, op, "grhsim.bitplane.names");
+            if (bpNames && !bpNames->empty() && bpNames->size() <= 64) {
+                pg.stateBitplaneWidth.push_back(static_cast<std::uint8_t>(bpNames->size()));
+                for (std::size_t b = 0; b < bpNames->size(); ++b)
+                    pg.bitplaneSymToStateBit.emplace((*bpNames)[b], std::make_pair(sIdx, static_cast<std::uint8_t>(b)));
+            } else {
+                pg.stateBitplaneWidth.push_back(0);
+                pg.stateSymToIdx.emplace(graph.operationDisplayName(op), sIdx);
+            }
             opToState[ord] = sIdx;
             const auto st = grh::stateLogicalType(graph, op);
             std::vector<std::uint32_t> dims;
@@ -627,16 +653,32 @@ void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec&
     };
     std::vector<ArrPhaseLog> arrLogs(pg.nStates);
 
+    auto setBitplaneLane = [&](std::uint32_t s, std::uint8_t bit, bool val) {
+        auto& bytes = curScalar[s];
+        const std::size_t needBytes = (static_cast<std::size_t>(pg.stateBitplaneWidth[s]) + 7u) / 8u;
+        if (bytes.size() < needBytes)
+            bytes.resize(needBytes, 0);
+        if (val)
+            bytes[bit / 8u] |= static_cast<std::uint8_t>(1u << (bit % 8u));
+        else
+            bytes[bit / 8u] &= static_cast<std::uint8_t>(~(1u << (bit % 8u)));
+    };
+
     for (const auto& lf : blk.initNz) {
         if (lf.stateIdx >= tr.nFields)
             continue;
         const std::uint32_t s = tr.fieldToState[lf.stateIdx];
         if (s == noState)
             continue;
-        if (!tr.fieldIsArr[lf.stateIdx])
+        const std::uint8_t bpBit = tr.fieldToBit[lf.stateIdx];
+        if (bpBit != 0xff) {
+            if (!lf.bytes.empty() && ((lf.bytes[0] & 1u) != 0))
+                setBitplaneLane(s, bpBit, true);
+        } else if (!tr.fieldIsArr[lf.stateIdx]) {
             curScalar[s] = lf.bytes;
-        else
+        } else {
             arrLogs[s].initMap[lf.leafIdx] = lf.bytes;
+        }
     }
 
     // Track only nonzero scalar states so the per-phase sweep is O(active_states) instead of O(139k * 64)!
@@ -687,7 +729,14 @@ void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec&
             if (s == noState)
                 continue;
             out.stateD[s] |= kBit;
-            if (!tr.fieldIsArr[dl.stateIdx]) {
+            const std::uint8_t bpBit = tr.fieldToBit[dl.stateIdx];
+            if (bpBit != 0xff) {
+                setBitplaneLane(s, bpBit, !dl.bytes.empty() && ((dl.bytes[0] & 1u) != 0));
+                if (tr.scPlaneOff[s] != noState && !inActiveScalars[s]) {
+                    activeScalars.push_back(s);
+                    inActiveScalars[s] = 1;
+                }
+            } else if (!tr.fieldIsArr[dl.stateIdx]) {
                 curScalar[s] = dl.bytes;
                 if (tr.scPlaneOff[s] != noState && !inActiveScalars[s] && !dl.bytes.empty()) {
                     activeScalars.push_back(s);
@@ -1598,7 +1647,8 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
 
     const std::size_t ioThreads = resolveWorkerCount(options.threads, options.traces.size());
     parallelFor(ioThreads, options.traces.size(), [&](std::size_t, std::size_t wi) {
-        loaded[wi].trace = loadSrcTrace(options.traces[wi].path, pg.stateSymToIdx, pg.nStates);
+        loaded[wi].trace = loadSrcTrace(options.traces[wi].path, pg.stateSymToIdx,
+                                        pg.bitplaneSymToStateBit, pg.stateBitplaneWidth, pg.nStates);
     });
 
     // Select blocks deterministically in trace order.
@@ -1940,6 +1990,9 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
                 ? static_cast<double>(sHits) / static_cast<double>(wl.validPhases) : 0.0;
             double wlRate = sketchRate;
             const std::uint32_t fi = tr.stateToField[s];
+            // stateD already ORs all lane deltas within each phase. Only
+            // ordinary declarations have a matching whole-state marginal.
+            // Individual lane counters cannot recover their joint distribution.
             if (tr.margPhases > 0 && fi != noState) {
                 const double margRate = static_cast<double>(tr.margToggle[fi]) / static_cast<double>(tr.margPhases);
                 wlRate = options.stateMarginalWeight * margRate + (1.0 - options.stateMarginalWeight) * sketchRate;

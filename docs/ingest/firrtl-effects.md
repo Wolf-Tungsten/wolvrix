@@ -41,13 +41,18 @@ Assume behaves as
 assert in simulation. Cover produces a hit trace and a frontend warning that no
 formal coverage model is generated.
 
-Supported placeholders are `%b/%c/%d/%x/%%`; x maps to the existing hexadecimal
-formatter. Argument count and ground hardware types are checked. Unknown
-formats, time/hierarchy substitutions, fprintf/fflush, unknown intrinsics,
-force/release, property/class execution and enum/match lowering fail explicitly.
-These are outside the frozen target's required executable construct matrix.
-Finish/fatal terminates before later effects. Cross-clock/module ordering is
-unspecified by FIRRTL.
+Supported placeholders are `%b/%c/%d/%x/%%` (with optional decimal width
+modifiers on `%b/%d/%x`, mapping `x` to the existing hexadecimal formatter),
+`{{HierarchicalModuleName}}`, and the literal `\{{` escape.
+`{{HierarchicalModuleName}}` lowers to `%m` on the enclosing module's task, so
+flattening attaches each instance's relative path without inserting `bind` or
+`inline` layer names (while preserving real module instances nested inside
+layers). Argument count and ground hardware types are checked. Unknown
+formats, `{{SimulationTime}}` and other special substitutions, fprintf/fflush,
+unknown intrinsics, force/release, property/class execution and enum/match
+lowering fail explicitly. These are outside the frozen target's required
+executable construct matrix. Finish/fatal terminates before later effects.
+Cross-clock/module ordering is unspecified by FIRRTL.
 
 ## Layers and probes
 

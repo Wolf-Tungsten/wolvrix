@@ -274,6 +274,8 @@ Conversion planConversion(const Graph& graph, OperationId operation)
                 if (const auto text = readAttribute<std::string>(graph, operation, key); text && text->empty())
                     throw std::invalid_argument("Non-pure function requires sample identity and scope");
         }
+        if (const auto scope = readAttribute<std::string>(graph, operation, sim::kHierScope); scope && scope->empty())
+            throw std::invalid_argument("System function hierScope is empty");
         return conversion;
     }
     if (target == sim::op::latchWritePort && !edges.empty())
@@ -310,6 +312,10 @@ Conversion planConversion(const Graph& graph, OperationId operation)
         (readAttribute<std::string>(graph, operation, "name") != "write" ||
          readAttribute<std::string>(graph, operation, "firrtl.effectKind") != "printf"))
         throw std::invalid_argument("Literal task format requires a FIRRTL printf write");
+    if (target == sim::op::systemTask) {
+        if (const auto scope = readAttribute<std::string>(graph, operation, sim::kHierScope); scope && scope->empty())
+            throw std::invalid_argument("System task hierScope is empty");
+    }
     if (target == sim::op::dpicCall) planDpi(graph, operation, conversion);
     if (target == sim::op::registerWriteArrayPort || target == sim::op::registerWriteArrayMaskPort) {
         const std::size_t tail = target == sim::op::registerWriteArrayMaskPort ? 2 : 1;

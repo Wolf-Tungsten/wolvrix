@@ -152,6 +152,13 @@ neither a port nor a declaration/generate symbol anchor. This local cleanup
 does not remove other dead computations. Monitor, strobe and terminal tasks
 keep their original arguments.
 
+Both `grhsim.systemTask` and `grhsim.systemFunction` optionally carry the
+non-empty string attribute `hierScope`, recording the dot-separated relative
+instance path preserved during hierarchy flattening or inlining for formatting
+calls that may expand `%m`. When present, runtime `%m`/`%M` formatting appends
+`"." + hierScope` to the model's runtime root scope (`RuntimeOptions.instancePath`
+or the top module name), while shared format literals remain deduplicatable.
+
 Known pure system functions can fold/CSE. Random functions have `effect=random`;
 other non-pure functions have `effect=external`. Explicit `hasSideEffects=true`
 prevents a normally pure function from being treated as pure. Non-pure functions

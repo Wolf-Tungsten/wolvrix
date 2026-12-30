@@ -246,5 +246,46 @@ int main()
         return fail(verifyError);
     }
 
+    {
+        Design hierDesign;
+        Graph &g = hierDesign.createGraph("hier_sv");
+        hierDesign.markAsTop("hier_sv");
+        const auto clk = g.createValue(g.internSymbol("clk"), 1, false);
+        const auto en = g.createValue(g.internSymbol("en"), 1, false);
+        g.bindInputPort("clk", clk); g.bindInputPort("en", en);
+        auto mkStr = [&](std::string s) {
+            auto v = g.createTemporaryValue({ValueType::String, 0, false});
+            auto c = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
+            g.addResult(c, v); g.setAttr(c, "constValue", std::move(s)); return v;
+        };
+        auto addDisp = [&](std::initializer_list<ValueId> args, const char *scope = "") {
+            auto op = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemTask);
+            g.addOperand(op, en); for (auto a : args) g.addOperand(op, a); g.addOperand(op, clk);
+            g.setAttr(op, "name", std::string("display")); g.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+            g.setAttr(op, "procKind", std::string("always")); g.setAttr(op, "hasTiming", true);
+            if (*scope) g.setAttr(op, ::wolvrix::lib::dialect::grh::kHierScope, std::string(scope));
+        };
+        addDisp({mkStr("%m/%M/%%m/%0m")}, "u0.u1");
+        addDisp({mkStr("TOP:%m")});
+        const auto sfOut = g.createTemporaryValue({ValueType::String, 0, false});
+        const auto sf = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemFunction);
+        g.addOperand(sf, mkStr("SF:%M")); g.addResult(sf, sfOut);
+        g.setAttr(sf, "name", std::string("sformatf"));
+        g.setAttr(sf, ::wolvrix::lib::dialect::grh::kHierScope, std::string("u0.u1"));
+        addDisp({mkStr("%s"), sfOut});
+
+        const auto hierSvPath = artifactRoot / "emit_hier_scope.sv";
+        ec.clear(); std::filesystem::remove(hierSvPath, ec);
+        EmitDiagnostics diagHier;
+        EmitOptions hierOpts{.outputDir = artifactRoot.string(), .outputFilename = std::string("emit_hier_scope.sv")};
+        if (!EmitSystemVerilog(&diagHier).emit(hierDesign, hierOpts).success || diagHier.hasError())
+            return fail("emit_sv with hierScope failed");
+        const std::string emitted = readFile(hierSvPath);
+        if (emitted.find("\"%m.u0.u1/%M.u0.u1/%%m/%0m.u0.u1\"") == std::string::npos ||
+            emitted.find("\"TOP:%m\"") == std::string::npos ||
+            emitted.find("\"SF:%M.u0.u1\"") == std::string::npos)
+            return fail("emit_sv did not qualify %m/%M with hierScope:\n" + emitted);
+    }
+
     return 0;
 }

@@ -361,6 +361,7 @@ struct ExprNode {
     PlanSymbolId tempSymbol;
     std::string literal;
     std::string systemName;
+    std::string hierScope;
     std::string xmrPath;
     std::vector<ExprNodeId> operands;
     // Source element geometry for typed array constructors. Flat struct-field
@@ -435,6 +436,7 @@ enum class EventEdge {
 struct SystemTaskStmt {
     std::string name;
     std::vector<ExprNodeId> args;
+    std::string hierScope;
 };
 
 struct DpiCallStmt {

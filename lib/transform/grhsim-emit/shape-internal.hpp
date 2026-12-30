@@ -264,7 +264,8 @@ private:
     std::string sampleEffect(OperationId operation) const;
     std::string taskArgumentTable(std::span<const ValueId> args,
                                   const std::optional<std::string>& format,
-                                  std::string_view name, bool monitor, const std::string& rank) const;
+                                  std::string_view name, bool monitor, const std::string& rank,
+                                  std::string_view subscope = {}) const;
     std::string callGuard(OperationId operation) const;
     std::string reactivate(OperationId operation) const;
     std::string deferPublication(std::string flag, std::string_view guard,

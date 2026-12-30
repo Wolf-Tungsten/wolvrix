@@ -1612,21 +1612,94 @@ void Lowerer::effects() {
         SemanticScope scope(currentSemantic_, generatedSemantic("coverage@" + std::to_string(site.range.line)));
         record(site.range, guard(site.guard, site.range), site.arm, {});
     }
+    const auto decodeFormatString = [](std::string_view literal, Range range, std::size_t& placeholders) {
+        if (literal.size() < 2 || (literal.front() != '"' && literal.front() != '\'') ||
+            literal.back() != literal.front())
+            throw Error(range, "invalid FIRRTL string literal");
+        std::string result;
+        result.reserve(literal.size() - 2);
+        const std::size_t end = literal.size() - 1;
+        for (std::size_t i = 1; i < end; ++i) {
+            const char ch = literal[i];
+            if (ch == '\\') {
+                if (++i >= end) throw Error(range, "truncated FIRRTL string escape");
+                switch (literal[i]) {
+                case 'n': result.push_back('\n'); break;
+                case 'r': result.push_back('\r'); break;
+                case 't': result.push_back('\t'); break;
+                case 'b': result.push_back('\b'); break;
+                case 'f': result.push_back('\f'); break;
+                case 'v': result.push_back('\v'); break;
+                case '\\': result.push_back('\\'); break;
+                case '"': result.push_back('"'); break;
+                case '\'': result.push_back('\''); break;
+                case '{':
+                    if (i + 1 >= end || literal[i + 1] != '{')
+                        throw Error(range, "unsupported FIRRTL string escape");
+                    result.append("{{");
+                    ++i;
+                    break;
+                default:
+                    throw Error(range, "unsupported FIRRTL string escape");
+                }
+                continue;
+            }
+            if (ch == '{' && i + 1 < end && literal[i + 1] == '{') {
+                const auto close = literal.find("}}", i + 2);
+                if (close == std::string_view::npos || close >= end)
+                    throw Error(range, "FIRRTL special format substitution is not supported yet");
+                const auto token = literal.substr(i + 2, close - (i + 2));
+                if (token == "HierarchicalModuleName") {
+                    result.append("%m");
+                    i = close + 1;
+                    continue;
+                }
+                throw Error(range, "FIRRTL special format substitution is not supported yet");
+            }
+            if (ch == '%') {
+                if (++i >= end) throw Error(range, "truncated FIRRTL format placeholder");
+                if (literal[i] == '%') {
+                    result.append("%%");
+                    continue;
+                }
+                const std::size_t digitsStart = i;
+                while (i < end && literal[i] >= '0' && literal[i] <= '9') ++i;
+                if (i >= end) throw Error(range, "truncated FIRRTL format placeholder");
+                const char spec = literal[i];
+                if (spec == 'c') {
+                    if (i != digitsStart) throw Error(range, "unsupported FIRRTL format placeholder");
+                    result.append("%c");
+                    ++placeholders;
+                    continue;
+                }
+                if (spec != 'b' && spec != 'd' && spec != 'x')
+                    throw Error(range, "unsupported FIRRTL format placeholder");
+                result.push_back('%');
+                result.append(literal.substr(digitsStart, i - digitsStart));
+                result.push_back(spec == 'x' ? 'h' : spec);
+                ++placeholders;
+                continue;
+            }
+            result.push_back(ch);
+        }
+        return result;
+    };
     const auto coverage = moduleCoverage(semantics_.body.interface.name);
     for (const auto& effect : semantics_.effects) {
         const auto& statement = semantics_.body.arena.statements[effect.statement];
         SemanticScope scope(currentSemantic_, generatedSemantic(
             "effect@" + std::to_string(statement.range.line)));
         auto operands = statement.operands;
+        std::string_view rawLiteral;
         std::string text, name; std::vector<ValueId> arguments;
         const bool verification = statement.kind == StmtKind::Assert || statement.kind == StmtKind::Assume || statement.kind == StmtKind::Cover || statement.kind == StmtKind::Intrinsic;
         if (statement.kind == StmtKind::Intrinsic) {
             const auto& call = semantics_.body.arena.expressions[operands[0]]; operands = call.operands;
-            for (const auto& parameter : call.parameters) if (parameter.name == "format") text = decodeString(parameter.value);
+            for (const auto& parameter : call.parameters) if (parameter.name == "format") rawLiteral = parameter.value;
             for (std::size_t i = 3; i < operands.size(); ++i) arguments.push_back(expression(operands[i]));
         } else if (statement.kind != StmtKind::Stop) {
             const auto format = verification ? 3u : 2u;
-            text = decodeString(semantics_.body.arena.expressions[operands[format]].literal);
+            rawLiteral = semantics_.body.arena.expressions[operands[format]].literal;
             for (std::size_t i = format + 1; i < operands.size(); ++i) arguments.push_back(expression(operands[i]));
         }
         const auto clock = expression(operands[0]);
@@ -1644,22 +1717,20 @@ void Lowerer::effects() {
             const auto& code = semantics_.body.arena.expressions[operands[2]];
             arguments.push_back(number(integer64({TokenKind::Number, code.literal, code.range}), 32, code.range));
         } else {
-            // FIRRTL %x is the same base as the existing SV formatter's %h.
+            // FIRRTL %x is the same base as the existing SV formatter's %h, and
+            // {{HierarchicalModuleName}} maps to %m so hierarchy flattening
+            // resolves it per instance without splitting shared format strings.
             // Cover carries a literal comment, not a printf format string.
             if (statement.kind == StmtKind::Cover) {
-                std::string escaped;
-                for (const char c : text) { escaped += c; if (c == '%') escaped += '%'; }
-                text = std::move(escaped);
+                const std::string decoded = decodeString(rawLiteral);
+                text.reserve(decoded.size());
+                for (const char c : decoded) { text += c; if (c == '%') text += '%'; }
+            } else {
+                std::size_t placeholders = 0;
+                text = decodeFormatString(rawLiteral, statement.range, placeholders);
+                if (placeholders != arguments.size())
+                    throw Error(statement.range, "FIRRTL format argument count mismatch");
             }
-            std::size_t placeholders = 0;
-            for (std::size_t i = 0; i < text.size(); ++i) if (text[i] == '%') {
-                if (++i == text.size()) throw Error(statement.range, "truncated FIRRTL format placeholder");
-                if (text[i] == '%') continue;
-                if (std::string_view("bcdx").find(text[i]) == std::string_view::npos) throw Error(statement.range, "unsupported FIRRTL format placeholder");
-                ++placeholders; if (text[i] == 'x') text[i] = 'h';
-            }
-            if (statement.kind != StmtKind::Cover && text.find("{{") != std::string::npos) throw Error(statement.range, "FIRRTL special format substitution is not supported yet");
-            if (statement.kind != StmtKind::Cover && placeholders != arguments.size()) throw Error(statement.range, "FIRRTL format argument count mismatch");
             const auto constant = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto value = graph_.createTemporaryValue({core::ValueType::String, 0, false});
             graph_.addResult(constant, value); graph_.setAttr(constant, "constValue", text); graph_.setOpSrcLocView(constant, location(statement.range));

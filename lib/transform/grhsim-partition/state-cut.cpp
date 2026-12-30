@@ -1197,6 +1197,7 @@ public:
         std::size_t maxMovedVertices = 8000;
         bool maxOpRepGrowthExplicit = false;
         bool maxExportGrowthExplicit = false;
+        bool maxRemoteBitsGrowthExplicit = false;
         bool maxMovedVerticesExplicit = false;
         bool allowExportColoc = true;
     };
@@ -1407,11 +1408,27 @@ public:
         const double p2TickPerUnit = (hasP23Weights && initP2Score > 1.0) ? (p2RefTicks / initP2Score) : 0.0;
         const double p3TickPerUnit = (hasP23Weights && initP3Score > 1.0) ? (p3RefTicks / initP3Score) : 0.0;
 
+        // The top-two objective loses its gradient for a third concurrent straggler.
+        // Detect a cluster near the peak in the measured assignment, once, so that
+        // the objective stays fixed while the identity of the slowest island changes.
+        const double peakBlend = std::ranges::max(initBlendP1);
+        const bool multiPeak = hasScen && std::ranges::count_if(initBlendP1, [&](double t) {
+            return t > ctx.targetRatio * initMeanBlendP1 &&
+                   t - initMeanBlendP1 >= 0.75 * (peakBlend - initMeanBlendP1);
+        }) > 2;
+        WlVec initialMean{};
+        for (const auto& row : ctx.islP1)
+            for (std::size_t w = 0; w < nWl; ++w) initialMean[w] += row[w] / double(p);
+
         // Scale- and imbalance-adaptive trust-region caps unless explicitly overridden by user flags.
         const double excessImb = std::max(0.0, initRatio - ctx.targetRatio);
-        const double effMaxOpRepGrowth = ctx.maxOpRepGrowthExplicit
-            ? std::max(0.0, ctx.maxOpRepGrowth)
-            : (std::max(0.0, ctx.maxOpRepGrowth) + std::min(0.025, 0.06 * excessImb));
+        // With several donors, limit cumulative cloning and reserve the same
+        // fractional headroom for remote bits as for exports.
+        double effMaxOpRepGrowth = std::max(0.0, ctx.maxOpRepGrowth);
+        if (!ctx.maxOpRepGrowthExplicit) {
+            if (multiPeak) effMaxOpRepGrowth = std::min(effMaxOpRepGrowth, 0.01);
+            else effMaxOpRepGrowth += std::min(0.025, 0.06 * excessImb);
+        }
         const double effMaxExportGrowth = ctx.maxExportGrowthExplicit
             ? std::max(0.0, ctx.maxExportGrowth)
             : (std::max(0.0, ctx.maxExportGrowth) + std::min(0.065, 0.16 * excessImb));
@@ -1419,9 +1436,12 @@ public:
             std::llround(double(initActiveOps) * (1.0 + effMaxOpRepGrowth)));
         const int64_t maxAllowedExports = static_cast<int64_t>(
             std::llround(double(std::max<int64_t>(1, initExports)) * (1.0 + effMaxExportGrowth)));
+        double remoteGrowth = std::max(0.0, ctx.maxRemoteBitsGrowth);
+        if (multiPeak && !ctx.maxRemoteBitsGrowthExplicit)
+            remoteGrowth = std::min(remoteGrowth, effMaxExportGrowth);
         const int64_t maxAllowedRemoteBits = std::max<int64_t>(
-            initRemoteBits + 131072,
-            static_cast<int64_t>(std::llround(double(initRemoteBits) * (1.0 + std::max(0.0, ctx.maxRemoteBitsGrowth)))));
+            initRemoteBits + (multiPeak ? 0 : 131072),
+            static_cast<int64_t>(std::llround(double(initRemoteBits) * (1.0 + remoteGrowth))));
         const std::size_t baseMoveCap = std::max<std::size_t>(16u, (nVerts * 53u) / 1000u);
         const std::size_t maxAutoMoves = std::max<std::size_t>(baseMoveCap, nVerts / std::max<std::size_t>(p, 2));
         const std::size_t effMaxMoved = ctx.maxMovedVerticesExplicit
@@ -1440,13 +1460,16 @@ public:
                     else if (val > mx2) { mx2 = val; }
                     sm += val;
                 }
-                const double mn = sm / double(p);
+                // Anchor excess work to the measured mean. Raising the mean
+                // with clones must not count as relieving an overloaded source.
+                const double mn = multiPeak ? initialMean[w] : sm / double(p);
                 for (uint32_t c = 0; c < p; ++c) {
                     const double val = (c == c1) ? v1[w] : ((c == c2) ? v2[w] : curP1[c][w]);
                     const double over = std::max(0.0, val - mn);
                     sq += over * over;
                 }
-                obj += ctx.wlWeights[w] * (mx + 0.15 * mx2 + 0.05 * std::sqrt(sq / double(p)));
+                obj += ctx.wlWeights[w] * (multiPeak ? mx + std::sqrt(sq)
+                    : mx + 0.15 * mx2 + 0.05 * std::sqrt(sq / double(p)));
             }
             return obj;
         };
@@ -1538,6 +1561,20 @@ public:
         const WlVec zeroVec{};
         double baseObj = evalObjWith(none, zeroVec, none, zeroVec);
 
+        // Price raw transfers as well as activity-weighted traffic. A wide,
+        // rarely toggled state can still keep a large remote cone replicated.
+        const double bitPrice = multiPeak && initRemoteBits > 0 ? p3RefTicks / double(initRemoteBits) : 0.0;
+        const double exportPrice = p2RefTicks * double(p) / double(std::max<int64_t>(1, initExports));
+        auto remoteCost = [&](uint32_t sid) {
+            return ctx.stateP3Weight[sid] * p3TickPerUnit + double(ctx.stateBitWidth[sid]) * bitPrice;
+        };
+        auto curLive = initGuideLive;
+        const double meanLive = std::accumulate(initGuideLive.begin(), initGuideLive.end(), 0.0) / double(p);
+        auto livePenalty = [&](double live) {
+            const double over = meanLive > 0.0 ? std::max(0.0, live / meanLive - 1.0) : 0.0;
+            return 0.5 * initMeanBlendP1 * over * over;
+        };
+
         auto tryMoveGroup = [&](std::span<const uint32_t> group, double maxRepMult,
                                 std::size_t& movedVerts, std::size_t& movedGroups,
                                 bool colocMode = false, bool* trySiblings = nullptr) -> bool {
@@ -1571,7 +1608,7 @@ public:
                     for (std::size_t w = 0; w < nWl; ++w)
                         if (curP1[src][w] > meanW[w] * 1.04) { srcOver = true; break; }
                 }
-                if (!srcOver) return false;
+                if (!srcOver || (multiPeak && srcBlend < meanBlend * (ctx.targetRatio + 0.02))) return false;
             }
 
             uint64_t candidates = 0;
@@ -1696,7 +1733,10 @@ public:
                     for (std::size_t w = 0; w < nWl; ++w) {
                         const double dSum = transferTicks(grpTick[w], addedFrac, deltaLive[dst], deltaOpsCnt[dst],
                                                           ticksPerGuide[src][w]);
-                        const double effAlphaDst = 0.5 * (alphaDst[dst][w] + std::max(alpha[src][w], invB));
+                        // Charge incoming work at its source rate. A lightly loaded
+                        // destination's P1 includes fixed stalls that do not migrate.
+                        const double rate = std::max(alpha[src][w], invB);
+                        const double effAlphaDst = multiPeak ? rate : 0.5 * (alphaDst[dst][w] + rate);
                         newDstSum[w] = curSum[dst][w] + dSum;
                         newDstP1[w] = curP1[dst][w] + dSum * effAlphaDst;
                         newDstBlend += ctx.wlWeights[w] * newDstP1[w];
@@ -1707,6 +1747,7 @@ public:
                     const double blendLimit = colocMode ? (meanBlend * 1.025)
                                                         : (meanBlend * 1.03);
                     if (overshoot || newDstBlend > blendLimit) continue;
+                    if (multiPeak && curLive[dst] + deltaLive[dst] > 1.2 * meanLive) continue;
                     // Large indivisible transfers may fill a cool island to the mean;
                     // keep normal intake damping for incremental moves.
                     if (!colocMode) {
@@ -1762,7 +1803,8 @@ public:
                     if (violatesHeavyArrayGuard) continue;
                     if (trial.exports > maxAllowedExports || trial.remoteBits > maxAllowedRemoteBits) continue;
 
-                    const double clonePen = double(std::max<int64_t>(0, netNewClones)) * clonePrice;
+                    const double clonePen = clonePrice *
+                        double(multiPeak ? netNewClones : std::max<int64_t>(0, netNewClones));
                     const auto peak = trial.peak();
                     const double p23DeltaTicks = hasP23Weights
                         ? phaseDelta(trial.p2 - p2BeforeRemove, p2TickPerUnit, peak.p2 - peakBefore.p2, initPeak.p2,
@@ -1772,7 +1814,21 @@ public:
                         : (double(std::max<int64_t>(0, trial.exports - expBeforeRemove)) * 0.25 +
                            double(std::max<int64_t>(0, trial.remoteBits - rbitsBeforeRemove)) * 0.0003);
                     if (colocMode && p23DeltaTicks >= -1e-3) continue;
-                    const double candObj = evalObjWith(src, newSrcP1, dst, newDstP1) + clonePen + p23DeltaTicks;
+                    double penalty = 0.0;
+                    if (multiPeak) {
+                        penalty += double(trial.exports - expBeforeRemove) * exportPrice +
+                                   double(trial.remoteBits - rbitsBeforeRemove) * bitPrice;
+                        // Prefer whole modules and fill spare capacity only up to
+                        // the actual relief at the source, never the cloned work.
+                        if (!colocMode)
+                            penalty += (group.size() == 1 ? 0.0001 : 0.00005) * initMeanBlendP1;
+                        const double spare = std::max(0.0, meanBlend - blendP1Of(dst));
+                        const double shifted = std::min(srcBlend - newSrcBlend, newDstBlend - blendP1Of(dst));
+                        if (meanBlend > 0.0) penalty -= spare / meanBlend * shifted;
+                        penalty += livePenalty(curLive[dst] + deltaLive[dst]) - livePenalty(curLive[dst]) +
+                                   livePenalty(curLive[src] - removedLive) - livePenalty(curLive[src]);
+                    }
+                    const double candObj = penalty + evalObjWith(src, newSrcP1, dst, newDstP1) + clonePen + p23DeltaTicks;
                     if (candObj + 1e-4 < bestObj) {
                         bestObj = candObj;
                         best = dst;
@@ -1797,6 +1853,8 @@ public:
                     part[v] = best;
                     updateWarm(v, best, true, dummyOps, dummyLive);
                 }
+                curLive[src] -= removedLive;
+                curLive[best] += dummyLive;
                 curP1[src] = bestSrcP1;
                 curP1[best] = bestDstP1;
                 curSum[src] = bestSrcSum;
@@ -1821,10 +1879,12 @@ public:
         std::size_t totalMovedVerts = 0, totalMovedGroups = 0;
         const std::array<double, 6> repSchedule{1.10, 1.20, 1.35, 1.50, 1.65, 1.80};
 
-        auto prefixAtDepth = [](const std::string& sym, unsigned depth) -> std::string_view {
+        auto prefixAtDepth = [multiPeak](const std::string& sym, unsigned depth) -> std::string_view {
             std::string_view sv(sym);
-            if (sv.starts_with("@OP:")) sv.remove_prefix(4);
-            else if (sv.starts_with("@VAL:")) sv.remove_prefix(5);
+            if (sv.starts_with("@OP:")) {
+                if (!multiPeak) return {};
+                sv.remove_prefix(4);
+            } else if (sv.starts_with("@VAL:")) sv.remove_prefix(5);
             const bool hasDollar = sv.find('$') != std::string_view::npos;
             std::size_t pos = 0;
             for (unsigned d = 0; d < depth; ++d) {
@@ -1900,7 +1960,8 @@ public:
         if (needsBalance() && ctx.vertexSymbol.size() == nVerts) {
             for (const double modRepMult : modRepSchedule) {
                 std::size_t closureBudget = 256;
-                for (const unsigned depth : {8u, 7u, 6u, 5u, 9u, 10u, 11u}) {
+                for (const unsigned depth : {8u, 1u, 7u, 6u, 5u, 9u, 10u, 11u}) {
+                    if (depth == 1u && !multiPeak) continue;
                     if (!needsBalance() || totalMovedVerts >= effMaxMoved) break;
                     std::unordered_map<std::string, Indices> modGroups;
                     for (uint32_t v = 0; v < nVerts; ++v) {
@@ -1928,6 +1989,21 @@ public:
                         if (!movedWhole && closureBudget && trySiblings) {
                             --closureBudget;
                             movedWhole = tryClosure(verts, modRepMult);
+                        }
+                        // Split rejected modules before resorting to singletons.
+                        // Try disjoint, symbol-adjacent batches once at the initial
+                        // depth and for shallow hierarchies, down to four roots.
+                        if (multiPeak && !movedWhole && (depth == 8u || depth == 1u) &&
+                            modRepMult == modRepSchedule.front() && verts.size() >= 16 && needsBalance()) {
+                            std::ranges::stable_sort(verts, {}, [&](uint32_t v) { return ctx.vertexSymbol[v]; });
+                            auto split = [&](auto&& self, std::span<const uint32_t> batch) -> void {
+                                if (batch.size() < 8 || totalMovedVerts >= effMaxMoved || !needsBalance()) return;
+                                const auto mid = batch.size() / 2;
+                                for (auto half : {batch.first(mid), batch.subspan(mid)})
+                                    if (!tryMoveGroup(half, modRepMult, totalMovedVerts, totalMovedGroups))
+                                        self(self, half);
+                            };
+                            split(split, verts);
                         }
                         if (!movedWhole && depth == 11u && verts.size() >= 16 && needsBalance() &&
                             totalMovedVerts < effMaxMoved) {
@@ -1999,7 +2075,7 @@ public:
                 for (uint32_t sid = 0; sid < ctx.numTrackedStates; ++sid) {
                     const uint64_t rem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
                     if (rem == 0ull) continue;
-                    const double perRemScore = ctx.stateP3Weight[sid] * p3TickPerUnit;
+                    const double perRemScore = remoteCost(sid);
                     if (perRemScore < 0.5) continue;
                     for (uint64_t bits = rem; bits; bits &= bits - 1) {
                         const auto c = static_cast<uint32_t>(std::countr_zero(bits));
@@ -2059,7 +2135,8 @@ public:
                     const uint64_t rem = readerMask[sid] & ~(uint64_t{1} << stateOwner[sid]);
                     if (rem == 0ull) continue;
                     hs += ctx.stateP2Weight[sid] * p2TickPerUnit +
-                          double(std::popcount(rem)) * ctx.stateP3Weight[sid] * p3TickPerUnit;
+                          (multiPeak ? double(std::popcount(rem)) * remoteCost(sid)
+                                     : double(std::popcount(rem)) * ctx.stateP3Weight[sid] * p3TickPerUnit);
                 }
                 return hs;
             };
@@ -2139,6 +2216,14 @@ public:
             totalMovedGroups += colocMovedGroups;
         }
 
+        if (multiPeak && core::generationFlag("mtask-debug")) {
+            for (std::size_t w = 0; w < nWl; ++w) {
+                std::fprintf(stderr, "[mtask-dbg-warmstart-p1] workload=%zu predicted=[", w);
+                for (uint32_t c = 0; c < p; ++c)
+                    std::fprintf(stderr, "%s%.0f", c ? "," : "", curP1[c][w]);
+                std::fprintf(stderr, "]\n");
+            }
+        }
         const double finRatio = ratioOf(curP1);
         std::fprintf(stderr,
                      "[mtask-dbg-warmstart] moved=%zu(%zu grp, coloc=%zu/%zu grp) cap(mv=%zu expG=%.3f repG=%.3f mod=%zu) "
@@ -2886,6 +2971,13 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 const auto decl = stateDeclaration(graph, op);
                 if (decl.index < size && declToTracked[decl.index] != none)
                     ++stateWriteOps[declToTracked[decl.index]];
+            } else if (vertex[op.index] != none) {
+                // Preserve the assignment file's non-state hierarchy for batching.
+                auto& sym = vertexSymbol[remap[vertex[op.index]]];
+                if (sym.empty()) {
+                    const auto name = graph.symbolText(graph.operationSymbol(op));
+                    if (!name.empty()) sym = "@OP:" + std::string(name);
+                }
             }
         }
         const std::size_t numTrackedStates = stateBitWidth.size();
@@ -2933,6 +3025,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         wctx.numTrackedStates = numTrackedStates;
         wctx.maxOpRepGrowthExplicit = core::generationOption("warmstart-max-oprep-growth") != nullptr;
         wctx.maxExportGrowthExplicit = core::generationOption("warmstart-max-export-growth") != nullptr;
+        wctx.maxRemoteBitsGrowthExplicit = core::generationOption("warmstart-max-rbits-growth") != nullptr;
         wctx.maxMovedVerticesExplicit = core::generationOption("warmstart-max-moves") != nullptr;
         wctx.maxOpRepGrowth = core::generationFraction("warmstart-max-oprep-growth", 0.015);
         wctx.maxExportGrowth = core::generationFraction("warmstart-max-export-growth", 0.025);

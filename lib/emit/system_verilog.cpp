@@ -1382,6 +1382,48 @@ namespace wolvrix::lib::emit
                 const wolvrix::lib::core::Operation defOp = graph->getOperation(defOpId);
                 return getAttribute<std::string>(*graph, defOp, "constValue");
             };
+            auto qualifySvHierFormat = [&](std::string_view raw, std::string_view hierScope) -> std::string
+            {
+                std::string escapedScope;
+                escapedScope.reserve(hierScope.size() + 1);
+                escapedScope.push_back('.');
+                for (const char ch : hierScope)
+                {
+                    escapedScope.push_back(ch);
+                    if (ch == '%') escapedScope.push_back('%');
+                }
+                std::string out;
+                out.reserve(raw.size() + escapedScope.size());
+                std::string_view rest = raw;
+                while (!rest.empty())
+                {
+                    const auto percent = rest.find('%');
+                    out.append(rest.substr(0, percent));
+                    if (percent == std::string_view::npos) break;
+                    std::size_t pos = percent + 1;
+                    while (pos < rest.size() && (rest[pos] == '-' || rest[pos] == '0')) ++pos;
+                    while (pos < rest.size() && rest[pos] >= '0' && rest[pos] <= '9') ++pos;
+                    if (pos < rest.size() && rest[pos] == '.')
+                    {
+                        ++pos;
+                        while (pos < rest.size() && rest[pos] >= '0' && rest[pos] <= '9') ++pos;
+                    }
+                    while (pos < rest.size() && (rest[pos] == 'l' || rest[pos] == 'L' || rest[pos] == 'z')) ++pos;
+                    if (pos >= rest.size())
+                    {
+                        out.append(rest.substr(percent));
+                        break;
+                    }
+                    const char conv = rest[pos];
+                    out.append(rest.substr(percent, pos - percent + 1));
+                    if (conv == 'm' || conv == 'M')
+                    {
+                        out.append(escapedScope);
+                    }
+                    rest.remove_prefix(pos + 1);
+                }
+                return out;
+            };
             auto constLiteralFor = [&](wolvrix::lib::core::ValueId valueId) -> std::optional<std::string>
             {
                 auto raw = constLiteralRawFor(valueId);
@@ -3865,6 +3907,20 @@ namespace wolvrix::lib::emit
                         reportError("grh.systemFunction missing name", opContext);
                         break;
                     }
+                    auto hierScope = getAttribute<std::string>(*graph, op, ::wolvrix::lib::dialect::grh::kHierScope);
+                    auto formatFuncArg = [&](std::size_t i) -> std::string
+                    {
+                        if (i == 0 && hierScope && !hierScope->empty() &&
+                            (*name == "sformatf" || *name == "psprintf") &&
+                            valueType(operands[0]) == wolvrix::lib::core::ValueType::String)
+                        {
+                            if (auto raw = constLiteralRawFor(operands[0]))
+                            {
+                                return formatConstLiteral(operands[0], qualifySvHierFormat(*raw, *hierScope));
+                            }
+                        }
+                        return valueExpr(operands[i]);
+                    };
                     std::ostringstream expr;
                     expr << "$" << *name;
                     if (!operands.empty())
@@ -3879,7 +3935,7 @@ namespace wolvrix::lib::emit
                                 {
                                     expr << ", ";
                                 }
-                                expr << valueExpr(operands[i]);
+                                expr << formatFuncArg(i);
                             }
                             expr << ")";
                         }
@@ -3889,7 +3945,7 @@ namespace wolvrix::lib::emit
                             expr << "(\n";
                             for (std::size_t i = 0; i < operands.size(); ++i)
                             {
-                                expr << "    " << valueExpr(operands[i]);
+                                expr << "    " << formatFuncArg(i);
                                 if (i + 1 < operands.size())
                                 {
                                     expr << ",";
@@ -5741,13 +5797,46 @@ namespace wolvrix::lib::emit
                         }
                     }
 
+                    auto hierScope = getAttribute<std::string>(*graph, op, ::wolvrix::lib::dialect::grh::kHierScope);
+                    std::size_t formatArgIndex = std::string::npos;
+                    if (hierScope && !hierScope->empty() && argCount > 0)
+                    {
+                        std::string_view canonicalTask = *taskName;
+                        if (canonicalTask.starts_with('$')) canonicalTask.remove_prefix(1);
+                        if (canonicalTask == "display" || canonicalTask == "write" ||
+                            canonicalTask == "strobe" || canonicalTask == "monitor" ||
+                            canonicalTask == "info" || canonicalTask == "warning" ||
+                            canonicalTask == "error")
+                        {
+                            formatArgIndex = 0;
+                        }
+                        else if (canonicalTask == "fwrite" || canonicalTask == "fdisplay" ||
+                                 canonicalTask == "fstrobe" || canonicalTask == "fmonitor")
+                        {
+                            formatArgIndex = 1;
+                        }
+                        else if (canonicalTask == "fatal" || canonicalTask == "finish" ||
+                                 canonicalTask == "stop")
+                        {
+                            formatArgIndex =
+                                valueType(operands[1]) == wolvrix::lib::core::ValueType::Logic ? 1 : 0;
+                        }
+                    }
+
                     // Helper to inline string literals for system tasks
-                    auto getSystemTaskArgExpr = [&](wolvrix::lib::core::ValueId argId) -> std::string
+                    auto getSystemTaskArgExpr = [&](std::size_t argPos, wolvrix::lib::core::ValueId argId) -> std::string
                     {
                         // For string constants used in system tasks, inline the literal
                         // to avoid initialization order issues with initial blocks
                         if (valueType(argId) == wolvrix::lib::core::ValueType::String)
                         {
+                            if (argPos == formatArgIndex && hierScope && !hierScope->empty())
+                            {
+                                if (auto raw = constLiteralRawFor(argId))
+                                {
+                                    return formatConstLiteral(argId, qualifySvHierFormat(*raw, *hierScope));
+                                }
+                            }
                             if (auto literal = constLiteralFor(argId))
                             {
                                 return *literal;
@@ -5780,7 +5869,7 @@ namespace wolvrix::lib::emit
                         stmt << "(";
                         for (std::size_t i = 0; i < argCount; ++i)
                         {
-                            appendArg(getSystemTaskArgExpr(operands[1 + i]));
+                            appendArg(getSystemTaskArgExpr(i, operands[1 + i]));
                         }
                         stmt << ")";
                     }

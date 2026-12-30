@@ -101,7 +101,8 @@ struct ArrayLoopOptStats {
 // AVX-512 runtime kernels (0 AVX-512 intrinsics emitted in model TUs).
 // Controlled by `-gen-progsynth-array-loop` (default ON; `0` disables).
 ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions,
-                                        const std::unordered_set<std::string>& bytePools = {});
+                                        const std::unordered_set<std::string>& bytePools = {},
+                                        std::size_t threads = 1);
 
 } // namespace wolvrix::lib::transform::progsynth
 

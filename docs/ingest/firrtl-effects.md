@@ -41,13 +41,18 @@ Assume behaves as
 assert in simulation. Cover produces a hit trace and a frontend warning that no
 formal coverage model is generated.
 
-Supported placeholders are `%b/%c/%d/%x/%%`; x maps to the existing hexadecimal
-formatter. Argument count and ground hardware types are checked. Unknown
-formats, time/hierarchy substitutions, fprintf/fflush, unknown intrinsics,
-force/release, property/class execution and enum/match lowering fail explicitly.
-These are outside the frozen target's required executable construct matrix.
-Finish/fatal terminates before later effects. Cross-clock/module ordering is
-unspecified by FIRRTL.
+Supported placeholders are `%b/%c/%d/%x/%%` (with optional decimal width
+modifiers on `%b/%d/%x`, mapping `x` to the existing hexadecimal formatter),
+`{{HierarchicalModuleName}}`, and the literal `\{{` escape.
+`{{HierarchicalModuleName}}` lowers to `%m` on the enclosing module's task, so
+flattening attaches each instance's relative path without inserting `bind` or
+`inline` layer names (while preserving real module instances nested inside
+layers). Argument count and ground hardware types are checked. Unknown
+formats, `{{SimulationTime}}` and other special substitutions, fprintf/fflush,
+unknown intrinsics, force/release, property/class execution and enum/match
+lowering fail explicitly. These are outside the frozen target's required
+executable construct matrix. Finish/fatal terminates before later effects.
+Cross-clock/module ordering is unspecified by FIRRTL.
 
 ## Layers and probes
 
@@ -61,8 +66,12 @@ For example, `Verification.*` selects both `Verification.Assert` and
 `Verification.DiffTest` when declared, leaving `VerificationExtra` disabled.
 An empty layerblock has no effects. Unknown paths, incorrectly nested blocks and
 unselected module enablelayer requirements fail. The exact list persists as
-`firrtl.enabledLayers`. Only selected blocks are lowered; inactive colored Probe
-leaves are elided. Active blocks cannot drive hardware outside the declaration
+`firrtl.enabledLayers`. Only selected blocks are lowered. Inactive colored Probe
+leaves and their module-level definitions are elided together. For example,
+`define p = child.p` disappears when the destination `p` belongs to an unselected
+layer. The elided probe needs no driver for width inference.
+Reading an inactive probe from active logic still fails.
+Active blocks cannot drive hardware outside the declaration
 layer, except Probe definitions with matching color. Nodes, memories, mports,
 wires and registers retain declaration layers.
 
@@ -94,7 +103,10 @@ fields, and wrong field types fail.
 | firrtl.passes.wiring.SourceAnnotation | pin | Supply one local source per embedded wiring group. |
 | firrtl.passes.wiring.SinkAnnotation | pin | Route the named source to each matching local sink. |
 | firrtl.passes.InlineAnnotation | none | Preserve optimization provenance; flattening uses the ordinary pass. |
-| circt.FullResetAnnotation | resetType | For `async`, constrain a local `Reset` or `AsyncReset` input in hierarchical reset inference. Only leaf modules whose registers all explicitly reset from that port are supported; no implicit reset insertion. |
+| circt.FullResetAnnotation | resetType | For `async` or `sync`, target a module-level port, wire or node, constrain abstract `Reset` in hierarchical reset inference, inject zero resets on reset-less registers, fold synchronous `regreset` under async full reset, and propagate the reset port into non-excluded child hierarchies. |
+| sifive.enterprise.firrtl.FullAsyncResetAnnotation | none | Deprecated alias of `circt.FullResetAnnotation` with `resetType="async"`. |
+| circt.ExcludeFromFullResetAnnotation | none | Exclude a target module or instance path from inheriting a parent full-reset domain. |
+| sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation | none | Deprecated alias of `circt.ExcludeFromFullResetAnnotation`. |
 | chisel3.util.experimental.decode.DecodeTableAnnotation | truthTable,minimizedTable | Preserve decoder provenance; do not resynthesize the existing logic. |
 | firrtl.transforms.BlackBoxInlineAnno | name,text | Require extmodule; feed reachable inline SV implementations to slang. |
 | firrtl.transforms.BlackBoxPathAnno | path | Resolve a reachable SV source path. |
@@ -115,8 +127,9 @@ All other records require class and target. Circuit/module targets are checked.
 Hierarchical DontTouch is currently rejected; unresolved direct targets fail.
 Register targets anchor the state operation; its read result can use a generated
 value name. Aggregate targets anchor each surviving field declaration.
-Direct targets erased as zero-width leaves resolve through `firrtl.elidedLeaves`;
-their annotations remain recorded without creating executable values or anchors. Metadata
+Zero-width leaves and direct node targets in unselected layerblocks resolve
+through `firrtl.elidedLeaves`. Their annotations remain recorded without
+creating executable values or anchors. Metadata
 retains `firrtl.annotationCounts`, selected `firrtl.annotations`, and
 `firrtl.pendingExternalAnnotations` and `firrtl.boundExternalAnnotations` separating
 unused and linked original blackbox JSON. Unicode

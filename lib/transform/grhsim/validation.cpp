@@ -291,6 +291,9 @@ std::string detail::verifyGraph(const core::Graph& graph, bool eventPartitionsRe
             return "Simulation pipeline cannot process " + std::string(toString(kind));
         if (kind != dialect::grhsim::op::systemTask && has(op, dialect::grhsim::kLiteralFormat))
             return "Literal task format belongs only to grhsim.systemTask";
+        if (kind != dialect::grhsim::op::systemTask && kind != dialect::grhsim::op::systemFunction &&
+            has(op, dialect::grhsim::kHierScope))
+            return "hierScope belongs only to grhsim.systemTask or grhsim.systemFunction";
         const bool declaration = kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch || kind == ::wolvrix::lib::dialect::grh::op::dpicImport;
         if (kind == ::wolvrix::lib::dialect::grh::op::registerDecl || kind == ::wolvrix::lib::dialect::grh::op::latch)
         {

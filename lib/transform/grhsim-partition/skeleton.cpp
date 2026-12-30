@@ -70,10 +70,30 @@ std::size_t wideCompileWeight(std::string_view code)
     }
 }
 
-void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, std::size_t coldBegin)
+void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, std::size_t coldBegin,
+                        std::size_t threads)
 {
     const auto sourceBudget = options.maxTuBytes;
     auto& functions = model.functions;
+    struct Cost {
+        std::size_t bytes;
+        std::size_t extra;
+    };
+    std::vector<Cost> costs(functions.size());
+    simplify::parallelFor(functions.size(), threads, [&](std::size_t i) {
+        const auto& function = functions[i];
+        std::size_t bytes = 128 + function.name.size() + function.parameters.size();
+        std::size_t extra = 0;
+        for (const auto& statement : function.statements) {
+            bytes += statement.code.size() + 8;
+            if (model.maxNativeWidth >= 8192) extra += wideCompileWeight(statement.code);
+            if (options.dispatch == emit::ComputeDispatch::Straight)
+                bytes += 4 * std::ranges::count(statement.code, '\n');
+        }
+        if (function.name.starts_with("grh_fixed_") || function.name.find("_segment_") != std::string::npos)
+            extra += bytes;
+        costs[i] = {bytes, extra};
+    });
     for (std::size_t first = 0; first < functions.size();) {
         std::size_t count = 0;
         std::size_t bytes = 0;
@@ -84,18 +104,7 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, s
                 (first + count == coldBegin || function.name == "p_input" || function.name == "p_nba" ||
                  function.cacheGroup != functions[first].cacheGroup || function.cold != functions[first].cold))
                 break;
-            std::size_t next = 128 + function.name.size() + function.parameters.size();
-            std::size_t extra = 0;
-            for (const auto& statement : function.statements) {
-                next += statement.code.size() + 8;
-                if (model.maxNativeWidth >= 8192) extra += wideCompileWeight(statement.code);
-                if (options.dispatch == emit::ComputeDispatch::Straight) {
-                    // Account for indentation in multi-line dispatch groups.
-                    next += 4 * std::ranges::count(statement.code, '\n');
-                }
-            }
-            if (function.name.starts_with("grh_fixed_") || function.name.find("_segment_") != std::string::npos)
-                extra += next;
+            const auto [next, extra] = costs[first + count];
             if (count > 0 && bytes + next + extra > sourceBudget) break;
             bytes += next + extra;
             weight += extra;
@@ -108,12 +117,13 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, s
     }
 }
 
-void planTranslationUnits(emit::Skeleton& model, const SkeletonOptions& options, std::size_t tableShardSize)
+void planTranslationUnits(emit::Skeleton& model, const SkeletonOptions& options, std::size_t tableShardSize,
+                          std::size_t threads)
 {
     planTableGroups(model, options.maxTuFunctions, tableShardSize);
     const auto coldBegin = options.dispatch == emit::ComputeDispatch::GsimByte ?
-        emit::skeleton_detail::orderByteFunctions(model) : model.functions.size();
-    planFunctionGroups(model, options, coldBegin);
+        emit::skeleton_detail::orderByteFunctions(model, threads) : model.functions.size();
+    planFunctionGroups(model, options, coldBegin, threads);
 }
 
 using ValueSet = std::unordered_set<core::ValueId, core::ValueIdHash>;
@@ -859,7 +869,7 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             render::addFixedPoints(skeleton, shape, options, threads);
             render::addSampling(skeleton, shape, options);
             if (!options.dynamicCounts && !skeleton.provenanceGraph)
-                progsynth::optimizeNodeFunctions(skeleton.functions, shape.bytePools);
+                progsynth::optimizeNodeFunctions(skeleton.functions, shape.bytePools, threads);
             if (const char* calMapPath = core::generationOption("emit-cal-map"); calMapPath && *calMapPath) {
                 guide::CalMapData cal;
                 const bool hier = schedule.stateCut && schedule.stateCut->hierarchical;
@@ -1010,7 +1020,7 @@ emit::Skeleton planSkeleton(const core::Graph& graph, const Schedule& schedule,
             break;
         }
         case SkeletonStep::PlanTranslationUnits:
-            planTranslationUnits(skeleton, options, tableShardSize);
+            planTranslationUnits(skeleton, options, tableShardSize, threads);
             break;
         }
     });

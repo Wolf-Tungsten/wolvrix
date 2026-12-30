@@ -1,6 +1,7 @@
 #include "verify-events.hpp"
 
 #include "core/attributes.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -310,7 +311,8 @@ std::string describeMember(const Graph& graph, const EventScheduleView& view, No
     return text;
 }
 
-EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& schedule, std::size_t diagnosticLimit)
+EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& schedule, std::size_t diagnosticLimit,
+                                       std::size_t threads)
 {
     EventVerification result;
     result.diagnosticLimit = diagnosticLimit;
@@ -369,26 +371,39 @@ EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& sched
     // Only unanchored supernodes inherit events. NBA consumers retain each
     // write's self event even though they execute after the Compute order.
     std::vector<std::vector<NodeId>> readers(schedule.nodes.size());
-    std::vector<std::pair<std::size_t, EventId>> nbaDemand;
-    for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
-        if (firstEffect[node])
-            continue;
+    // Both demand propagation and Rule 2 use the same outgoing edges.
+    // Keep repeated uses in graph order for counters and diagnostics.
+    struct Edge {
+        OperationId producer;
+        ValueId value;
+        OperationId user;
+        TopReasons outside;
+    };
+    std::vector<std::vector<Edge>> edges(schedule.nodes.size());
+    simplify::parallelFor(schedule.nodes.size(), threads, [&](NodeId node) {
         auto& next = readers[node];
         for (const auto op : schedule.nodes[node].members) {
-            forEachPureUse(graph, view, op, [&](ValueId, OperationId user, TopReasons outside) {
+            forEachPureUse(graph, view, op, [&](ValueId value, OperationId user, TopReasons outside) {
                 if (outside) {
-                    nodeEvents[node] = topEvent;
+                    edges[node].push_back({op, value, user, outside});
+                    if (!firstEffect[node]) nodeEvents[node] = topEvent;
                     return;
                 }
                 const auto reader = owners[user.index];
-                if (reader != noNode && reader != node)
-                    next.push_back(reader);
-                if (nbaStates[user.index])
-                    nbaDemand.emplace_back(node, analysis.find(user)->selfEvent);
+                const bool remote = reader != noNode && reader != node;
+                if (remote || nbaStates[user.index]) edges[node].push_back({op, value, user, outside});
+                if (remote && !firstEffect[node]) next.push_back(reader);
             });
         }
         std::ranges::sort(next);
         next.erase(std::ranges::unique(next).begin(), next.end());
+    });
+    std::vector<std::pair<std::size_t, EventId>> nbaDemand;
+    for (NodeId node = 0; node < edges.size(); ++node) {
+        if (firstEffect[node]) continue;
+        for (const auto& edge : edges[node])
+            if (!edge.outside && nbaStates[edge.user.index])
+                nbaDemand.emplace_back(node, analysis.find(edge.user)->selfEvent);
     }
     analysis.joinEvents(nbaDemand, nodeEvents);
 
@@ -467,37 +482,35 @@ EventVerification verifyScheduleEvents(const Graph& graph, const Schedule& sched
     }
 
     for (NodeId node = 0; node < schedule.nodes.size(); ++node) {
-        for (const auto op : schedule.nodes[node].members) {
-            forEachPureUse(graph, view, op, [&](ValueId value, OperationId user, TopReasons outside) {
-                const auto check = [&](NodeId reader, EventId demand, std::string_view destination) {
-                    const auto source = nodeEvents[node];
-                    const auto edgeDomain = analysis.event(demand).kind == EventKind::Gate;
-                    result.topToGate += source == topEvent && edgeDomain;
-                    const bool legacyTopToGate = schedule.nodes[node].kind == NodeKind::Combinational &&
-                                                 schedule.nodes[node].gate.empty() && edgeDomain;
-                    result.legacyTopToGate += legacyTopToGate;
-                    if (source == demand || eventContains(analysis.event(source), analysis.event(demand)))
-                        return;
-                    result.legacyTopToGateViolations += legacyTopToGate;
-                    const auto reason = outside ? destination : demand == topEvent ? "consumer_top" :
-                                        "consumer_gate_not_subset";
-                    const auto target = outside ?
-                        "sn=external op=" + (user ? graph.operationDisplayName(user) : std::string("port")) +
-                        " event=⊤ sink=" + std::string(destination) :
-                        describeMember(graph, view, reader, user);
-                    result.add(EventCheck::Rule2, reason, describeMember(graph, view, node, op) +
-                               " value=" + graph.valueDisplayName(value) + " -> " + target);
-                };
-                if (outside) {
-                    check(noNode, topEvent, outsideReason(outside));
+        for (const auto& [op, value, user, outside] : edges[node]) {
+            const auto check = [&](NodeId reader, EventId demand, std::string_view destination) {
+                const auto source = nodeEvents[node];
+                const auto edgeDomain = analysis.event(demand).kind == EventKind::Gate;
+                result.topToGate += source == topEvent && edgeDomain;
+                const bool legacyTopToGate = schedule.nodes[node].kind == NodeKind::Combinational &&
+                                             schedule.nodes[node].gate.empty() && edgeDomain;
+                result.legacyTopToGate += legacyTopToGate;
+                if (source == demand || eventContains(analysis.event(source), analysis.event(demand)))
                     return;
-                }
-                const auto reader = owners[user.index];
-                if (reader != noNode && reader != node)
-                    check(reader, nodeEvents[reader], {});
-                if (nbaStates[user.index])
-                    check(noNode, analysis.find(user)->selfEvent, "NBA");
-            });
+                result.legacyTopToGateViolations += legacyTopToGate;
+                const auto reason = outside ? destination : demand == topEvent ? "consumer_top" :
+                                    "consumer_gate_not_subset";
+                const auto target = outside ?
+                    "sn=external op=" + (user ? graph.operationDisplayName(user) : std::string("port")) +
+                    " event=⊤ sink=" + std::string(destination) :
+                    describeMember(graph, view, reader, user);
+                result.add(EventCheck::Rule2, reason, describeMember(graph, view, node, op) +
+                           " value=" + graph.valueDisplayName(value) + " -> " + target);
+            };
+            if (outside) {
+                check(noNode, topEvent, outsideReason(outside));
+                continue;
+            }
+            const auto reader = owners[user.index];
+            if (reader != noNode && reader != node)
+                check(reader, nodeEvents[reader], {});
+            if (nbaStates[user.index])
+                check(noNode, analysis.find(user)->selfEvent, "NBA");
         }
     }
     if (schedule.cones.outputPhaseLocal)

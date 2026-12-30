@@ -1,5 +1,7 @@
 #include "firrtl_emit_fixture.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/hier_flatten.hpp"
 
 #include <set>
 
@@ -29,8 +31,11 @@ void annotations() {
         require(location && location->line == 3 && location->sourceLine.find("class") != std::string::npos,
                 "annotation error does not point to its JSON record");
     };
-    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>missing","resetType":"async"})JSON", "not an input port");
-    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>rst","resetType":"unknown"})JSON", "asynchronous reset input");
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>missing","resetType":"async"})JSON", "not a module-level port, wire or node");
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>rst","resetType":"unknown"})JSON", "resetType 'sync' or 'async'");
+    reject(R"JSON({"class":"sifive.enterprise.firrtl.FullAsyncResetAnnotation","target":"~|top>rst","resetType":"async"})JSON", "annotation fields");
+    reject(R"JSON({"class":"circt.ExcludeFromFullResetAnnotation","target":"~|top>rst"})JSON", "module or instance target");
+    reject(R"JSON({"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"~|top>rst"})JSON", "module or instance target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top","extra":"x"})JSON", "annotation fields");
     reject(R"JSON({"class":"firrtl.transforms.NoDedupAnnotation","target":"~|top>field"})JSON", "module target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top|other"})JSON", "annotation target");
@@ -48,7 +53,8 @@ void annotations() {
         {"class":"chisel3.experimental.EnumAnnotations$EnumComponentAnnotation","target":"top.top.state","enumTypeName":"State"},
         {"class":"chisel3.experimental.EnumAnnotations$EnumVecAnnotation","target":"top.top.state","typeName":"State","fields":[["a","b"],["c"]]},
         {"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation","target":"~top|top","prefix":"chip_","inclusive":true},
-        {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"}
+        {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"},
+        {"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"top.top"}
     )JSON");
     require(legacy.success(), diagnostics(legacy));
     auto chiselDesign = roundTrip(*legacy.design);
@@ -56,7 +62,7 @@ void annotations() {
     const auto raw = chiselGraph.metadata("firrtl.annotations");
     require(raw && chiselGraph.declaredSymbols().size() == 1, "dotted DontTouch did not anchor its target");
     const auto& json = std::get<std::vector<std::string>>(*raw);
-    require(json.size() == 5 && json[0].find("\"Busy\":1") != std::string::npos &&
+    require(json.size() == 6 && json[0].find("\"Busy\":1") != std::string::npos &&
             json[1].find("top.top.state") != std::string::npos && json[3].find("\"inclusive\":true") != std::string::npos,
             "Chisel annotations lost raw payload or order");
     for (const auto malformed : {
@@ -288,6 +294,64 @@ circuit top :
     require(!invalid.success() && diagnostics(invalid).find("bits range") != std::string::npos,
             "dead nodes must still receive strict width checks");
 }
+void forwardedProbes() {
+    const auto path = artifact("firrtl-fixtures") / "forwarded-probes.fir";
+    std::ofstream(path) << R"FIR(FIRRTL version 4.0.0
+circuit top :%[[{"class":"firrtl.transforms.DontTouchAnnotation","target":"~|top>observed"}]]
+  layer Verification, bind :
+    layer Assert, bind :
+    layer Debug, bind :
+      layer DiffTest, bind :
+  module Leaf :
+    input data : UInt<8>
+    output p : Probe<UInt, Verification.Debug.DiffTest>
+    layerblock Verification :
+      layerblock Debug :
+        layerblock DiffTest :
+          define p = probe(data)
+  module Mid :
+    input data : UInt<8>
+    output p : Probe<UInt, Verification.Debug.DiffTest>
+    inst child of Leaf
+    connect child.data, data
+    define p = child.p
+  public module top :
+    input data : UInt<8>
+    output y : UInt<8>
+    inst mid of Mid
+    connect mid.data, data
+    connect y, data
+    layerblock Verification :
+      layerblock Assert :
+        node check = eq(data, data)
+      layerblock Debug :
+        layerblock DiffTest :
+          node observed = read(mid.p)
+)FIR";
+    for (std::string_view selection : {"", "Verification.Assert", "Verification.Debug.DiffTest", "Verification.*"}) {
+        ingest::IngestRequest request;
+        request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+        request.firrtl.nodeAnnotations = false;
+        if (!selection.empty()) request.firrtl.enabledLayers.emplace_back(selection);
+        auto result = ingest::readSources(request);
+        require(result.success(), diagnostics(result));
+        run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+        valid(*result.design);
+        const bool debug = selection == "Verification.Debug.DiffTest" || selection == "Verification.*";
+        for (const auto name : {"Leaf", "Mid"}) {
+            const auto* graph = result.design->findGraph(name);
+            require(graph && graph->outputPorts().size() == (debug ? 1 : 0), "wrong forwarded probe port count");
+            if (debug) require(graph->valueWidth(graph->outputPorts()[0].value) == 8, "wrong inferred probe width");
+        }
+        const auto& top = *result.design->findGraph("top");
+        require(bool(top.findValue("observed")) == debug, "wrong forwarded probe visibility");
+        require(top.declaredSymbols().size() == (debug ? 1 : 0), "wrong DontTouch anchor count");
+        require(std::get<std::vector<std::string>>(*top.metadata("firrtl.annotations")).size() == 1,
+                "layer selection lost the DontTouch annotation");
+        require(bool(top.findValue("check")) == (selection == "Verification.Assert" || selection == "Verification.*"),
+                "wrong sibling layer visibility");
+    }
+}
 void layers(const std::filesystem::path& output) {
     const auto path = artifact("firrtl-fixtures") / "effects-layers.fir";
     std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
@@ -342,6 +406,11 @@ int main(){std::ostringstream s;auto* old=std::cerr.rdbuf(s.rdbuf());GrhSIM_top 
     };
     check("unknown", "    skip\n", {"missing"}, "unknown enabled");
     check("unknown-subtree", "    skip\n", {"A.C.*"}, "unknown enabled");
+    check("inactive-unsized", "    output p : Probe<UInt, A>\n    skip\n", {}, "");
+    check("active-unsized", "    output p : Probe<UInt, A>\n    skip\n", {"A"}, "width");
+    check("inactive-read", "    input p : Probe<UInt<1>, A>\n    output y : UInt<1>\n    connect y, read(p)\n", {}, "probe color is not enabled");
+    check("inactive-source", "    input p : Probe<UInt<1>, A>\n    output q : Probe<UInt<1>>\n    define q = p\n", {}, "disabled source color");
+    check("inactive-destination", "    input a : UInt<1>\n    output p : Probe<UInt<1>, A.B>\n    layerblock A :\n      define p = probe(a)\n", {"A"}, "definition color is not enabled");
     check("empty-block", "    output y : UInt<1>\n    layerblock A :\n      layerblock B :\n    connect y, UInt<1>(1)\n", {"A.*"}, "");
     check("outside-write", "    output y : UInt<1>\n    connect y, UInt<1>(0)\n    layerblock A :\n      connect y, UInt<1>(1)\n", {"A"}, "outside its layer");
     check("outside-read", "    input p : Probe<UInt<1>, A>\n    output y : UInt<1>\n    connect y, read(p)\n", {"A"}, "outside its layer color");
@@ -432,13 +501,161 @@ int main(){GrhSIM_top m;m.init();m.clk=0;m.en=0;m.data=9;m.eval();m.clk=1;m.eval
     std::ofstream(path / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; status=0; ./driver > actual.out 2> actual.err || status=$$?; test $$status -eq " << code
         << "; test ! -s actual.out; cmp expected.err actual.err\n";
 }
+void fullReset(const std::filesystem::path& output) {
+    const auto path = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/full_reset.fir";
+    auto result = read(path, false);
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+    request.firrtl.lowerThreads = 4;
+    std::string parseError;
+    require(request.generation.parse("-gen-ingest-prune-nodes=1", parseError), parseError);
+    auto pruned = ingest::readSources(request);
+    require(pruned.success(), diagnostics(pruned));
+    run(*pruned.design, std::make_unique<tx::GrhVerifyPass>());
+    ::wolvrix::lib::core::SessionStore session;
+    pass(*result.design, session, "hier-flatten");
+    generate(*result.design, output / "full-reset", R"CPP(#include "model/grhsim_top.hpp"
+#include <stdexcept>
+int main() {
+    auto ok = [](bool c, const char* m) { if (!c) throw std::runtime_error(m); };
+    GrhSIM_top m; m.init();
+    m.clk = 0; m.arst1 = 0; m.arst2 = 0; m.srst = 0; m.srst2 = 0; m.d = 0xab; m.eval();
+    m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.arb1 == 3 && m.arb2 == 2 && m.agg == 0xab && m.fold == 0xab && m.keep_a == 0xab &&
+       m.sh_in == 0xab && m.sh_skip == 0xab && m.sh_out == 0xab && m.excl == 0xab &&
+       m.ign == 0xab && m.sync_c == 0xab && m.keep_s == 0xab, "load");
+    m.arst1 = 1; m.eval();
+    ok(m.arb1 == 0 && m.arb2 == 2 && m.agg == 0 && m.fold == 0 && m.keep_a == 0xab &&
+       m.sh_in == 0 && m.sh_skip == 0xab && m.sh_out == 0xab && m.excl == 0xab && m.ign == 0xab, "arst1");
+    m.arst1 = 0; m.arst2 = 1; m.eval();
+    ok(m.arb2 == 0 && m.keep_a == 9, "arst2");
+    m.arst2 = 0; m.srst = 1; m.eval();
+    ok(m.sync_c == 0xab && m.keep_s == 0xab, "sync async-edge");
+    m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.sync_c == 0 && m.keep_s == 0xab && m.fold == 5, "srst");
+    m.srst = 0; m.srst2 = 1; m.eval(); m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.keep_s == 11, "srst2");
+}
+)CPP");
+    const auto fail = [&](std::string_view name, std::string_view annos, std::string_view body, std::string_view expected) {
+        const auto bad = artifact("firrtl-fixtures") / ("full-reset-" + std::string(name) + ".fir");
+        std::ofstream(bad) << "FIRRTL version 6.0.0\ncircuit top :%[[\n" << annos << "\n]]\n" << body;
+        auto res = read(bad, false);
+        require(!res.success() && !res.design && diagnostics(res).find(expected) != std::string::npos,
+                std::string(name) + ": " + diagnostics(res));
+    };
+    fail("conflict-exclude",
+         R"({"class":"circt.FullResetAnnotation","target":"~|top>r","resetType":"async"},{"class":"circt.ExcludeFromFullResetAnnotation","target":"~|top"})",
+         "  public module top :\n    input clk : Clock\n    input r : AsyncReset\n    reg x : UInt<4>, clk\n",
+         "conflicting FullResetAnnotation and ExcludeFromFullResetAnnotation");
+    fail("conflict-domains",
+         R"({"class":"circt.FullResetAnnotation","target":"~|A>r","resetType":"async"},{"class":"circt.FullResetAnnotation","target":"~|S>r","resetType":"sync"})",
+         "  module Sh :\n    input clk : Clock\n    reg x : UInt<4>, clk\n"
+         "  module A :\n    input clk : Clock\n    input r : AsyncReset\n    inst s of Sh\n    connect s.clk, clk\n"
+         "  module S :\n    input clk : Clock\n    input r : UInt<1>\n    inst s of Sh\n    connect s.clk, clk\n"
+         "  public module top :\n    input clk : Clock\n    input ar : AsyncReset\n    input sr : UInt<1>\n"
+         "    inst a of A\n    connect a.clk, clk\n    connect a.r, ar\n"
+         "    inst s of S\n    connect s.clk, clk\n    connect s.r, sr\n",
+         "both synchronous and asynchronous full-reset domains");
+    fail("reg-target", R"({"class":"circt.FullResetAnnotation","target":"~|top>x","resetType":"sync"})",
+         "  public module top :\n    input clk : Clock\n    reg x : UInt<1>, clk\n",
+         "module-level port, wire or node");
+    fail("wide-sync", R"({"class":"circt.FullResetAnnotation","target":"~|top>w","resetType":"sync"})",
+         "  public module top :\n    input w : UInt<2>\n    skip\n",
+         "one-bit UInt");
+}
+void hierarchicalModuleName(const std::filesystem::path& output) {
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl,
+                               std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/hier_module_name.fir",
+                               "fixture"});
+    request.firrtl.nodeAnnotations = false;
+    request.firrtl.enabledLayers = {"Verification.Assert", "Diag"};
+    auto result = ingest::readSources(request);
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    run(*result.design, std::make_unique<tx::HierFlattenPass>());
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    auto restored = roundTrip(*result.design);
+    valid(restored);
+
+    const std::string leafFmt = "LEAF@%m lit={{HierarchicalModuleName}} bs=\\%m d=%0d x=%0h\n";
+    const auto& graph = *restored.findGraph("top");
+    std::map<std::string, std::set<std::string>> scopes;
+    for (const auto op : graph.operations()) {
+        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
+        const auto args = graph.opOperands(op);
+        const auto fmtVal = graph.valueType(args[1]) == ::wolvrix::lib::core::ValueType::String ? args[1] : args[2];
+        const auto fmt = std::get<std::string>(*graph.getOperation(graph.valueDef(fmtVal)).attr("constValue"));
+        const auto scopeAttr = graph.getOperation(op).attr(::wolvrix::lib::dialect::grh::kHierScope);
+        scopes[fmt].insert(scopeAttr ? std::get<std::string>(*scopeAttr) : "");
+    }
+    const std::set<std::string> leaves{"m0.u0", "m0.u1", "m1.u0", "m1.u1"}, mids{"m0", "m1"}, mons{"m0.mon", "m1.mon"};
+    require(scopes == (std::map<std::string, std::set<std::string>>{
+                {"PLAIN=%d\n", {""}}, {"TOP@%m\n", {""}}, {"TOP_DIAG@%m\n", {""}},
+                {leafFmt, leaves}, {"LAYER@%m v=%d\n", leaves}, {"FATAL@%m code=%d", leaves},
+                {"MID@%m\n", mids}, {"MON@%m\n", mons}}),
+            "flattened hierScope map mismatch");
+
+    const auto dir = output / "hier-module-name";
+    generate(restored, dir, R"CPP(#include "model/grhsim_top.hpp"
+#include <iostream>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+static std::set<std::string> runOnce(const char* scope) {
+    std::ostringstream err; auto* old = std::cerr.rdbuf(err.rdbuf());
+    GrhSIM_top::RuntimeOptions opt; if (scope) opt.instancePath = scope;
+    auto m = scope ? std::make_unique<GrhSIM_top>(opt) : std::make_unique<GrhSIM_top>();
+    m->init(); m->clk = 0; m->en = 1; m->fail = 0; m->data = 42; m->eval(); m->clk = 1; m->eval(); m->eval();
+    std::cerr.rdbuf(old);
+    std::set<std::string> lines; std::istringstream in(err.str());
+    for (std::string line; std::getline(in, line);) lines.insert(line);
+    return lines;
+}
+int main(int argc, char**) {
+    if (argc > 1) { GrhSIM_top m; m.init(); m.clk = 0; m.en = 0; m.fail = 1; m.data = 42; m.eval(); m.clk = 1; m.eval(); return 99; }
+    for (const char* root : {static_cast<const char*>(nullptr), "tb.dut"}) {
+        const std::string p = root ? root : "top";
+        std::set<std::string> expected{"TOP@" + p, "TOP_DIAG@" + p, "PLAIN=42", "MID@" + p + ".m0", "MID@" + p + ".m1", "MON@" + p + ".m0.mon", "MON@" + p + ".m1.mon"};
+        for (const std::string s : {".m0.u0", ".m0.u1", ".m1.u0", ".m1.u1"}) {
+            expected.insert("LEAF@" + p + s + " lit={{HierarchicalModuleName}} bs=\\" + p + s + " d=42 x=2a");
+            expected.insert("LAYER@" + p + s + " v=42");
+        }
+        if (runOnce(root) != expected) throw std::runtime_error("HierarchicalModuleName mismatch for " + p);
+    }
+}
+)CPP");
+    std::ofstream(dir / "expected.err") << "[fatal] FATAL@top.m1.u1 code=42\n";
+    std::ofstream(dir / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; ./driver; status=0; ./driver fail > actual.out 2> actual.err || status=$$?; test $$status -eq 1; test ! -s actual.out; cmp expected.err actual.err\n";
+
+    std::set<uint32_t> leafFormats;
+    std::size_t leafCount = 0;
+    const auto& simplified = *restored.findGraph("top");
+    for (const auto op : simplified.operations()) {
+        if (simplified.opKind(op) != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
+        const auto args = simplified.opOperands(op);
+        if (args.size() < 3) continue;
+        const auto def = simplified.valueDef(args[2]);
+        const auto attr = def.valid() ? simplified.getOperation(def).attr("constValue") : std::nullopt;
+        if (attr && std::get<std::string>(*attr) == leafFmt) { leafFormats.insert(args[2].index); ++leafCount; }
+    }
+    require(leafCount == 4 && leafFormats.size() == 1, "identical %m format strings were not shared by CSE");
+}
+
 void test() {
     const auto output = artifact("firrtl-effects");
     ordered(output);
     sourceLines();
     annotations();
+    fullReset(output);
     nodePruning();
-    probes(output); layers(output);
+    probes(output); layers(output); forwardedProbes();
+    hierarchicalModuleName(output);
     terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
     terminal(output, "stop-negative", "stop(clk, en, -1)", 255, "");
     terminal(output, "assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)", 1, "[fatal] bad=9\n");
@@ -449,7 +666,11 @@ void test() {
     error("effect-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%d\")\n", "argument count");
     error("effect-unknown-intrinsic", "    intrinsic(unknown_effect)\n", "unsupported effect intrinsic");
     error("effect-unknown-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%q\", UInt<1>(0))\n", "unsupported FIRRTL format");
+    error("effect-raw-percent-m", "    input c : Clock\n    printf(c, UInt<1>(1), \"%m\")\n", "unsupported FIRRTL format");
+    error("effect-width-percent-c", "    input c : Clock\n    printf(c, UInt<1>(1), \"%0c\", UInt<8>(65))\n", "unsupported FIRRTL format");
     error("effect-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{SimulationTime}}\")\n", "special format substitution");
+    error("effect-unknown-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{Unknown}}\")\n", "special format substitution");
+    error("effect-unclosed-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{HierarchicalModuleName\")\n", "special format substitution");
     error("effect-force", "    input a : UInt<1>\n    wire p : RWProbe<UInt<1>>\n    define p = rwprobe(a)\n    force_initial(p, UInt<1>(0))\n", "not supported yet");
     error("external-binding", "    inst impl of External\n", "unknown module");
     const auto externalPath = artifact("firrtl-fixtures") / "effect-external.fir";
@@ -459,7 +680,7 @@ void test() {
             "missing external implementation did not produce a binding request");
     require(external.modules.size() == 2 && external.modules.front().external && external.modules.front().implementationName == "Impl",
             "external signature was lost with the binding diagnostic");
-    std::ofstream(output / "run.mk") << ".PHONY: run ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nordered probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nstop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run ordered full-reset probes layers hier-module-name stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered full-reset probes layers hier-module-name stop stop-negative assert assume intrinsic intrinsic-args\nordered full-reset probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nhier-module-name stop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

@@ -2759,10 +2759,12 @@ public:
         hasDeferredExit_.store(false, std::memory_order_relaxed);
     }
     void endParallelCompute();
-    void taskOrdered(std::uint32_t rank, std::string_view name, std::initializer_list<Argument> arguments) {
-        taskArgumentsOrdered(rank, name, {arguments.begin(), arguments.size()});
+    void taskOrdered(std::uint32_t rank, std::string_view name, std::initializer_list<Argument> arguments,
+                     std::string_view subscope = {}) {
+        taskArgumentsOrdered(rank, name, {arguments.begin(), arguments.size()}, subscope);
     }
-    void taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments);
+    void taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments,
+                              std::string_view subscope = {});
 
 #endif
 private:
@@ -2774,7 +2776,8 @@ private:
         std::string text;
         int exitCode;
     };
-    void submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer);
+    void submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer,
+                std::string_view subscope = {});
     void execute(const DeferredTask& task);
 #if GRHSIM_SIM_THREADS > 1
     std::mutex mutex_;
@@ -2787,11 +2790,11 @@ public:
 
     void strobe(std::function<void()> effect);
     void monitor(std::function<void()> effect);
-    void showMonitor(std::string_view name, std::initializer_list<Argument> arguments);
-    void task(std::string_view name, std::initializer_list<Argument> arguments);
-    void sformat(std::string* out, std::initializer_list<Argument> arguments) const;
-    void showMonitorArguments(std::string_view name, std::span<const Argument> arguments);
-    void taskArguments(std::string_view name, std::span<const Argument> arguments);
+    void showMonitor(std::string_view name, std::initializer_list<Argument> arguments, std::string_view subscope = {});
+    void task(std::string_view name, std::initializer_list<Argument> arguments, std::string_view subscope = {});
+    void sformat(std::string* out, std::initializer_list<Argument> arguments, std::string_view subscope = {}) const;
+    void showMonitorArguments(std::string_view name, std::span<const Argument> arguments, std::string_view subscope = {});
+    void taskArguments(std::string_view name, std::span<const Argument> arguments, std::string_view subscope = {});
 
     std::uint32_t open(std::string_view path);
     std::uint32_t open(std::string_view path, std::string_view mode);
@@ -2954,7 +2957,8 @@ Field takeField(std::string_view* remaining)
     return result;
 }
 
-void format(std::string* out, std::span<const Argument> arguments, std::string_view scope)
+void format(std::string* out, std::span<const Argument> arguments,
+            std::string_view scope, std::string_view subscope = {})
 {
     if (arguments.empty()) return;
     std::size_t index = 0;
@@ -2968,7 +2972,13 @@ void format(std::string* out, std::span<const Argument> arguments, std::string_v
             const auto afterPercent = pattern;
             const auto field = takeField(&pattern);
             if (field.conversion == '%') out->push_back('%');
-            else if (field.conversion == 'm') *out += scope;
+            else if (field.conversion == 'm' || field.conversion == 'M') {
+                *out += scope;
+                if (!subscope.empty()) {
+                    if (!scope.empty()) out->push_back('.');
+                    *out += subscope;
+                }
+            }
             else if (index != arguments.size()) renderArgument(out, arguments[index++], field);
             else {
                 out->push_back('%');
@@ -3222,12 +3232,12 @@ void Runtime::monitor(std::function<void()> effect)
     monitorPending_ = true;
 }
 
-void Runtime::showMonitor(std::string_view name, std::initializer_list<Argument> arguments)
+void Runtime::showMonitor(std::string_view name, std::initializer_list<Argument> arguments, std::string_view subscope)
 {
-    showMonitorArguments(name, {arguments.begin(), arguments.size()});
+    showMonitorArguments(name, {arguments.begin(), arguments.size()}, subscope);
 }
 
-void Runtime::showMonitorArguments(std::string_view name, std::span<const Argument> arguments)
+void Runtime::showMonitorArguments(std::string_view name, std::span<const Argument> arguments, std::string_view subscope)
 {
     std::string snapshot;
     for (const auto& argument : arguments) {
@@ -3240,20 +3250,20 @@ void Runtime::showMonitorArguments(std::string_view name, std::span<const Argume
         snapshot += std::to_string(part.size()) + ":" + part;
     }
     if (monitorEnabled_ && (monitorPending_ || monitorPrevious_ != snapshot))
-        taskArguments(name, arguments);
+        taskArguments(name, arguments, subscope);
     monitorPrevious_ = std::move(snapshot);
     monitorPending_ = false;
 }
 
-void Runtime::sformat(std::string* out, std::initializer_list<Argument> arguments) const
+void Runtime::sformat(std::string* out, std::initializer_list<Argument> arguments, std::string_view subscope) const
 {
     out->clear();
-    format(out, arguments, scope_);
+    format(out, arguments, scope_, subscope);
 }
 
-void Runtime::task(std::string_view name, std::initializer_list<Argument> arguments)
+void Runtime::task(std::string_view name, std::initializer_list<Argument> arguments, std::string_view subscope)
 {
-    taskArguments(name, {arguments.begin(), arguments.size()});
+    taskArguments(name, {arguments.begin(), arguments.size()}, subscope);
 }
 
 void collectArguments(Argument* out, const void* const* bases,
@@ -3265,20 +3275,22 @@ void collectArguments(Argument* out, const void* const* bases,
     }
 }
 
-void Runtime::taskArguments(std::string_view name, std::span<const Argument> arguments)
+void Runtime::taskArguments(std::string_view name, std::span<const Argument> arguments, std::string_view subscope)
 {
-    submit(0, name, arguments, false);
+    submit(0, name, arguments, false, subscope);
 }
 
 #if GRHSIM_SIM_THREADS > 1
-void Runtime::taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments)
+void Runtime::taskArgumentsOrdered(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments,
+                                   std::string_view subscope)
 {
-    if (!parallelCompute_) return taskArguments(name, arguments);
-    submit(rank, name, arguments, true);
+    if (!parallelCompute_) return taskArguments(name, arguments, subscope);
+    submit(rank, name, arguments, true, subscope);
 }
 
 #endif
-void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer)
+void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const Argument> arguments, bool defer,
+                     std::string_view subscope)
 {
     name = canonicalName(name);
     auto emit = [&](Kind kind, std::uint32_t descriptor = 0, std::string text = {}, int exitCode = 0) {
@@ -3318,7 +3330,7 @@ void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const 
     }
 
     std::string text;
-    format(&text, values, scope_);
+    format(&text, values, scope_, subscope);
     const bool displayed = !terminal || !text.empty();
     if (name == "error" || name == "warning" || name == "info" || name == "fatal") {
         if (displayed) text.insert(0, "[" + std::string(name) + "] ");

@@ -491,6 +491,9 @@ core::PassResult GrhToGrhsimPass::run()
                 for (const auto key : {"sampleId", "sampleScope"})
                     if (const auto text = core::readAttribute<std::string>(*graph, op, key); text && text->empty())
                         throw std::invalid_argument("Function sample identity/scope must not be empty");
+                if (const auto scope = core::readAttribute<std::string>(*graph, op, dialect::grhsim::kHierScope);
+                    scope && scope->empty())
+                    throw std::invalid_argument("System function hierScope must not be empty");
             }
             else if (*kind != dialect::grhsim::op::latchWritePort)
             {
@@ -523,6 +526,11 @@ core::PassResult GrhToGrhsimPass::run()
                 if (*kind == dialect::grhsim::op::systemTask && (!graph->opResults(op).empty() ||
                     core::readAttribute<std::string>(*graph, op, "name").value_or("").empty()))
                     throw std::invalid_argument("System task requires a name and no results");
+                if (*kind == dialect::grhsim::op::systemTask) {
+                    if (const auto scope = core::readAttribute<std::string>(*graph, op, dialect::grhsim::kHierScope);
+                        scope && scope->empty())
+                        throw std::invalid_argument("System task hierScope must not be empty");
+                }
                 if (*kind == dialect::grhsim::op::systemTask && args.size() > edges.size() + 1 &&
                     core::readAttribute<std::string>(*graph, op, "name") == "write" &&
                     core::readAttribute<std::string>(*graph, op, "firrtl.effectKind") == "printf")

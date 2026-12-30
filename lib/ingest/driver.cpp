@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <tuple>
 
 namespace wolvrix::lib::ingest {
@@ -51,6 +52,13 @@ const bool attributeKeysRegistered = [] {
 
 namespace detail {
 IngestResult completePipeline(IngestResult result, const IngestRequest& request) {
+    if (const auto* directory = core::generationOption("ingest-incremental-dir"); directory && result.success()) {
+        std::ofstream dependencies;
+        dependencies.exceptions(std::ios::failbit | std::ios::badbit);
+        dependencies.open(std::filesystem::path(directory) / "dependencies", std::ios::binary | std::ios::app);
+        for (const auto& dependency : result.dependencies) dependencies << dependency << '\0';
+        dependencies.close();
+    }
     const auto skipped = std::ranges::count(result.diagnostics, skippedAssertionTag, &IngestDiagnostic::passName);
     if (skipped)
         result.diagnostics.push_back({IngestSeverity::Warning,

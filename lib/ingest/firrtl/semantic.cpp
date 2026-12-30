@@ -3,6 +3,7 @@
 #include "../coverage.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <deque>
 #include <limits>
 #include <set>
@@ -15,7 +16,7 @@ int64_t checked(int64_t width, Range range) {
     return width;
 }
 bool integerKind(TypeKind kind) { return kind == TypeKind::UInt || kind == TypeKind::SInt; }
-bool storable(TypePtr type) {
+bool storable(const TypePtr& type) {
     if (type->constant) return false;
     if (type->kind == TypeKind::Vector) return storable(type->element);
     if (type->kind == TypeKind::Bundle)
@@ -119,8 +120,9 @@ int Guards::negate(int value) {
 }
 
 Semantics::Semantics(const Source& source, const ModuleBody& body, const FirrtlOptions& options,
-                     const std::map<std::string, ModuleSignature>* interfaces)
-    : source(source), body(body), expressions(body.arena.expressions.size()), enabledLayers_(options.enabledLayers), interfaces_(interfaces) {
+                     const std::map<std::string, ModuleSignature>* interfaces, const InterfaceIndex* index)
+    : source(source), body(body), expressions(body.arena.expressions.size()), interfaceIndex_(index),
+      enabledLayers_(options.enabledLayers), interfaces_(interfaces) {
     declarations.reserve(body.arena.statements.size() + body.interface.ports.size());
     memoryPorts.reserve(body.arena.statements.size() / 4 + 1);
     const auto visit = [&](auto&& self, std::span<const Layer> layers, const std::string& parent) -> void {
@@ -140,17 +142,26 @@ Semantics::Semantics(const Source& source, const ModuleBody& body, const FirrtlO
         if (!layerEnabled(path)) throw Error(body.interface.range, "module requires explicitly enabled layer '" + std::string(path) + "'");
     }
 }
+const ModuleSignature* Semantics::findInterface(std::string_view name) const {
+    if (interfaceIndex_) {
+        const auto it = interfaceIndex_->find(name);
+        return it == interfaceIndex_->end() ? nullptr : it->second;
+    }
+    if (!interfaces_) return nullptr;
+    const auto it = interfaces_->find(std::string(name));
+    return it == interfaces_->end() ? nullptr : &it->second;
+}
 const PortLeafSignature* Semantics::resolvedPort(std::string_view module,
                                                  const std::vector<std::string>& fields) const {
     if (!interfaces_) return nullptr;
     auto cached = interfacePorts_.find(module);
     if (cached == interfacePorts_.end()) {
-        const auto signature = interfaces_->find(std::string(module));
-        if (signature == interfaces_->end()) return nullptr;
+        const auto* signature = findInterface(module);
+        if (!signature) return nullptr;
         std::map<std::vector<std::string>, const PortLeafSignature*> ports;
-        for (const auto& port : signature->second.ports)
+        for (const auto& port : signature->ports)
             ports.emplace(port.fieldPath, &port); // preserve find_if's first duplicate
-        cached = interfacePorts_.emplace(signature->first, std::move(ports)).first;
+        cached = interfacePorts_.emplace(signature->name, std::move(ports)).first;
     }
     const auto port = cached->second.find(fields);
     return port == cached->second.end() ? nullptr : port->second;
@@ -189,7 +200,7 @@ uint32_t Semantics::resetRoot(uint32_t id) {
 unsigned Semantics::resetFlags(uint32_t id) const {
     while (resetParents_[id] != id) id = resetParents_[id]; return resetFlags_[id];
 }
-void Semantics::unifyReset(TypePtr left, TypePtr right, Range range) {
+void Semantics::unifyReset(const TypePtr& left, const TypePtr& right, Range range) {
     const auto a = resetRoot(left->reset), b = resetRoot(right->reset);
     resetParents_[b] = a; resetFlags_[a] |= resetFlags_[b];
     if (resetFlags_[a] == 3) throw Error(range, "Reset is connected to both synchronous and asynchronous resets");
@@ -199,7 +210,7 @@ void Semantics::unifyReset(TypePtr left, TypePtr right, Range range) {
         if (summarizing_) summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, type->width, 0, range, "Reset requires a one-bit UInt"});
     }
 }
-void Semantics::resolvePortReset(TypePtr type, const PortLeafSignature& port, Range range) {
+void Semantics::resolvePortReset(const TypePtr& type, const PortLeafSignature& port, Range range) {
     if (type->kind != TypeKind::Reset) return;
     const auto payload = portPayload(port.sourceType);
     if (payload == "Reset") return;
@@ -232,20 +243,32 @@ TypePtr Semantics::declaredType(const Arena& arena, TypeId id, Range range, bool
         return ground(type.kind, 1, range, constant);
     auto result = std::make_shared<SemanticType>(); result->kind = type.kind; result->constant = constant;
     if (type.kind == TypeKind::Probe || type.kind == TypeKind::RWProbe) {
-        result->element = declaredType(arena, type.element, range, constant); result->layer = type.layer;
+        const auto firstWidth = widths_.size();
+        result->element = declaredType(arena, type.element, range, constant);
+        result->layer = type.layer;
         if (!result->layer.empty() && !knownLayers_.contains(result->layer)) throw Error(range, "unknown probe layer color");
+        // An elided probe has no drivers. Keep its type for diagnostics, but
+        // give its private, unsized leaves zero bits in both width solvers.
+        if (!layerEnabled(result->layer)) {
+            for (auto i = firstWidth; i < widths_.size(); ++i) {
+                if (!widths_[i].fixed) {
+                    widths_[i].value = 0;
+                    widths_[i].fixed = true;
+                }
+            }
+        }
     } else if (type.kind == TypeKind::Vector) { result->extent = type.extent; result->element = declaredType(arena, type.element, range, constant); }
     else if (type.kind == TypeKind::Bundle) {
         for (const auto& field : type.fields) result->fields.push_back({std::string(field.name), field.flip, declaredType(arena, field.type, range, constant)});
     } else throw Error(range, "FIRRTL type lowering is not supported yet for this construct (F06/F07)");
     return result;
 }
-bool Semantics::passive(TypePtr type) const {
+bool Semantics::passive(const TypePtr& type) const {
     if (type->element && !passive(type->element)) return false;
     for (const auto& field : type->fields) if (field.flip || !passive(field.type)) return false;
     return true;
 }
-void Semantics::requireEqualWidth(TypePtr left, TypePtr right, Range range, std::string_view message) {
+void Semantics::requireEqualWidth(const TypePtr& left, const TypePtr& right, Range range, std::string_view message) {
     if (summarizing_) {
         summaryChecks_.push_back({InterfaceCheck::Kind::Equal, left->width, right->width, range, message});
     } else {
@@ -255,7 +278,7 @@ void Semantics::requireEqualWidth(TypePtr left, TypePtr right, Range range, std:
     }
 }
 
-void Semantics::equivalent(TypePtr left, TypePtr right, Range range) {
+void Semantics::equivalent(const TypePtr& left, const TypePtr& right, Range range) {
     const auto resetCompatible = [](TypeKind kind) { return kind == TypeKind::UInt || kind == TypeKind::Reset || kind == TypeKind::AsyncReset; };
     if ((left->kind == TypeKind::Reset || right->kind == TypeKind::Reset) && resetCompatible(left->kind) && resetCompatible(right->kind)) {
         unifyReset(left, right, range); return;
@@ -273,7 +296,7 @@ void Semantics::equivalent(TypePtr left, TypePtr right, Range range) {
         }
     }
 }
-TypePtr Semantics::merge(TypePtr left, TypePtr right, Range range) {
+TypePtr Semantics::merge(const TypePtr& left, const TypePtr& right, Range range) {
     equivalent(left, right, range);
     auto result = std::make_shared<SemanticType>(*left); result->constant = left->constant && right->constant;
     if (left->kind == TypeKind::Vector) result->element = merge(left->element, right->element, range);
@@ -292,6 +315,10 @@ TypePtr Semantics::merge(TypePtr left, TypePtr right, Range range) {
 void Semantics::collect(std::span<const StmtId> statements) {
     for (const auto id : statements) {
         const auto& statement = body.arena.statements[id];
+        // Chisel forwards probes between instances outside layerblocks.
+        // Drop the definition with its sink before inferring uses of the RHS.
+        if (statement.kind == StmtKind::Define && activeLayer_.empty() &&
+            !layerEnabled(expression(statement.operands[0])->layer)) continue;
         activeStatements.insert(id);
         if (statement.kind == StmtKind::LayerBlock) {
             const auto path = layerPath(statement);
@@ -307,6 +334,10 @@ void Semantics::collect(std::span<const StmtId> statements) {
                 if (statement.kind == StmtKind::RegReset) {
                     declaration.state->reset = statement.operands[1];
                     declaration.state->initial = statement.operands[2];
+                    if (statement.operands.size() > 3) declaration.state->asyncFullReset = statement.operands[3];
+                } else if (statement.operands.size() > 1) {
+                    declaration.state->reset = statement.operands[1];
+                    declaration.state->fullResetZero = true;
                 }
             }
             declarations.emplace(declaration.name, declaration); declarationOrder.push_back(declaration.name);
@@ -324,7 +355,11 @@ void Semantics::collect(std::span<const StmtId> statements) {
             for (const auto& port : signature.ports)
                 type->fields.push_back({std::string(port.name), port.direction == LeafDirection::Input,
                     declaredType(source.arena(), port.type, port.range)});
-            if (interfaces_ && interfaces_->contains(std::string(statement.target))) {
+            if (const auto* fullReset = findFullReset(source, *target); fullReset && fullReset->addedPort) {
+                type->fields.push_back({fullReset->signal, true,
+                    ground(fullReset->kind == FullResetKind::Async ? TypeKind::AsyncReset : TypeKind::UInt, 1, statement.range)});
+            }
+            if (findInterface(statement.target)) {
                 for (const auto& leaf : leavesCached(type)) {
                     const auto* port = resolvedPort(statement.target, leaf.fields);
                     if (!port) throw Error(statement.range, "instance port missing from resolved interface");
@@ -360,36 +395,58 @@ const Declaration& Semantics::declaration(std::string_view name) const {
     if (!found) throw std::out_of_range("map::at");
     return *found;
 }
-TypePtr Semantics::expression(ExprId id) {
+const Declaration* Semantics::resolveReference(std::string_view name, Range range) {
+    const auto* found = findDeclaration(name);
+    if (!found) {
+        const std::string key(name);
+        const auto node = nodeDeclarations_.find(key);
+        if (node == nodeDeclarations_.end()) throw Error(range, "unknown FIRRTL component");
+        if (!activeNodes_.insert(key).second) throw Error(range, "cyclic node definition");
+        const auto& definition = body.arena.statements[node->second.statement];
+        auto previous = activeLayer_; activeLayer_ = node->second.layer;
+        auto type = expression(definition.operands[0]);
+        activeLayer_ = std::move(previous);
+        if (!passive(type)) throw Error(definition.range, "a node expression must have a passive type");
+        const auto entry = declarations.emplace(key, Declaration{key, type, definition.range, 1, definition.operands[0]}).first;
+        entry->second.layer = node->second.layer;
+        activeNodes_.erase(key);
+        found = &entry->second;
+    }
+    return found;
+}
+
+const SemanticField* Semantics::findField(const TypePtr& type, std::string_view name) const {
+    if (type->fields.size() < 24) {
+        for (const auto& field : type->fields)
+            if (field.name == name) return &field;
+        return nullptr;
+    }
+    // Selection only sees completed bundle types. Keep the first matching field.
+    auto [index, inserted] = fieldIndices_.try_emplace(type.get());
+    if (inserted) {
+        index->second.owner = type;
+        index->second.fields.reserve(type->fields.size());
+        for (const auto& field : type->fields) index->second.fields.emplace(field.name, &field);
+    }
+    const auto& fields = index->second.fields;
+    const auto it = fields.find(name);
+    return it == fields.end() ? nullptr : it->second;
+}
+
+const TypePtr& Semantics::expression(ExprId id) {
     if (expressions.at(id)) return expressions[id];
     const auto& expr = body.arena.expressions[id];
     TypePtr result;
     if (expr.kind == ExprKind::Reference) {
-        const auto* found = findDeclaration(expr.name);
-        if (!found) {
-            const std::string name(expr.name);
-            const auto node = nodeDeclarations_.find(name);
-            if (node == nodeDeclarations_.end()) throw Error(expr.range, "unknown FIRRTL component");
-            if (!activeNodes_.insert(name).second) throw Error(expr.range, "cyclic node definition");
-            const auto& definition = body.arena.statements[node->second.statement];
-            auto previous = activeLayer_; activeLayer_ = node->second.layer;
-            auto type = expression(definition.operands[0]);
-            activeLayer_ = std::move(previous);
-            if (!passive(type)) throw Error(definition.range, "a node expression must have a passive type");
-            const auto entry = declarations.emplace(name, Declaration{name, type, definition.range, 1, definition.operands[0]}).first;
-            entry->second.layer = node->second.layer;
-            activeNodes_.erase(name);
-            found = &entry->second;
-        }
-        result = found->type;
+        result = resolveReference(expr.name, expr.range)->type;
     } else if (expr.kind == ExprKind::Field) {
-        const auto base = expression(expr.operands[0]);
+        const auto& base = expression(expr.operands[0]);
         if (base->kind != TypeKind::Bundle) throw Error(expr.range, "field selection requires a Bundle");
-        const auto field = std::find_if(base->fields.begin(), base->fields.end(), [&](const auto& field) { return field.name == expr.name; });
-        if (field == base->fields.end()) throw Error(expr.range, "unknown Bundle field '" + std::string(expr.name) + "'");
+        const auto* field = findField(base, expr.name);
+        if (!field) throw Error(expr.range, "unknown Bundle field '" + std::string(expr.name) + "'");
         result = field->type;
     } else if (expr.kind == ExprKind::Index) {
-        const auto base = expression(expr.operands[0]);
+        const auto& base = expression(expr.operands[0]);
         if (base->kind != TypeKind::Vector) throw Error(expr.range, "index selection requires a Vector");
         const auto& index = body.arena.expressions[expr.operands[1]];
         if (index.kind == ExprKind::Integer) {
@@ -416,7 +473,7 @@ TypePtr Semantics::expression(ExprId id) {
         if (!passive(a) || !passive(b)) throw Error(expr.range, "mux arguments must have passive types");
         result = merge(a, b, expr.range);
         if (!select->constant) {
-            const auto clear = [](auto&& self, TypePtr type) -> void {
+            const auto clear = [](auto&& self, const TypePtr& type) -> void {
                 type->constant = false;
                 if (type->element) self(self, type->element);
                 for (const auto& field : type->fields) self(self, field.type);
@@ -425,7 +482,7 @@ TypePtr Semantics::expression(ExprId id) {
         }
     } else if (expr.kind == ExprKind::Probe || expr.kind == ExprKind::RWProbe) {
         auto element = expression(expr.operands[0]);
-        const auto unflip = [&](auto&& self, TypePtr type) -> TypePtr {
+        const auto unflip = [&](auto&& self, const TypePtr& type) -> TypePtr {
             auto copy = std::make_shared<SemanticType>(*type);
             if (type->element) copy->element = self(self, type->element);
             for (auto& field : copy->fields) { field.flip = false; field.type = self(self, field.type); }
@@ -518,7 +575,8 @@ TypePtr Semantics::expression(ExprId id) {
         result = ground(kind, bits > 0 ? bits : -1, expr.range, constant);
         if (bits <= 0) constrain(result->width, std::move(widths), std::move(calculate), expr.range);
     } else throw Error(expr.range, "FIRRTL expression lowering is not supported yet for this construct (F06)");
-    expressions[id] = result; return result;
+    expressions[id] = std::move(result);
+    return expressions[id];
 }
 
 int Semantics::flow(ExprId id) const {
@@ -526,13 +584,13 @@ int Semantics::flow(ExprId id) const {
     if (expr.kind == ExprKind::Reference) return declaration(expr.name).flow;
     if (expr.kind == ExprKind::Index) return flow(expr.operands[0]);
     if (expr.kind == ExprKind::Field) {
-        const auto base = expressions[expr.operands[0]];
-        const auto field = std::find_if(base->fields.begin(), base->fields.end(), [&](const auto& field) { return field.name == expr.name; });
+        const auto& base = expressions[expr.operands[0]];
+        const auto* field = findField(base, expr.name);
         return field->flip ? reversed(flow(expr.operands[0])) : flow(expr.operands[0]);
     }
     return 1;
 }
-void Semantics::connect(Projection left, TypePtr leftType, Projection right, TypePtr rightType,
+void Semantics::connect(Projection left, const TypePtr& leftType, Projection right, const TypePtr& rightType,
                         int guard, Range range, bool invalid) {
     if (leftType->kind == TypeKind::Probe || leftType->kind == TypeKind::RWProbe) {
         if (invalid) return;
@@ -712,29 +770,42 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
                     if (reset->kind != TypeKind::UInt && reset->kind != TypeKind::Reset && reset->kind != TypeKind::AsyncReset)
                         throw Error(statement.range, "register reset must have Reset, AsyncReset or one-bit UInt type");
                     constrain(reset->width, {}, [](const auto&) { return 1; }, statement.range);
-                    const auto initial = expression(*declaration.state->initial);
-                    equivalent(declaration.type, initial, statement.range);
-                    const auto& data = leavesCached(declaration.type), values = leavesCached(initial);
-                    for (std::size_t i = 0; i < data.size(); ++i)
-                        constrain(data[i].type->width, {values[i].type->width}, [](const auto& args) { return args[0]; }, statement.range);
-                    defer([this, reset, initial, expression = *declaration.state->initial, range = statement.range] {
-                        if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
-                        if (resolvedKind(reset) == TypeKind::AsyncReset) {
+                    if (declaration.state->initial) {
+                        const auto initial = expression(*declaration.state->initial);
+                        equivalent(declaration.type, initial, statement.range);
+                        const auto& data = leavesCached(declaration.type), values = leavesCached(initial);
+                        for (std::size_t i = 0; i < data.size(); ++i)
+                            constrain(data[i].type->width, {values[i].type->width}, [](const auto& args) { return args[0]; }, statement.range);
+                        defer([this, reset, initial, expression = *declaration.state->initial, range = statement.range] {
+                            if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
+                            if (resolvedKind(reset) == TypeKind::AsyncReset) {
+                                const auto& values = leavesCached(initial);
+                                if (std::any_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; }) &&
+                                    !constantValue(expression))
+                                    throw Error(range, "asynchronous reset value must have const type or provably constant drivers");
+                            }
+                        });
+                        if (summarizing_) {
+                            summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
                             const auto& values = leavesCached(initial);
-                            if (std::any_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; }) &&
-                                !constantValue(expression))
-                                throw Error(range, "asynchronous reset value must have const type or provably constant drivers");
+                            InterfaceCheck check{InterfaceCheck::Kind::ResetConstant, reset->width, reset->reset, statement.range,
+                                "asynchronous reset value must have const type or provably constant drivers"};
+                            check.resetKind = reset->kind; check.expression = *declaration.state->initial;
+                            check.provenConstant = std::none_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; });
+                            summaryChecks_.push_back(check);
                         }
-                    });
-                    if (summarizing_) {
-                        summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
-                        const auto& values = leavesCached(initial);
-                        InterfaceCheck check{InterfaceCheck::Kind::ResetConstant, reset->width, reset->reset, statement.range,
-                            "asynchronous reset value must have const type or provably constant drivers"};
-                        check.resetKind = reset->kind; check.expression = *declaration.state->initial;
-                        check.provenConstant = std::none_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; });
-                        summaryChecks_.push_back(check);
+                    } else {
+                        defer([this, reset, range = statement.range] {
+                            if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
+                        });
+                        if (summarizing_)
+                            summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
                     }
+                }
+                if (declaration.state->asyncFullReset) {
+                    const auto asyncReset = expression(*declaration.state->asyncFullReset);
+                    if (asyncReset->kind != TypeKind::Reset && asyncReset->kind != TypeKind::AsyncReset)
+                        throw Error(statement.range, "FullResetAnnotation with resetType 'async' requires Reset or AsyncReset");
                 }
             }
         } else if (statement.kind == StmtKind::Node) {
@@ -994,7 +1065,7 @@ void Semantics::normalizeGuards() {
 void Semantics::prepare() {
     for (const auto& port : body.interface.ports) {
         auto type = declaredType(body.arena, port.type, port.range);
-        if (interfaces_ && interfaces_->contains(std::string(body.interface.name))) {
+        if (findInterface(body.interface.name)) {
             for (const auto& leaf : leavesCached(type)) {
                 auto path = leaf.fields; path.insert(path.begin(), std::string(port.name));
                 const auto* resolved = resolvedPort(body.interface.name, path);
@@ -1014,9 +1085,26 @@ void Semantics::prepare() {
         declarations.at(name).flow = (port.read ? 1 : 0) | (port.write ? 2 : 0);
     }
 }
+void Semantics::constrainFullReset() {
+    const auto module = source.findModule(body.interface.name);
+    if (!module) return;
+    const auto* fullReset = findFullReset(source, *module);
+    if (!fullReset || fullReset->kind == FullResetKind::None) return;
+    const auto* target = resolveReference(fullReset->signal, fullReset->range);
+    const auto sigType = target->type;
+    if (fullReset->kind == FullResetKind::Async) {
+        if (sigType->kind != TypeKind::Reset && sigType->kind != TypeKind::AsyncReset)
+            throw Error(fullReset->range, "FullResetAnnotation with resetType 'async' requires Reset or AsyncReset");
+        unifyReset(sigType, ground(TypeKind::AsyncReset, 1, fullReset->range), fullReset->range);
+    } else {
+        if (sigType->kind != TypeKind::Reset && sigType->kind != TypeKind::UInt)
+            throw Error(fullReset->range, "FullResetAnnotation with resetType 'sync' requires Reset or one-bit UInt");
+        unifyReset(sigType, ground(TypeKind::UInt, 1, fullReset->range), fullReset->range);
+    }
+}
 void Semantics::analyze(bool allowUnknownWidths) {
     prepare();
-    statements(body.statements, 1); solve(allowUnknownWidths); normalizeGuards();
+    statements(body.statements, 1); constrainFullReset(); solve(allowUnknownWidths); normalizeGuards();
     for (const auto& [name, declaration] : declarations) {
         if (integerKind(declaration.type->kind)) continue;
         for (const auto& leaf : leavesCached(declaration.type, declaration.flow))
@@ -1064,8 +1152,14 @@ std::vector<bool> Semantics::reachableExpressions(std::span<const std::string_vi
 InterfaceSummary Semantics::interfaceSummary() {
     summarizing_ = true;
     prepare();
-    if (core::generationFlag("ingest-prune-nodes") && !nodeDeclarations_.empty())
-        summaryLive_ = reachableExpressions({});
+    if (core::generationFlag("ingest-prune-nodes") && !nodeDeclarations_.empty()) {
+        std::vector<std::string_view> roots;
+        if (const auto module = source.findModule(body.interface.name)) {
+            if (const auto* fullReset = findFullReset(source, *module); fullReset && fullReset->kind != FullResetKind::None)
+                roots.push_back(fullReset->signal);
+        }
+        summaryLive_ = reachableExpressions(roots);
+    }
     // Only a non-literal register initialization can require a driver/guard
     // constant proof. Build those temporary records once for such modules,
     // then retain the proof bit rather than the connections or guard DAG.
@@ -1083,7 +1177,20 @@ InterfaceSummary Semantics::interfaceSummary() {
         }
     }
     statements(body.statements, 1);
+    constrainFullReset();
     InterfaceSummary result;
+    for (const auto& name : declarationOrder) {
+        const auto& decl = declarations.at(name);
+        if (!decl.state) continue;
+        if (!decl.state->reset) {
+            result.hasReg = true;
+        } else {
+            const auto resetType = expressions.at(*decl.state->reset);
+            if (!resetType || resetType->kind != TypeKind::AsyncReset ||
+                !decl.state->initial || !literalExpression(literalExpression, *decl.state->initial))
+                result.hasNonAsyncRegReset = true;
+        }
+    }
     result.module_ = body.interface.name;
     std::map<std::string, std::string> targets;
     for (const auto& instance : instances) targets.emplace(instance.name, instance.target);
@@ -1143,6 +1250,9 @@ InterfaceSummary Semantics::interfaceSummary() {
 InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body,
                                      const FirrtlOptions& options) {
     std::vector<std::string> dependencies;
+    std::vector<InterfaceInstance> instances;
+    bool scanHasReg = false;
+    bool scanHasRegReset = false;
     const auto collectDependencies = [&](auto&& self, std::span<const StmtId> statements,
                                          const std::string& layer) -> void {
         for (const auto id : statements) {
@@ -1153,11 +1263,32 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
                     self(self, statement.body, path);
                 continue;
             }
-            if (statement.kind == StmtKind::Instance) dependencies.emplace_back(statement.target);
+            if (statement.kind == StmtKind::Instance) {
+                dependencies.emplace_back(statement.target);
+                instances.push_back({std::string(statement.name), std::string(statement.target), statement.range});
+            } else if (statement.kind == StmtKind::Reg) {
+                scanHasReg = true;
+            } else if (statement.kind == StmtKind::RegReset) {
+                scanHasRegReset = true;
+            }
             self(self, statement.body, layer); self(self, statement.otherwise, layer);
         }
     };
     collectDependencies(collectDependencies, body.statements, {});
+    uint32_t nextFullResetSuffix = 0;
+    const auto recordFullResetSuffix = [&](std::string_view name) {
+        constexpr std::string_view kPrefix = "_full_reset_";
+        if (!name.starts_with(kPrefix)) return;
+        const auto tail = name.substr(kPrefix.size());
+        if (tail.empty()) return;
+        uint32_t value = 0;
+        const auto [end, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), value);
+        if (ec == std::errc{} && end == tail.data() + tail.size() && value < std::numeric_limits<uint32_t>::max())
+            nextFullResetSuffix = std::max(nextFullResetSuffix, value + 1);
+    };
+    for (const auto& port : body.interface.ports) recordFullResetSuffix(port.name);
+    for (const auto& stmt : body.arena.statements)
+        if (!stmt.name.empty()) recordFullResetSuffix(stmt.name);
     InterfaceSummary result;
     try {
         Semantics semantics(source, body, options);
@@ -1166,9 +1297,36 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
         // Keep dependency order available even when this module has an error.
         // The coordinator reports it after visiting children, as before.
         result.failure_ = std::current_exception();
+        result.hasReg = scanHasReg;
+        result.hasNonAsyncRegReset = scanHasRegReset;
     }
     result.dependencies = std::move(dependencies);
+    result.instances = std::move(instances);
+    result.nextFullResetSuffix = nextFullResetSuffix;
     return result;
+}
+
+InterfaceSummary InterfaceSummary::withAddedFullResetPort(const std::string& name, FullResetKind kind, Range range) const {
+    InterfaceSummary copy = *this;
+    const auto widthId = static_cast<uint32_t>(copy.widths_.size());
+    copy.widths_.push_back({1, true, range, {}});
+    InterfaceLeaf endpoint;
+    endpoint.declaration = name;
+    endpoint.width = widthId;
+    endpoint.resetGroup = 0;
+    endpoint.kind = kind == FullResetKind::Async ? TypeKind::AsyncReset : TypeKind::UInt;
+    endpoint.range = range;
+    auto& port = endpoint.port;
+    port.name = name;
+    port.fieldPath = {name};
+    port.direction = LeafDirection::Input;
+    port.elementWidth = 1;
+    port.isSigned = false;
+    port.isConst = false;
+    port.requiresTypeResolution = false;
+    port.sourceType = kind == FullResetKind::Async ? "AsyncReset" : "UInt";
+    copy.leaves.push_back(std::move(endpoint));
+    return copy;
 }
 
 std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<const Source> source,
@@ -1196,6 +1354,7 @@ std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<c
     if (discardBody) {
         cached->body.reset();
         cached->parsed = false;
+        cached->fullResetApplied = false;
     }
     return cached->summary;
 }
@@ -1257,49 +1416,48 @@ InterfaceEvaluation InterfaceSummary::evaluate(const std::map<std::string, Modul
     return result;
 }
 
-int64_t Semantics::width(TypePtr type) const { return widths_.at(type->width).value; }
-TypeKind Semantics::resolvedKind(TypePtr type) const {
+int64_t Semantics::width(const TypePtr& type) const { return widths_.at(type->width).value; }
+TypeKind Semantics::resolvedKind(const TypePtr& type) const {
     return type->kind == TypeKind::Reset ? (resetFlags(type->reset) == 2 ? TypeKind::AsyncReset : TypeKind::UInt) : type->kind;
 }
-uint32_t Semantics::resetGroup(TypePtr type) const {
+uint32_t Semantics::resetGroup(const TypePtr& type) const {
     auto id = type->reset;
     while (resetParents_[id] != id) id = resetParents_[id];
     return id;
 }
-unsigned Semantics::resetConstraint(TypePtr type) const { return resetFlags(type->reset); }
-std::vector<Leaf> Semantics::leaves(TypePtr type, int flow) const {
-    return computeLeaves(std::move(type), flow);
+unsigned Semantics::resetConstraint(const TypePtr& type) const { return resetFlags(type->reset); }
+std::vector<Leaf> Semantics::leaves(const TypePtr& type, int flow) const {
+    return computeLeaves(type, flow);
 }
-const std::vector<Leaf>& Semantics::leavesCached(TypePtr type, int flow) const {
-    const auto key = std::pair{type, flow};
-    if (const auto found = leavesCache_.find(key); found != leavesCache_.end()) {
-        return found->second;
-    }
-
-    const auto& result = leavesCache_.emplace(key, computeLeaves(type, flow)).first->second;
-
-    return result;
+const std::vector<Leaf>& Semantics::leavesCached(const TypePtr& type, int flow) const {
+    const auto key = std::pair{type.get(), flow};
+    if (const auto found = leavesCache_.find(key); found != leavesCache_.end())
+        return found->second->leaves;
+    const auto& entry = leafStorage_.emplace_back(CachedLeaves{type, computeLeaves(type, flow)});
+    leavesCache_.emplace(key, &entry);
+    return entry.leaves;
 }
-std::vector<Leaf> Semantics::computeLeaves(TypePtr type, int flow) const {
+std::vector<Leaf> Semantics::computeLeaves(const TypePtr& type, int flow) const {
     std::vector<Leaf> result;
-    std::function<void(TypePtr, Leaf)> visit = [&](TypePtr current, Leaf leaf) {
+    const auto visit = [&](auto&& self, const TypePtr& current, Leaf leaf) -> void {
         if (current->kind == TypeKind::Probe || current->kind == TypeKind::RWProbe) {
             leaf.probe = current->kind;
-            if (layerEnabled(current->layer)) visit(current->element, std::move(leaf));
+            if (layerEnabled(current->layer)) self(self, current->element, std::move(leaf));
         }
         else if (current->kind == TypeKind::Vector) {
             leaf.shape.push_back(current->extent);
             leaf.shapeFieldDepths.push_back(leaf.fields.size() + 1);
-            visit(current->element, std::move(leaf));
+            self(self, current->element, std::move(leaf));
         }
         else if (current->kind == TypeKind::Bundle) {
-            for (const auto& field : current->fields) { auto child = leaf; child.fields.push_back(field.name); if (field.flip) child.flow = reversed(child.flow); visit(field.type, std::move(child)); }
+            for (const auto& field : current->fields) { auto child = leaf; child.fields.push_back(field.name); if (field.flip) child.flow = reversed(child.flow); self(self, field.type, std::move(child)); }
         } else { leaf.type = current; result.push_back(std::move(leaf)); }
     };
-    visit(std::move(type), Leaf{nullptr, {}, {}, flow}); return result;
+    visit(visit, type, Leaf{nullptr, {}, {}, flow}); return result;
 }
 int64_t Semantics::total(const Leaf& leaf) const {
     int64_t bits = width(leaf.type);
+    if (leaf.shape.empty()) return bits;
     if (std::find(leaf.shape.begin(), leaf.shape.end(), 0) != leaf.shape.end()) return 0;
     for (const auto extent : leaf.shape) {
         if (extent && bits > kMaximumWidth / extent) throw Error(widths_[leaf.type->width].range, "FIRRTL Vector total width exceeds GRH range");
@@ -1307,15 +1465,20 @@ int64_t Semantics::total(const Leaf& leaf) const {
     }
     return bits;
 }
-TypePtr Semantics::projected(TypePtr type, const std::vector<std::string>& fields) const {
+TypePtr Semantics::projected(const TypePtr& type, const std::vector<std::string>& fields) const {
+    const TypePtr* current = &type;
+    const auto unwrap = [&] {
+        while ((*current)->kind == TypeKind::Vector || (*current)->kind == TypeKind::Probe ||
+               (*current)->kind == TypeKind::RWProbe) current = &(*current)->element;
+    };
     for (const auto& name : fields) {
-        while (type->kind == TypeKind::Vector || type->kind == TypeKind::Probe || type->kind == TypeKind::RWProbe) type = type->element;
-        const auto found = std::find_if(type->fields.begin(), type->fields.end(), [&](const auto& field) { return field.name == name; });
-        if (found == type->fields.end()) throw std::logic_error("invalid FIRRTL leaf projection");
-        type = found->type;
+        unwrap();
+        const auto* found = findField(*current, name);
+        if (!found) throw std::logic_error("invalid FIRRTL leaf projection");
+        current = &found->type;
     }
-    while (type->kind == TypeKind::Vector || type->kind == TypeKind::Probe || type->kind == TypeKind::RWProbe) type = type->element;
-    return type;
+    unwrap();
+    return *current;
 }
 std::optional<int64_t> Semantics::staticIndex(ExprId id) const {
     const auto& expr = body.arena.expressions[id];

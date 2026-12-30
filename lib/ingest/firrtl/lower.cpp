@@ -159,18 +159,18 @@ private:
     mutable uint64_t locationLine_ = 0;
     mutable std::string locationSourceInfo_;
     std::map<LeafKey, Driver, LeafKeyLess> drivers_;
-    std::unordered_map<const Driver*, std::vector<MemoryWrite>> memoryWrites_;
+    slang::flat_hash_map<const Driver*, std::vector<MemoryWrite>> memoryWrites_;
     // Empty field paths (including arrays) use one hash lookup. Both the key
     // storage and Driver addresses belong to stable, never-erased map nodes.
-    std::unordered_map<std::string_view, Driver*> rootDrivers_;
+    slang::flat_hash_map<std::string_view, Driver*> rootDrivers_;
     bool privateModel_ = false;
     ValueId lastTemporary_;
-    std::unordered_map<std::string, ValueId> constants_;
+    slang::flat_hash_map<std::string, ValueId> constants_;
     std::vector<Driver*> pendingUpdates_;
     std::map<LeafKey, core::SemanticId, LeafKeyLess> semanticLeaves_;
     std::map<std::pair<core::SemanticPathId, std::string>, core::SemanticPathId> semanticPaths_;
     std::set<std::pair<core::SemanticPathId, std::string>> semanticNames_;
-    std::unordered_map<core::SemanticId, uint32_t> semanticPipelineIndices_;
+    slang::flat_hash_map<core::SemanticId, uint32_t> semanticPipelineIndices_;
     std::vector<int64_t> semanticReadAddressNodes_;
     struct GuardValue {
         ValueId value;
@@ -230,6 +230,7 @@ private:
     ValueId inBounds(ValueId index, int64_t extent, Range range);
     ValueId read(ValueId base, std::span<const ExprId> indices, Range range);
     ValueId stateRead(const Driver& driver, std::span<const ExprId> indices, Range range);
+    std::optional<ExprId> effectiveAsyncReset(const Driver& driver, const Declaration::Register& state) const;
     void stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                     const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter = false);
     ValueId expression(ExprId id, const std::vector<std::string>& fields = {},
@@ -668,6 +669,13 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
     graph_.setAttr(graph_.valueDef(result), "regSymbol", driver.regSymbol);
     return valid ? op(::wolvrix::lib::dialect::grh::op::mux, type, {valid, result, invalid(type, range)}, range) : result;
 }
+std::optional<ExprId> Lowerer::effectiveAsyncReset(const Driver& driver, const Declaration::Register& state) const {
+    if (state.reset && !driver.omitInvalidReset &&
+        semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset)
+        return state.reset;
+    if (state.asyncFullReset) return state.asyncFullReset;
+    return std::nullopt;
+}
 void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                          const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter) {
     const auto owner = resetWriter ? driver.semantic : driver.nextSemantic;
@@ -681,13 +689,12 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.addOperand(writer, clock);
     graph_.setAttr(writer, "firrtl.clockOperand", static_cast<int64_t>(clockOperand));
     std::vector<std::string> edges{"posedge"};
-    const bool asynchronous = state.reset && !driver.omitInvalidReset &&
-        semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
-    if (asynchronous) {
+    const auto asyncReset = effectiveAsyncReset(driver, state);
+    if (asyncReset) {
         graph_.setAttr(writer, "firrtl.asyncResetOperand", int64_t(clockOperand + 1));
-        graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
+        graph_.addOperand(writer, expression(*asyncReset)); edges.push_back("posedge");
     }
-    if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asynchronous ? "async" : "sync"));
+    if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asyncReset ? "async" : "sync"));
     graph_.setAttr(writer, "regSymbol", driver.regSymbol); graph_.setAttr(writer, "eventEdge", edges);
     writerOrder_.assign(graph_, writer, driver.regSymbol);
     graph_.setOpSrcLocView(writer, location(range));
@@ -949,8 +956,14 @@ void Lowerer::connect(const Connection& connection) {
         const auto& state = *semantics_.declaration(path.name).state;
         auto enable = guard(connection.guard, connection.range);
         const LogicalType bit{core::ValueType::Logic, 1, false};
+        const auto asyncReset = effectiveAsyncReset(driver, state);
         if (state.reset && !driver.omitInvalidReset) {
             const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*state.reset)}, connection.range);
+            if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
+            enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
+        }
+        if (asyncReset && (!state.reset || driver.omitInvalidReset || *asyncReset != *state.reset)) {
+            const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*asyncReset)}, connection.range);
             if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
             enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
         }
@@ -1238,11 +1251,11 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
 void Lowerer::memories() {
     const LogicalType bit{core::ValueType::Logic, 1, false};
     const auto both = [&](ValueId a, ValueId b, Range r) { return op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {a, b}, r); };
-    std::unordered_map<ValueId, ValueId, core::ValueIdHash> aliases;
+    slang::flat_hash_map<ValueId, ValueId, core::ValueIdHash> aliases;
     for (const auto& [key, driver] : drivers_)
         if (driver.value && driver.current) aliases.emplace(driver.value, driver.current);
     const auto clockSource = [&](ValueId clock) {
-        std::unordered_set<ValueId, core::ValueIdHash> visited;
+        slang::flat_hash_set<ValueId, core::ValueIdHash> visited;
         while (visited.insert(clock).second) {
             if (const auto found = aliases.find(clock); found != aliases.end()) { clock = found->second; continue; }
             const auto definition = graph_.valueDef(clock);
@@ -1258,7 +1271,7 @@ void Lowerer::memories() {
         AccessPath path;
         if (!access(id, path) || !path.indices.empty()) return false;
         auto value = findDriver(path.name, path.fields.span()).value;
-        std::unordered_set<ValueId, core::ValueIdHash> visited;
+        slang::flat_hash_set<ValueId, core::ValueIdHash> visited;
         while (value && visited.insert(value).second) {
             if (const auto found = aliases.find(value); found != aliases.end()) {
                 value = found->second;
@@ -1599,6 +1612,78 @@ void Lowerer::effects() {
         record(site.range, guard(site.guard, site.range), site.arm, {},
                site.condition ? "condition" : site.arm == "-" ? "line" : "branch");
     }
+    const auto decodeFormatString = [](std::string_view literal, Range range, std::size_t& placeholders) {
+        if (literal.size() < 2 || (literal.front() != '"' && literal.front() != '\'') ||
+            literal.back() != literal.front())
+            throw Error(range, "invalid FIRRTL string literal");
+        std::string result;
+        result.reserve(literal.size() - 2);
+        const std::size_t end = literal.size() - 1;
+        for (std::size_t i = 1; i < end; ++i) {
+            const char ch = literal[i];
+            if (ch == '\\') {
+                if (++i >= end) throw Error(range, "truncated FIRRTL string escape");
+                switch (literal[i]) {
+                case 'n': result.push_back('\n'); break;
+                case 'r': result.push_back('\r'); break;
+                case 't': result.push_back('\t'); break;
+                case 'b': result.push_back('\b'); break;
+                case 'f': result.push_back('\f'); break;
+                case 'v': result.push_back('\v'); break;
+                case '\\': result.push_back('\\'); break;
+                case '"': result.push_back('"'); break;
+                case '\'': result.push_back('\''); break;
+                case '{':
+                    if (i + 1 >= end || literal[i + 1] != '{')
+                        throw Error(range, "unsupported FIRRTL string escape");
+                    result.append("{{");
+                    ++i;
+                    break;
+                default:
+                    throw Error(range, "unsupported FIRRTL string escape");
+                }
+                continue;
+            }
+            if (ch == '{' && i + 1 < end && literal[i + 1] == '{') {
+                const auto close = literal.find("}}", i + 2);
+                if (close == std::string_view::npos || close >= end)
+                    throw Error(range, "FIRRTL special format substitution is not supported yet");
+                const auto token = literal.substr(i + 2, close - (i + 2));
+                if (token == "HierarchicalModuleName") {
+                    result.append("%m");
+                    i = close + 1;
+                    continue;
+                }
+                throw Error(range, "FIRRTL special format substitution is not supported yet");
+            }
+            if (ch == '%') {
+                if (++i >= end) throw Error(range, "truncated FIRRTL format placeholder");
+                if (literal[i] == '%') {
+                    result.append("%%");
+                    continue;
+                }
+                const std::size_t digitsStart = i;
+                while (i < end && literal[i] >= '0' && literal[i] <= '9') ++i;
+                if (i >= end) throw Error(range, "truncated FIRRTL format placeholder");
+                const char spec = literal[i];
+                if (spec == 'c') {
+                    if (i != digitsStart) throw Error(range, "unsupported FIRRTL format placeholder");
+                    result.append("%c");
+                    ++placeholders;
+                    continue;
+                }
+                if (spec != 'b' && spec != 'd' && spec != 'x')
+                    throw Error(range, "unsupported FIRRTL format placeholder");
+                result.push_back('%');
+                result.append(literal.substr(digitsStart, i - digitsStart));
+                result.push_back(spec == 'x' ? 'h' : spec);
+                ++placeholders;
+                continue;
+            }
+            result.push_back(ch);
+        }
+        return result;
+    };
     const auto coverage = moduleCoverage(semantics_.body.interface.name);
     if (coverage.find("toggle") != std::string_view::npos) {
         std::set<std::string> children;
@@ -1617,15 +1702,16 @@ void Lowerer::effects() {
         SemanticScope scope(currentSemantic_, generatedSemantic(
             "effect@" + std::to_string(statement.range.line)));
         auto operands = statement.operands;
+        std::string_view rawLiteral;
         std::string text, name; std::vector<ValueId> arguments;
         const bool verification = statement.kind == StmtKind::Assert || statement.kind == StmtKind::Assume || statement.kind == StmtKind::Cover || statement.kind == StmtKind::Intrinsic;
         if (statement.kind == StmtKind::Intrinsic) {
             const auto& call = semantics_.body.arena.expressions[operands[0]]; operands = call.operands;
-            for (const auto& parameter : call.parameters) if (parameter.name == "format") text = decodeString(parameter.value);
+            for (const auto& parameter : call.parameters) if (parameter.name == "format") rawLiteral = parameter.value;
             for (std::size_t i = 3; i < operands.size(); ++i) arguments.push_back(expression(operands[i]));
         } else if (statement.kind != StmtKind::Stop) {
             const auto format = verification ? 3u : 2u;
-            text = decodeString(semantics_.body.arena.expressions[operands[format]].literal);
+            rawLiteral = semantics_.body.arena.expressions[operands[format]].literal;
             for (std::size_t i = format + 1; i < operands.size(); ++i) arguments.push_back(expression(operands[i]));
         }
         const auto clock = expression(operands[0]);
@@ -1643,22 +1729,20 @@ void Lowerer::effects() {
             const auto& code = semantics_.body.arena.expressions[operands[2]];
             arguments.push_back(number(integer64({TokenKind::Number, code.literal, code.range}), 32, code.range));
         } else {
-            // FIRRTL %x is the same base as the existing SV formatter's %h.
+            // FIRRTL %x is the same base as the existing SV formatter's %h, and
+            // {{HierarchicalModuleName}} maps to %m so hierarchy flattening
+            // resolves it per instance without splitting shared format strings.
             // Cover carries a literal comment, not a printf format string.
             if (statement.kind == StmtKind::Cover) {
-                std::string escaped;
-                for (const char c : text) { escaped += c; if (c == '%') escaped += '%'; }
-                text = std::move(escaped);
+                const std::string decoded = decodeString(rawLiteral);
+                text.reserve(decoded.size());
+                for (const char c : decoded) { text += c; if (c == '%') text += '%'; }
+            } else {
+                std::size_t placeholders = 0;
+                text = decodeFormatString(rawLiteral, statement.range, placeholders);
+                if (placeholders != arguments.size())
+                    throw Error(statement.range, "FIRRTL format argument count mismatch");
             }
-            std::size_t placeholders = 0;
-            for (std::size_t i = 0; i < text.size(); ++i) if (text[i] == '%') {
-                if (++i == text.size()) throw Error(statement.range, "truncated FIRRTL format placeholder");
-                if (text[i] == '%') continue;
-                if (std::string_view("bcdx").find(text[i]) == std::string_view::npos) throw Error(statement.range, "unsupported FIRRTL format placeholder");
-                ++placeholders; if (text[i] == 'x') text[i] = 'h';
-            }
-            if (statement.kind != StmtKind::Cover && text.find("{{") != std::string::npos) throw Error(statement.range, "FIRRTL special format substitution is not supported yet");
-            if (statement.kind != StmtKind::Cover && placeholders != arguments.size()) throw Error(statement.range, "FIRRTL format argument count mismatch");
             const auto constant = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
             const auto value = graph_.createTemporaryValue({core::ValueType::String, 0, false});
             graph_.addResult(constant, value); graph_.setAttr(constant, "constValue", text); graph_.setOpSrcLocView(constant, location(statement.range));
@@ -1699,19 +1783,26 @@ void Lowerer::effects() {
     }
 }
 void Lowerer::checkCycles() const {
-    std::unordered_map<ValueId, unsigned, core::ValueIdHash> colors;
+    // All edges are local to this graph. Allow gaps in its live value IDs.
+    const auto values = graph_.values();
+    if (values.empty()) return;
+    const auto last = std::ranges::max(values, {}, &ValueId::index).index;
+    std::vector<uint8_t> colors(static_cast<std::size_t>(last) + 1);
     // Iterative DFS avoids host-stack growth on long chains of named nodes.
     struct Frame { ValueId value; std::size_t next = 0; };
-    for (const auto value : graph_.values()) {
-        if (colors[value] == 2) continue;
-        std::vector<Frame> stack{{value}}; colors[value] = 1;
+    std::vector<Frame> stack;
+    for (const auto value : values) {
+        if (colors[value.index] == 2) continue;
+        stack.push_back({value});
+        colors[value.index] = 1;
         while (!stack.empty()) {
             auto& frame = stack.back(); const auto definition = graph_.valueDef(frame.value);
             if (!definition || graph_.opKind(definition) == ::wolvrix::lib::dialect::grh::op::instance || frame.next == graph_.opOperands(definition).size()) {
-                colors[frame.value] = 2; stack.pop_back(); continue;
+                colors[frame.value.index] = 2; stack.pop_back(); continue;
             }
             const auto dependency = graph_.opOperands(definition)[frame.next++];
-            if (colors[dependency] == 1) {
+            auto& color = colors.at(dependency.index);
+            if (color == 1) {
                 const auto begin = std::find_if(stack.begin(), stack.end(), [&](const auto& entry) { return entry.value == dependency; });
                 const bool arrayCycle = std::any_of(begin, stack.end(), [&](const auto& entry) {
                     return !graph_.valueShape(entry.value).empty();
@@ -1732,7 +1823,7 @@ void Lowerer::checkCycles() const {
                 }
                 throw Error(range, "combinational cycle in FIRRTL connections");
             }
-            if (colors[dependency] != 2) { colors[dependency] = 1; stack.push_back({dependency}); }
+            if (color != 2) { color = 1; stack.push_back({dependency}); }
         }
     }
 }
@@ -1796,23 +1887,43 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     if (options_.nodeAnnotations)
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
-    std::unordered_set<std::string> names; std::vector<std::string> elided;
+    slang::flat_hash_set<std::string> names; std::vector<std::string> elided;
     names.reserve(semantics_.declarationOrder.size());
     const bool traceNets = core::generationOption("nets") != nullptr;
     std::vector<bool> live;
-    if (annotations && !semanticTree && !traceNets && !core::generationOption("waveform") &&
-        !core::generationOption("coverage") && core::generationFlag("ingest-prune-nodes")) {
-        privateModel_ = true;
+    const bool prune = annotations && !semanticTree && !traceNets && !core::generationOption("waveform") &&
+        !core::generationOption("coverage") && core::generationFlag("ingest-prune-nodes");
+    const auto& statements = semantics_.body.arena.statements;
+    const bool hasInactive = semantics_.activeStatements.size() < statements.size();
+    if (annotations && (prune || hasInactive)) {
         std::vector<std::string_view> roots;
+        slang::flat_hash_set<std::string_view> targets;
         for (const auto index : moduleAnnotations(semantics_.source, semantics_.body.interface.name, *annotations)) {
             const auto& record = annotations->records[index];
             if (record.kind != "firrtl.transforms.DontTouchAnnotation") continue;
             const auto separator = record.target.find('>');
             if (separator == std::string::npos) continue;
             const auto target = std::string_view(record.target).substr(separator + 1);
-            roots.push_back(target.substr(0, target.find_first_of(".[")));
+            if (prune) roots.push_back(target.substr(0, target.find_first_of(".[")));
+            if (hasInactive) targets.insert(target);
         }
-        live = semantics_.reachableExpressions(roots);
+        // Chisel keeps DontTouch annotations on nodes inside disabled blocks.
+        // Resolve only actual declarations, never arbitrary missing targets.
+        if (!targets.empty()) {
+            for (StmtId id = 0; id < statements.size(); ++id) {
+                const auto& stmt = statements[id];
+                if (stmt.kind == StmtKind::Node && targets.contains(stmt.name) && !semantics_.activeStatements.contains(id))
+                    elided.emplace_back(stmt.name);
+            }
+        }
+        if (prune) {
+            privateModel_ = true;
+            if (const auto modIdx = semantics_.source.findModule(module.name)) {
+                if (const auto* fullReset = findFullReset(semantics_.source, *modIdx); fullReset && fullReset->kind != FullResetKind::None)
+                    roots.push_back(fullReset->signal);
+            }
+            live = semantics_.reachableExpressions(roots);
+        }
     }
     const auto unused = [&](const Declaration& declaration) {
         return !live.empty() && declaration.definition && !live[*declaration.definition];
@@ -1865,7 +1976,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
                 initializeState(state, type, declaration.range);
                 if (options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv &&
                     options_.initPolicy == FirrtlInitPolicy::Random &&
-                    !declaration.state->reset && type.shape.empty())
+                    !declaration.state->reset && !declaration.state->asyncFullReset && type.shape.empty())
                     graph_.setAttr(state, "firrtl.foldUnwritten", std::string(module.name) + "/" + symbol);
                 const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
                 graph_.addResult(read, value); graph_.setAttr(read, "regSymbol", symbol); graph_.setOpSrcLocView(read, location(declaration.range));
@@ -1943,7 +2054,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     // The ordinary coverage check below still requires every lane to be
     // driven. Any potentially valid connect disqualifies the whole leaf.
     if (firtoolRules()) {
-        std::unordered_map<const Driver*, bool> invalidOnly;
+        slang::flat_hash_map<const Driver*, bool> invalidOnly;
         for (const auto& connection : semantics_.connections) {
             if (!connection.guard) continue;
             AccessPath path;
@@ -1954,7 +2065,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
         }
         for (const auto& name : semantics_.declarationOrder) {
             const auto& declaration = semantics_.declaration(name);
-            if (!declaration.state || !declaration.state->reset) continue;
+            if (!declaration.state || !declaration.state->reset || !declaration.state->initial) continue;
             for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
                 AccessPath path;
                 if (!access(*declaration.state->initial, path) || !path.indices.empty()) continue;
@@ -2001,13 +2112,35 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     // placement and ordinary connect priority. Every operand still reads old state.
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);
-        if (!declaration.state || !declaration.state->reset) continue;
+        if (!declaration.state) continue;
+        const auto& state = *declaration.state;
+        if (!state.reset && !state.asyncFullReset) continue;
         for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
             const auto& driver = findDriver(name, leaf.fields);
-            if (!driver.value || driver.omitInvalidReset) continue;
-            SemanticScope scope(currentSemantic_, driver.semantic);
-            const auto data = adapt(expression(*declaration.state->initial, leaf.fields), logical(leaf), declaration.range);
-            stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range, true);
+            if (!driver.value) continue;
+            const auto asyncReset = effectiveAsyncReset(driver, state);
+            const bool hasOrigReset = state.reset && !driver.omitInvalidReset;
+            const bool foldedSyncUnderAsync = hasOrigReset && asyncReset && *asyncReset != *state.reset;
+            if (foldedSyncUnderAsync) {
+                SemanticScope scope(currentSemantic_, driver.nextSemantic);
+                const LogicalType bit{core::ValueType::Logic, 1, false};
+                const auto notAsync = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*asyncReset)}, declaration.range);
+                if (currentSemantic_) graph_.setAttr(graph_.valueDef(notAsync), "firrtl.resetInhibit", true);
+                const auto syncEnable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {expression(*state.reset), notAsync}, declaration.range);
+                const auto syncData = adapt(expression(*state.initial, leaf.fields), logical(leaf), declaration.range);
+                stateWrite(driver, state, syncEnable, {}, syncData, declaration.range, false);
+            }
+            if (foldedSyncUnderAsync || (asyncReset && !hasOrigReset)) {
+                SemanticScope scope(currentSemantic_, driver.semantic);
+                const auto data = constant(logical(leaf), "0", declaration.range);
+                stateWrite(driver, state, expression(*asyncReset), {}, data, declaration.range, true);
+            } else if (hasOrigReset) {
+                SemanticScope scope(currentSemantic_, driver.semantic);
+                const auto data = state.fullResetZero
+                    ? constant(logical(leaf), "0", declaration.range)
+                    : adapt(expression(*state.initial, leaf.fields), logical(leaf), declaration.range);
+                stateWrite(driver, state, expression(*state.reset), {}, data, declaration.range, true);
+            }
         }
     }
     memories();

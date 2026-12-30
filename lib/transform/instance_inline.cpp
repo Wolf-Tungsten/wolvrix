@@ -43,6 +43,7 @@ namespace wolvrix::lib::transform
             wolvrix::lib::core::OperationId instanceOp = wolvrix::lib::core::OperationId::invalid();
             std::vector<std::string> segments;
             std::string prefix;
+            std::string localHierScope;
         };
 
         struct CloneStats
@@ -340,7 +341,9 @@ namespace wolvrix::lib::transform
                 if (i + 1 == segments.size())
                 {
                     const std::string prefix = joinPrefix(segments);
-                    return ResolvedTarget{root, current, child, instOp, std::move(segments), prefix};
+                    const std::string localHierScope =
+                        getAttrString(op, "sv.hierPath").value_or(segments.back());
+                    return ResolvedTarget{root, current, child, instOp, std::move(segments), prefix, localHierScope};
                 }
                 current = child;
             }
@@ -665,6 +668,7 @@ namespace wolvrix::lib::transform
                 }
             };
 
+            const std::string &localHierScope = targetInfo.localHierScope;
             for (const auto opId : source.operations())
             {
                 if (!opId.valid())
@@ -765,6 +769,14 @@ namespace wolvrix::lib::transform
                 for (const auto &attr : op.attrs())
                 {
                     rewriteAttr(newOp, attr.key, attr.value);
+                }
+                if (!localHierScope.empty() &&
+                    ::wolvrix::lib::dialect::grh::operationMayUseHierScope(source, opId))
+                {
+                    const auto existing = getAttrString(op, ::wolvrix::lib::dialect::grh::kHierScope);
+                    target.setAttr(newOp, ::wolvrix::lib::dialect::grh::kHierScope,
+                                   ::wolvrix::lib::dialect::grh::composeHierScope(
+                                       localHierScope, existing.value_or(std::string{})));
                 }
                 // originModules rides along with the copied attrs; prepend the
                 // inlined instance's path (dedup, stable order).

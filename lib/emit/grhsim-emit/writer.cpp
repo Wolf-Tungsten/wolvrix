@@ -792,7 +792,7 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "        throw;\n"
         << "    }\n"
         << "    impl_->runtime_.plusargs = options.plusargs;\n"
-        << "    if (!options.instancePath.empty()) impl_->runtime_.setScope(options.instancePath);\n}\n"
+        << "    if (!options.instancePath.empty()) impl_->runtime_.setScope(options.instancePath, options.scopePrefixToStrip);\n}\n"
         << prefix << '~' << model.className << "()\n{\n";
     if (model.dynamicCounts) {
         out << R"cpp(    if (impl_) {

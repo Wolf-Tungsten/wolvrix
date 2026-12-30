@@ -83,6 +83,7 @@ struct RuntimeOptions {
     CountOptions counts;
     std::string instancePath;
     std::vector<std::string> plusargs;
+    std::string scopePrefixToStrip;
 };
 
 }
@@ -2726,7 +2727,10 @@ class Runtime {
 public:
     ~Runtime();
     explicit Runtime(std::string_view scope) : scope_(scope) {}
-    void setScope(std::string_view scope) { scope_ = scope; }
+    void setScope(std::string_view scope, std::string_view prefix = {}) {
+        scope_ = scope;
+        scopePrefix_ = prefix;
+    }
     std::vector<std::string> plusargs;
     std::optional<std::string_view> plusarg(std::string_view prefix) const {
         for (std::string_view arg : plusargs) {
@@ -2804,7 +2808,15 @@ private:
     void closeFiles() noexcept;
     void write(std::uint32_t descriptor, std::string_view text);
 
+    std::string_view relativeScope(std::string_view path) const {
+        if (scopePrefix_.empty() || !path.starts_with(scopePrefix_)) return path;
+        const auto suffix = path.substr(scopePrefix_.size());
+        if (suffix.empty()) return {};
+        return suffix.front() == '.' ? suffix.substr(1) : path;
+    }
+
     std::string scope_;
+    std::string scopePrefix_;
     std::uint64_t evaluationCount_ = 0;
     std::uint64_t rng_ = UINT64_C(0x9e3779b97f4a7c15);
     bool monitorEnabled_ = true;
@@ -3258,7 +3270,7 @@ void Runtime::showMonitorArguments(std::string_view name, std::span<const Argume
 void Runtime::sformat(std::string* out, std::initializer_list<Argument> arguments, std::string_view subscope) const
 {
     out->clear();
-    format(out, arguments, scope_, subscope);
+    format(out, arguments, scope_, relativeScope(subscope));
 }
 
 void Runtime::task(std::string_view name, std::initializer_list<Argument> arguments, std::string_view subscope)
@@ -3330,7 +3342,7 @@ void Runtime::submit(std::uint32_t rank, std::string_view name, std::span<const 
     }
 
     std::string text;
-    format(&text, values, scope_, subscope);
+    format(&text, values, scope_, relativeScope(subscope));
     const bool displayed = !terminal || !text.empty();
     if (name == "error" || name == "warning" || name == "info" || name == "fatal") {
         if (displayed) text.insert(0, "[" + std::string(name) + "] ");

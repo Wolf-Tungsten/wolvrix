@@ -3,7 +3,18 @@
 
 #include "core/wolvrix.hpp"
 
-namespace wolvrix::lib::dialect::grh::op {
+#include <string>
+#include <string_view>
+
+namespace wolvrix::lib::dialect::grh {
+
+inline constexpr std::string_view kHierScope = "hierScope";
+
+bool formatUsesHierScope(std::string_view format) noexcept;
+bool operationMayUseHierScope(const core::Graph& graph, core::OperationId op);
+std::string composeHierScope(std::string_view parentScope, std::string_view childScope);
+
+namespace op {
 
 inline constexpr auto constant = static_cast<core::OperationKind>(1);
 inline constexpr auto add = static_cast<core::OperationKind>(2);
@@ -67,6 +78,8 @@ inline constexpr auto xmrRead = static_cast<core::OperationKind>(59);
 inline constexpr auto xmrWrite = static_cast<core::OperationKind>(60);
 inline constexpr auto combArrayUpdate = static_cast<core::OperationKind>(61);
 
-} // namespace wolvrix::lib::dialect::grh::op
+} // namespace op
+
+} // namespace wolvrix::lib::dialect::grh
 
 #endif

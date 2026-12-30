@@ -2401,7 +2401,10 @@ std::string Lowering::systemFunction(OperationId op, ValueId result) const {
             if (!arguments.empty()) arguments += ", ";
             arguments += argument(arg);
         }
-        body = "{\nstd::string formatted;\nruntime_.sformat(&formatted, {" + arguments + "});\n" +
+        const auto hierScope = readAttribute<std::string>(graph_, op, sim::kHierScope);
+        const std::string subscope =
+            hierScope && !hierScope->empty() ? ", " + stringView(*hierScope) : std::string{};
+        body = "{\nstd::string formatted;\nruntime_.sformat(&formatted, {" + arguments + "}" + subscope + ");\n" +
                publish(result, "std::move(formatted)") + "}\n";
     } else if (name == "isunknown") body = publish(result, "0");
     else if (name == "bits") body = publish(result, number(graph_.valueWidth(args[0])));
@@ -2421,7 +2424,8 @@ std::string Lowering::systemFunction(OperationId op, ValueId result) const {
 
 std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
                                         const std::optional<std::string>& format,
-                                        std::string_view name, bool monitor, const std::string& rank) const {
+                                        std::string_view name, bool monitor, const std::string& rank,
+                                        std::string_view subscope) const {
     // The pool bases are the only addresses collected at the call site.
     // Scalar local values can also be represented as a one-element pool.
     std::vector<std::string> bases;
@@ -2480,7 +2484,8 @@ std::string Lowering::taskArgumentTable(std::span<const ValueId> args,
     code += "grh_runtime::Argument task_values[" + count + "];\n"
         "grh_runtime::collectArguments(task_values, task_bases, task_sources, " + count + ");\n"
         "runtime_." + std::string(monitor ? "showMonitorArguments" : "taskArguments") +
-        (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", task_values);\n}\n";
+        (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", task_values" +
+        (subscope.empty() ? std::string{} : ", " + stringView(subscope)) + ");\n}\n";
     return code;
 }
 
@@ -2552,6 +2557,9 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
     const bool strobe = name == "strobe" || name == "fstrobe";
     const auto& scope = (monitor || strobe) ? output : *this;
     const auto format = readAttribute<std::string>(graph_, op, sim::kLiteralFormat);
+    const auto hierScope = readAttribute<std::string>(graph_, op, sim::kHierScope);
+    const std::string_view subscopeView = hierScope ? std::string_view(*hierScope) : std::string_view{};
+    const std::string subscopeArg = subscopeView.empty() ? std::string{} : ", " + stringView(subscopeView);
     const auto taskArgs = args.subspan(2);
     const auto rank = activity_.parallel && phase_ == Phase::Compute && !strobe && !monitor ?
         number(activity_.effectRank.at(op)) : std::string{};
@@ -2622,7 +2630,7 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
                 "grh_runtime::evaluateTaskWords(words, values + 1, " + data(state) + ", " + data(storage) +
                 ", ops, " + number(n) + ", outputs, " + count + ");\n"
                 "runtime_.taskArguments" + (rank.empty() ? "(" : "Ordered(" + rank + ", ") +
-                quoteCpp(name) + ", values);\n}\n";
+                quoteCpp(name) + ", values" + subscopeArg + ");\n}\n";
         };
         call = table();
         if (call.empty()) {
@@ -2659,11 +2667,11 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
             arguments += displayArgument(terms.at(i), program.terms.at(i).type);
         }
         call = init + "runtime_." + (rank.empty() ? "task(" : "taskOrdered(" + rank + ", ") +
-               quoteCpp(name) + ", {" + arguments + "});\n}\n";
+               quoteCpp(name) + ", {" + arguments + "}" + subscopeArg + ");\n}\n";
         }
     } else
     if (useTaskArgumentTable(taskArgs.size(), format.has_value())) {
-        call = scope.taskArgumentTable(taskArgs, format, name, monitor, rank);
+        call = scope.taskArgumentTable(taskArgs, format, name, monitor, rank, subscopeView);
     } else {
         std::string arguments;
         if (format) arguments = "grh_runtime::arg(" + stringView(*format) + ")";
@@ -2672,7 +2680,8 @@ std::string Lowering::systemTask(OperationId op, const Lowering& output, bool ca
             arguments += scope.argument(arg);
         }
         call = "runtime_." + std::string(monitor ? "showMonitor" : "task") +
-            (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", {" + arguments + "});\n";
+            (rank.empty() ? "(" : "Ordered(" + rank + ", ") + quoteCpp(name) + ", {" + arguments + "}" +
+            subscopeArg + ");\n";
     }
     if (const auto site = readAttribute<int64_t>(graph_, op, "grhsim.replaySite")) {
         if (monitor || strobe || name == "monitoroff" || name == "monitoron")

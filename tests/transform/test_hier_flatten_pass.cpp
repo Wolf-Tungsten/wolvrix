@@ -17,6 +17,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -2919,6 +2920,72 @@ int main()
     if (const int rc = testGenerateGroupsFlatten())
     {
         return rc;
+    }
+
+    for (const bool useGlobalPlan : {true, false})
+    {
+        Design d;
+        auto &leaf = d.createGraph("leaf"), &mid = d.createGraph("mid"), &topGraph = d.createGraph("top");
+        d.markAsTop("top");
+        auto bindIn = [](Graph &g, const char *n) { auto v = g.createValue(g.internSymbol(n), 1, false); g.bindInputPort(n, v); return v; };
+        auto mkStr = [](Graph &g, std::string s) {
+            auto v = g.createTemporaryValue({ValueType::String, 0, false});
+            auto c = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
+            g.addResult(c, v); g.setAttr(c, "constValue", std::move(s)); return v;
+        };
+        const auto lClk = bindIn(leaf, "clk"), lEn = bindIn(leaf, "en"), lSel = bindIn(leaf, "sel");
+        const auto fM = mkStr(leaf, "M:%m"), fPlain = mkStr(leaf, "PLAIN"), fDyn = leaf.createTemporaryValue({ValueType::String, 0, false});
+        const auto mux = leaf.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::mux);
+        leaf.addOperand(mux, lSel); leaf.addOperand(mux, fM); leaf.addOperand(mux, fPlain); leaf.addResult(mux, fDyn);
+        auto addTask = [&](ValueId fmt, std::string scope = {}) {
+            auto op = leaf.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemTask);
+            leaf.addOperand(op, lEn); leaf.addOperand(op, fmt); leaf.addOperand(op, lClk);
+            leaf.setAttr(op, "name", std::string("display")); leaf.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+            leaf.setAttr(op, "procKind", std::string("always")); leaf.setAttr(op, "hasTiming", true);
+            if (!scope.empty()) leaf.setAttr(op, ::wolvrix::lib::dialect::grh::kHierScope, std::move(scope));
+        };
+        addTask(fM); addTask(fPlain); addTask(mkStr(leaf, "GEN:%m"), "gen_blk[0]"); addTask(fDyn);
+        for (const char *sfFmt : {"SF:%M", "SF_PLAIN"}) {
+            auto op = leaf.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemFunction);
+            leaf.addOperand(op, mkStr(leaf, sfFmt)); leaf.addResult(op, leaf.createTemporaryValue({ValueType::String, 0, false}));
+            leaf.setAttr(op, "name", std::string("sformatf"));
+        }
+        auto addInst = [](Graph &g, std::string mod, std::string name, std::initializer_list<ValueId> ins, std::string hier = {}) {
+            auto op = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::instance);
+            for (auto v : ins) g.addOperand(op, v);
+            g.setAttr(op, "moduleName", std::move(mod)); g.setAttr(op, "instanceName", std::move(name));
+            if (!hier.empty()) g.setAttr(op, "sv.hierPath", std::move(hier));
+            g.setAttr(op, "inputPortName", std::vector<std::string>{"clk", "en", "sel"});
+            g.setAttr(op, "outputPortName", std::vector<std::string>{});
+        };
+        const auto mClk = bindIn(mid, "clk"), mEn = bindIn(mid, "en"), mSel = bindIn(mid, "sel");
+        addInst(mid, "leaf", "u_leaf", {mClk, mEn, mSel}, "gen_arr[1].u_leaf");
+        const auto tClk = bindIn(topGraph, "clk"), tEn = bindIn(topGraph, "en"), tSel = bindIn(topGraph, "sel");
+        addInst(topGraph, "mid", "u_m1", {tClk, tEn, tSel});
+        addInst(topGraph, "mid", "u_m2", {tClk, tEn, tSel});
+
+        HierFlattenOptions opts; opts.useGlobalPlan = useGlobalPlan;
+        PassManager pm; pm.addPass(std::make_unique<HierFlattenPass>(opts));
+        PassDiagnostics flatDiags;
+        if (!pm.run(d, flatDiags).success || flatDiags.hasError()) return fail("hierScope flatten failed");
+
+        std::map<std::string, std::vector<std::string>> got;
+        for (const auto opId : topGraph.operations()) {
+            const auto op = topGraph.getOperation(opId);
+            if (op.kind() != ::wolvrix::lib::dialect::grh::op::systemTask &&
+                op.kind() != ::wolvrix::lib::dialect::grh::op::systemFunction) continue;
+            const auto def = topGraph.valueDef(op.operands()[op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask ? 1 : 0]);
+            const std::string key = (def.valid() && topGraph.opKind(def) == ::wolvrix::lib::dialect::grh::op::constant)
+                ? getAttrString(topGraph.getOperation(def), "constValue").value_or("") : "<dyn>";
+            got[key].push_back(getAttrString(op, ::wolvrix::lib::dialect::grh::kHierScope).value_or(""));
+        }
+        for (auto &[_, v] : got) std::sort(v.begin(), v.end());
+        const std::vector<std::string> base{"u_m1.gen_arr[1].u_leaf", "u_m2.gen_arr[1].u_leaf"};
+        const std::vector<std::string> gen{"u_m1.gen_arr[1].u_leaf.gen_blk[0]", "u_m2.gen_arr[1].u_leaf.gen_blk[0]"};
+        const std::vector<std::string> empty{"", ""};
+        if (got != (std::map<std::string, std::vector<std::string>>{
+                {"M:%m", base}, {"GEN:%m", gen}, {"<dyn>", base}, {"SF:%M", base}, {"PLAIN", empty}, {"SF_PLAIN", empty}}))
+            return fail("hierScope flatten mismatch");
     }
 
     return 0;

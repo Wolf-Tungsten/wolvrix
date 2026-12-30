@@ -2547,6 +2547,7 @@ struct StmtLowererState {
     int32_t widthContext = 0;
     uint32_t maxLoopIterations = 0;
     ControlDomain domain = ControlDomain::Unknown;
+    std::string currentHierScope;
     std::vector<ExprNodeId> guardStack;
     std::vector<ExprNodeId> flowStack;
     std::vector<bool> caseCoverageStack;
@@ -5425,6 +5426,7 @@ private:
         }
         SystemTaskStmt task;
         task.name = std::string(displayKind);
+        task.hierScope = currentHierScope;
 
         const auto args = call.arguments();
         for (const auto* arg : args)
@@ -5466,6 +5468,7 @@ private:
         }
         SystemTaskStmt task;
         task.name = std::string(taskName);
+        task.hierScope = currentHierScope;
 
         const auto args = call.arguments();
         if (args.empty())
@@ -5512,6 +5515,7 @@ private:
         }
         SystemTaskStmt task;
         task.name = std::string(messageKind);
+        task.hierScope = currentHierScope;
 
         auto args = call.arguments();
         if (const auto* property = eventContext.property) {
@@ -5554,6 +5558,10 @@ private:
 
     void recordMessage(SystemTaskStmt task, ExprNodeId guard, slang::SourceLocation location)
     {
+        if (task.hierScope.empty())
+        {
+            task.hierScope = currentHierScope;
+        }
         LoweredStmt stmt;
         stmt.kind = LoweredStmtKind::SystemTask;
         stmt.op = ::wolvrix::lib::dialect::grh::op::systemTask;
@@ -5575,6 +5583,7 @@ private:
         }
         SystemTaskStmt task;
         task.name = std::string(taskName);
+        task.hierScope = currentHierScope;
         const auto args = call.arguments();
         for (const auto* arg : args)
         {
@@ -12002,7 +12011,10 @@ private:
                     sysNode.op = ::wolvrix::lib::dialect::grh::op::systemFunction;
                     sysNode.systemName = name;
                     if (name == "sformatf" || name == "psprintf")
+                    {
                         sysNode.valueType = wolvrix::lib::core::ValueType::String;
+                        sysNode.hierScope = currentHierScope;
+                    }
                     sysNode.location = expr.sourceRange.start();
                     sysNode.tempSymbol = makeTempSymbol();
                     sysNode.isSigned = expr.type ? expr.type->isSigned() : false;
@@ -13911,10 +13923,25 @@ void lowerStmtGenerateBlock(const slang::ast::GenerateBlockSymbol& block, StmtLo
     {
         return;
     }
+    const std::string savedHierScope = state.currentHierScope;
+    if (state.plan.body)
+    {
+        auto path = block.getHierarchicalPath();
+        const auto prefix = state.plan.body->getHierarchicalPath() + ".";
+        if (path.starts_with(prefix))
+        {
+            path.erase(0, prefix.size());
+            if (!path.empty())
+            {
+                state.currentHierScope = std::move(path);
+            }
+        }
+    }
     for (const slang::ast::Symbol& member : block.members())
     {
         lowerStmtMemberSymbol(member, state);
     }
+    state.currentHierScope = std::move(savedHierScope);
 }
 
 void lowerStmtGenerateBlockArray(const slang::ast::GenerateBlockArraySymbol& array,
@@ -22141,6 +22168,11 @@ private:
                 graph_.setAttr(op, "clkPolarity", edges.front());
             }
         }
+        if (!stmt.systemTask.hierScope.empty() &&
+            ::wolvrix::lib::dialect::grh::operationMayUseHierScope(graph_, op))
+        {
+            graph_.setAttr(op, ::wolvrix::lib::dialect::grh::kHierScope, stmt.systemTask.hierScope);
+        }
         graph_.setAttr(op, "procKind", procKindText(stmt.procKind));
         graph_.setAttr(op, "hasTiming", stmt.hasTiming);
     }
@@ -23422,19 +23454,23 @@ private:
                 if (!name.empty())
                 {
                     graph_.setAttr(op, "instanceName", std::string(name));
-                    if (plan_.body && instance.getParentScope() != plan_.body &&
-                        (core::generationFlag("waveform") || core::generationOption("nets")))
+                    if (plan_.body && instance.getParentScope() != plan_.body)
                     {
                         auto path = instance.getHierarchicalPath();
                         const auto prefix = plan_.body->getHierarchicalPath() + ".";
                         if (path.starts_with(prefix))
                         {
                             path.erase(0, prefix.size());
-                            const auto leaf = path.rfind('.') + 1;
-                            auto scope = path.substr(0, leaf);
-                            std::ranges::replace(scope, '[', '.');
-                            std::erase(scope, ']');
-                            graph_.setAttr(op, "sv.tracePath", scope + path.substr(leaf));
+                            if (!path.empty())
+                                graph_.setAttr(op, "sv.hierPath", path);
+                            if (core::generationFlag("waveform") || core::generationOption("nets"))
+                            {
+                                const auto leaf = path.rfind('.') + 1;
+                                auto scope = path.substr(0, leaf);
+                                std::ranges::replace(scope, '[', '.');
+                                std::erase(scope, ']');
+                                graph_.setAttr(op, "sv.tracePath", scope + path.substr(leaf));
+                            }
                         }
                     }
                 }
@@ -25995,6 +26031,11 @@ private:
             if (!node.systemName.empty())
             {
                 graph_.setAttr(op, "name", node.systemName);
+            }
+            if (!node.hierScope.empty() &&
+                ::wolvrix::lib::dialect::grh::operationMayUseHierScope(graph_, op))
+            {
+                graph_.setAttr(op, ::wolvrix::lib::dialect::grh::kHierScope, node.hierScope);
             }
             if (node.hasSideEffects)
             {

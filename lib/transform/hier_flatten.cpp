@@ -283,6 +283,7 @@ namespace wolvrix::lib::transform
             std::string moduleName;
             std::string instanceName;
             std::string tracePath;
+            std::string hierPath;
             std::vector<wolvrix::lib::core::SemanticId> semantics;
             std::vector<std::string> semanticPortNames;
             std::vector<wolvrix::lib::core::SemanticId> semanticPortNodes;
@@ -326,6 +327,7 @@ namespace wolvrix::lib::transform
                 std::size_t nodeBase;
                 std::vector<OperationRun> runs;
                 std::string prefix;
+                std::string hierScope;
                 SymbolRenameMap opRename;
                 std::string provenanceInstance;
                 core::detail::FirrtlProvenance externalProvenance;
@@ -494,6 +496,8 @@ namespace wolvrix::lib::transform
                                wolvrix::lib::core::ValueIdHash> inputTypeViews;
             std::unordered_map<const wolvrix::lib::core::Graph *,
                                std::unordered_set<uint32_t>> neededOpSymbols;
+            std::unordered_map<const wolvrix::lib::core::Graph *,
+                               slang::flat_hash_set<uint32_t, std::hash<uint32_t>>> hierScopeOps;
             // A source definition has identical provenance in every instance.
             // Contexts live only for this flatten operation and share imports
             // between cloned values and operations.
@@ -508,6 +512,7 @@ namespace wolvrix::lib::transform
             std::vector<std::string> debugPorts;
             std::vector<std::string> debugInstances;
             std::string debugPrefix;
+            std::string hierScopePrefix;
             bool waveform = false;
             core::detail::FirrtlProvenance externalProvenance;
             ExternalInstanceBindings externalInstances;
@@ -1170,6 +1175,9 @@ namespace wolvrix::lib::transform
             component = uniqueInstanceComponent(state, prefix, component);
             const std::string childPrefix = makeHierName(prefix, component);
             const std::string semanticComponent = baseName + component.substr(normalizedBase.size());
+            const auto parentHierScopeLength = state.hierScopePrefix.size();
+            if (parentHierScopeLength) state.hierScopePrefix.push_back('.');
+            state.hierScopePrefix.append(!info.hierPath.empty() ? info.hierPath : semanticComponent);
             const auto parentLength = state.debugPrefix.size();
             if (state.waveform)
             {
@@ -1520,6 +1528,7 @@ namespace wolvrix::lib::transform
             state.externalProvenance = std::move(previousExternal);
             state.nodeInstancePath.pop_back();
             state.debugPrefix.resize(parentLength);
+            state.hierScopePrefix.resize(parentHierScopeLength);
             return success;
         }
 
@@ -1529,6 +1538,7 @@ namespace wolvrix::lib::transform
             info.moduleName = getAttrString(op, "moduleName").value_or(std::string());
             info.instanceName = getAttrString(op, "instanceName").value_or(std::string());
             info.tracePath = getAttrString(op, "sv.tracePath").value_or(std::string());
+            info.hierPath = getAttrString(op, "sv.hierPath").value_or(std::string());
             if (const auto line = op.attr("firrtl.line"))
                 if (const auto value = std::get_if<int64_t>(&*line)) info.firrtlLine = *value;
             info.operands.assign(op.operands().begin(), op.operands().end());
@@ -1558,6 +1568,7 @@ namespace wolvrix::lib::transform
             info.moduleName = getAttrStringBorrowed(attrs, "moduleName").value_or(std::string_view());
             info.instanceName = getAttrStringBorrowed(attrs, "instanceName").value_or(std::string_view());
             info.tracePath = getAttrStringBorrowed(attrs, "sv.tracePath").value_or(std::string_view());
+            info.hierPath = getAttrStringBorrowed(attrs, "sv.hierPath").value_or(std::string_view());
             for (const auto attr : attrs)
                 if (attr.key() == "firrtl.line")
                     if (const auto value = attr.value().get<int64_t>()) info.firrtlLine = *value;
@@ -1893,12 +1904,30 @@ namespace wolvrix::lib::transform
                     state.metrics.semanticNameBytesCopied += target.semanticTree()->nameBytes() - nameBytesBefore;
                 }
             }
+            const auto &hierScopeOps = [&]() -> const slang::flat_hash_set<uint32_t, std::hash<uint32_t>> & {
+                auto [it, inserted] = state.hierScopeOps.try_emplace(&source);
+                if (inserted)
+                {
+                    for (const auto opId : source.operations())
+                    {
+                        const auto kind = source.opKind(opId);
+                        if ((kind == ::wolvrix::lib::dialect::grh::op::systemTask ||
+                             kind == ::wolvrix::lib::dialect::grh::op::systemFunction) &&
+                            ::wolvrix::lib::dialect::grh::operationMayUseHierScope(source, opId))
+                        {
+                            it->second.insert(opId.index);
+                        }
+                    }
+                }
+                return it->second;
+            }();
             const auto plannedInstance = valueMap.plannedInstance;
             const auto enterEvent = state.plan.consume(GlobalInlinePlan::EventKind::EnterValues, plannedInstance);
             if (state.plan.enabled)
             {
                 auto &instance = state.plan.instances[plannedInstance];
                 instance.prefix = prefix;
+                if (!hierScopeOps.empty()) instance.hierScope = state.hierScopePrefix;
                 instance.provenanceInstance = provenanceInstance;
                 if (!source.metadata("firrtl.sourceUnit")) instance.externalProvenance = state.externalProvenance;
             }
@@ -2437,6 +2466,13 @@ namespace wolvrix::lib::transform
                         if (!bulk || isOpSymbolReferenceAttr(attr.key()))
                             rewriteAttr(newOp, attr.key(), attr.value());
                     }
+                    if (!state.hierScopePrefix.empty() && hierScopeOps.contains(opId.index))
+                    {
+                        const auto existing = getAttrStringBorrowed(sourceAttrs, dialect::grh::kHierScope);
+                        target.setAttr(newOp, dialect::grh::kHierScope,
+                                       dialect::grh::composeHierScope(state.hierScopePrefix,
+                                                                      existing.value_or(std::string_view{})));
+                    }
                     if (!provenanceInstance.empty()) {
                         core::detail::setFirrtlInstance(target, newOp, source.symbol(), provenanceInstance);
                         if (sourceAttrs.find(core::detail::firrtlProvenanceKey))
@@ -2569,10 +2605,22 @@ namespace wolvrix::lib::transform
             for (const auto &block : state.plan.operands)
             {
                 auto &instance = state.plan.instances[block.instance];
+                const auto scopeIt = state.hierScopeOps.find(block.source);
+                const auto *scopeOps =
+                    (scopeIt == state.hierScopeOps.end() || scopeIt->second.empty()) ? nullptr : &scopeIt->second;
+                const bool applyScope = scopeOps && !instance.hierScope.empty();
                 for (std::size_t i = 0; i < block.operations.size(); ++i)
                 {
                     const auto sourceOp = block.sourceOps[i];
                     const auto targetOp = block.operations[i];
+                    if (applyScope && scopeOps->contains(sourceOp.index))
+                    {
+                        const auto existing = getAttrStringBorrowed(block.source->opAttrRange(sourceOp),
+                                                                    dialect::grh::kHierScope);
+                        target.setAttr(targetOp, dialect::grh::kHierScope,
+                                       dialect::grh::composeHierScope(instance.hierScope,
+                                                                      existing.value_or(std::string_view{})));
+                    }
                     if (!instance.provenanceInstance.empty()) {
                         core::detail::setFirrtlInstance(target, targetOp, block.source->symbol(),
                                                        instance.provenanceInstance);

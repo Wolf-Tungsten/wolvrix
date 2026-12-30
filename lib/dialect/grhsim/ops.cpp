@@ -139,6 +139,8 @@ namespace {
             (ir::readAttribute<std::string>(graph, op, "name") != "write" ||
              ir::readAttribute<std::string>(graph, op, "firrtl.effectKind") != "printf"))
             return "Literal task format requires a FIRRTL printf write";
+        if (const auto scope = ir::readAttribute<std::string>(graph, op, kHierScope); scope && scope->empty())
+            return "Task hierScope is empty";
         return {};
     }
 
@@ -160,6 +162,8 @@ namespace {
                 ir::readAttribute<std::string>(graph, op, "sampleScope").value_or("").empty())
                 return "Non-pure function requires sample identity and scope";
         }
+        if (const auto scope = ir::readAttribute<std::string>(graph, op, kHierScope); scope && scope->empty())
+            return "System function hierScope is empty";
         return {};
     }
 
@@ -246,9 +250,11 @@ namespace {
     constexpr AttrSchema writeAttrs[]{{"regSymbol", index<std::string>, true}, {"writerOrder", index<int64_t>, true}};
     constexpr AttrSchema latchAttrs[]{{"latchSymbol", index<std::string>, true}, {"writerOrder", index<int64_t>, true}};
     constexpr AttrSchema taskAttrs[]{{"name", index<std::string>, true}, {"procKind", index<std::string>, true},
-        {"hasTiming", index<bool>, true}, {"eventDriven", index<bool>, true}, {kLiteralFormat, index<std::string>}};
+        {"hasTiming", index<bool>, true}, {"eventDriven", index<bool>, true},
+        {kLiteralFormat, index<std::string>}, {kHierScope, index<std::string>}};
     constexpr AttrSchema functionAttrs[]{{"name", index<std::string>, true}, {"effect", index<std::string>, true},
-        {"sampleId", index<std::string>}, {"sampleScope", index<std::string>}, {"hasSideEffects", index<bool>}};
+        {"sampleId", index<std::string>}, {"sampleScope", index<std::string>},
+        {"hasSideEffects", index<bool>}, {kHierScope, index<std::string>}};
     constexpr AttrSchema dpiAttrs[]{{"targetImportSymbol", index<std::string>, true}, {"procKind", index<std::string>, true},
         {"hasTiming", index<bool>, true}, {"eventDriven", index<bool>, true}};
 

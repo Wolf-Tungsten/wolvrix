@@ -1,5 +1,7 @@
 #include "firrtl_emit_fixture.hpp"
 #include "dialect/grh/ops.hpp"
+#include "dialect/grhsim/ops.hpp"
+#include "transform/hier_flatten.hpp"
 
 #include <set>
 
@@ -432,6 +434,87 @@ int main(){GrhSIM_top m;m.init();m.clk=0;m.en=0;m.data=9;m.eval();m.clk=1;m.eval
     std::ofstream(path / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; status=0; ./driver > actual.out 2> actual.err || status=$$?; test $$status -eq " << code
         << "; test ! -s actual.out; cmp expected.err actual.err\n";
 }
+void hierarchicalModuleName(const std::filesystem::path& output) {
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl,
+                               std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/hier_module_name.fir",
+                               "fixture"});
+    request.firrtl.nodeAnnotations = false;
+    request.firrtl.enabledLayers = {"Verification.Assert", "Diag"};
+    auto result = ingest::readSources(request);
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    run(*result.design, std::make_unique<tx::HierFlattenPass>());
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+    auto restored = roundTrip(*result.design);
+    valid(restored);
+
+    const std::string leafFmt = "LEAF@%m lit={{HierarchicalModuleName}} bs=\\%m d=%0d x=%0h\n";
+    const auto& graph = *restored.findGraph("top");
+    std::map<std::string, std::set<std::string>> scopes;
+    for (const auto op : graph.operations()) {
+        if (graph.opKind(op) != ::wolvrix::lib::dialect::grh::op::systemTask) continue;
+        const auto args = graph.opOperands(op);
+        const auto fmtVal = graph.valueType(args[1]) == ::wolvrix::lib::core::ValueType::String ? args[1] : args[2];
+        const auto fmt = std::get<std::string>(*graph.getOperation(graph.valueDef(fmtVal)).attr("constValue"));
+        const auto scopeAttr = graph.getOperation(op).attr(::wolvrix::lib::dialect::grh::kHierScope);
+        scopes[fmt].insert(scopeAttr ? std::get<std::string>(*scopeAttr) : "");
+    }
+    const std::set<std::string> leaves{"m0.u0", "m0.u1", "m1.u0", "m1.u1"}, mids{"m0", "m1"}, mons{"m0.mon", "m1.mon"};
+    require(scopes == (std::map<std::string, std::set<std::string>>{
+                {"PLAIN=%d\n", {""}}, {"TOP@%m\n", {""}}, {"TOP_DIAG@%m\n", {""}},
+                {leafFmt, leaves}, {"LAYER@%m v=%d\n", leaves}, {"FATAL@%m code=%d", leaves},
+                {"MID@%m\n", mids}, {"MON@%m\n", mons}}),
+            "flattened hierScope map mismatch");
+
+    const auto dir = output / "hier-module-name";
+    generate(restored, dir, R"CPP(#include "model/grhsim_top.hpp"
+#include <iostream>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+static std::set<std::string> runOnce(const char* scope) {
+    std::ostringstream err; auto* old = std::cerr.rdbuf(err.rdbuf());
+    GrhSIM_top::RuntimeOptions opt; if (scope) opt.instancePath = scope;
+    auto m = scope ? std::make_unique<GrhSIM_top>(opt) : std::make_unique<GrhSIM_top>();
+    m->init(); m->clk = 0; m->en = 1; m->fail = 0; m->data = 42; m->eval(); m->clk = 1; m->eval(); m->eval();
+    std::cerr.rdbuf(old);
+    std::set<std::string> lines; std::istringstream in(err.str());
+    for (std::string line; std::getline(in, line);) lines.insert(line);
+    return lines;
+}
+int main(int argc, char**) {
+    if (argc > 1) { GrhSIM_top m; m.init(); m.clk = 0; m.en = 0; m.fail = 1; m.data = 42; m.eval(); m.clk = 1; m.eval(); return 99; }
+    for (const char* root : {static_cast<const char*>(nullptr), "tb.dut"}) {
+        const std::string p = root ? root : "top";
+        std::set<std::string> expected{"TOP@" + p, "TOP_DIAG@" + p, "PLAIN=42", "MID@" + p + ".m0", "MID@" + p + ".m1", "MON@" + p + ".m0.mon", "MON@" + p + ".m1.mon"};
+        for (const std::string s : {".m0.u0", ".m0.u1", ".m1.u0", ".m1.u1"}) {
+            expected.insert("LEAF@" + p + s + " lit={{HierarchicalModuleName}} bs=\\" + p + s + " d=42 x=2a");
+            expected.insert("LAYER@" + p + s + " v=42");
+        }
+        if (runOnce(root) != expected) throw std::runtime_error("HierarchicalModuleName mismatch for " + p);
+    }
+}
+)CPP");
+    std::ofstream(dir / "expected.err") << "[fatal] FATAL@top.m1.u1 code=42\n";
+    std::ofstream(dir / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; ./driver; status=0; ./driver fail > actual.out 2> actual.err || status=$$?; test $$status -eq 1; test ! -s actual.out; cmp expected.err actual.err\n";
+
+    std::set<uint32_t> leafFormats;
+    std::size_t leafCount = 0;
+    const auto& simplified = *restored.findGraph("top");
+    for (const auto op : simplified.operations()) {
+        if (simplified.opKind(op) != ::wolvrix::lib::dialect::grhsim::op::systemTask) continue;
+        const auto args = simplified.opOperands(op);
+        if (args.size() < 3) continue;
+        const auto def = simplified.valueDef(args[2]);
+        const auto attr = def.valid() ? simplified.getOperation(def).attr("constValue") : std::nullopt;
+        if (attr && std::get<std::string>(*attr) == leafFmt) { leafFormats.insert(args[2].index); ++leafCount; }
+    }
+    require(leafCount == 4 && leafFormats.size() == 1, "identical %m format strings were not shared by CSE");
+}
+
 void test() {
     const auto output = artifact("firrtl-effects");
     ordered(output);
@@ -439,6 +522,7 @@ void test() {
     annotations();
     nodePruning();
     probes(output); layers(output);
+    hierarchicalModuleName(output);
     terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
     terminal(output, "stop-negative", "stop(clk, en, -1)", 255, "");
     terminal(output, "assert", "assert(clk, UInt<1>(0), en, \"bad=%d\", data)", 1, "[fatal] bad=9\n");
@@ -449,7 +533,11 @@ void test() {
     error("effect-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%d\")\n", "argument count");
     error("effect-unknown-intrinsic", "    intrinsic(unknown_effect)\n", "unsupported effect intrinsic");
     error("effect-unknown-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"%q\", UInt<1>(0))\n", "unsupported FIRRTL format");
+    error("effect-raw-percent-m", "    input c : Clock\n    printf(c, UInt<1>(1), \"%m\")\n", "unsupported FIRRTL format");
+    error("effect-width-percent-c", "    input c : Clock\n    printf(c, UInt<1>(1), \"%0c\", UInt<8>(65))\n", "unsupported FIRRTL format");
     error("effect-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{SimulationTime}}\")\n", "special format substitution");
+    error("effect-unknown-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{Unknown}}\")\n", "special format substitution");
+    error("effect-unclosed-special-format", "    input c : Clock\n    printf(c, UInt<1>(1), \"{{HierarchicalModuleName\")\n", "special format substitution");
     error("effect-force", "    input a : UInt<1>\n    wire p : RWProbe<UInt<1>>\n    define p = rwprobe(a)\n    force_initial(p, UInt<1>(0))\n", "not supported yet");
     error("external-binding", "    inst impl of External\n", "unknown module");
     const auto externalPath = artifact("firrtl-fixtures") / "effect-external.fir";
@@ -459,7 +547,7 @@ void test() {
             "missing external implementation did not produce a binding request");
     require(external.modules.size() == 2 && external.modules.front().external && external.modules.front().implementationName == "Impl",
             "external signature was lost with the binding diagnostic");
-    std::ofstream(output / "run.mk") << ".PHONY: run ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nordered probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nstop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run ordered probes layers hier-module-name stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered probes layers hier-module-name stop stop-negative assert assume intrinsic intrinsic-args\nordered probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nhier-module-name stop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

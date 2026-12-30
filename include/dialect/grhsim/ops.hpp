@@ -4,6 +4,7 @@
 #include "core/attributes.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
+#include "dialect/grh/ops.hpp"
 #include "dialect/grh/system_function.hpp"
 
 namespace wolvrix::lib::dialect::grhsim {
@@ -35,6 +36,7 @@ inline constexpr bool isWordOperation(core::OperationKind kind) noexcept
 inline constexpr std::string_view packedFields = "grhsim.packedFields";
 
 inline constexpr std::string_view kLiteralFormat = "grhsim.literalFormat";
+inline constexpr std::string_view kHierScope = grh::kHierScope;
 
 bool isWriter(core::OperationKind kind) noexcept;
 std::optional<std::size_t> writerDataOperandIndex(core::OperationKind kind, std::size_t operandCount) noexcept;

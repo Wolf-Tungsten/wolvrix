@@ -1232,6 +1232,15 @@ public:
     // The name and hasSideEffects attributes describe the call.
     SystemFunctionDefination()
         : OpDefination(systemFunction, "grh.systemFunction", "grh") {}
+
+    std::string verify(const Graph& graph, OperationId op) const override
+    {
+        if (const auto attr = graph.opAttrRange(op).find(kHierScope)) {
+            const auto scope = attr->value().get<std::string>();
+            if (!scope || scope->empty()) return "grh.systemFunction hierScope must be a non-empty string";
+        }
+        return {};
+    }
 };
 
 class SystemTaskDefination final : public OpDefination {
@@ -1243,7 +1252,14 @@ public:
     SystemTaskDefination()
         : OpDefination(systemTask, "grh.systemTask", "grh") {}
 
-    std::string verify(const Graph& graph, OperationId op) const override { return verifyExemptEvent(graph, op); }
+    std::string verify(const Graph& graph, OperationId op) const override
+    {
+        if (const auto attr = graph.opAttrRange(op).find(kHierScope)) {
+            const auto scope = attr->value().get<std::string>();
+            if (!scope || scope->empty()) return "grh.systemTask hierScope must be a non-empty string";
+        }
+        return verifyExemptEvent(graph, op);
+    }
 };
 
 class DpicImportDefination final : public OpDefination {
@@ -1468,6 +1484,7 @@ struct GrhOpRegistration {
             "hasReturn",
             "hasSideEffects",
             "hasTiming",
+            "hierScope",
             "inArgName",
             "initSpecCounts",
             "initSpecFiles",
@@ -1521,6 +1538,88 @@ namespace wolvrix::lib::dialect::grh {
 std::string verifyCombArrayUpdate(const Graph& graph, OperationId operation)
 {
     return op::CombArrayUpdateDefination::verifyLayout(graph, operation);
+}
+
+bool formatUsesHierScope(std::string_view format) noexcept
+{
+    while (!format.empty()) {
+        const auto percent = format.find('%');
+        if (percent == std::string_view::npos) return false;
+        format.remove_prefix(percent + 1);
+        while (!format.empty() && (format.front() == '-' || format.front() == '0'))
+            format.remove_prefix(1);
+        while (!format.empty() && format.front() >= '0' && format.front() <= '9')
+            format.remove_prefix(1);
+        if (format.starts_with('.')) {
+            format.remove_prefix(1);
+            while (!format.empty() && format.front() >= '0' && format.front() <= '9')
+                format.remove_prefix(1);
+        }
+        while (!format.empty() && (format.front() == 'l' || format.front() == 'L' || format.front() == 'z'))
+            format.remove_prefix(1);
+        if (format.empty()) return false;
+        const char conv = format.front();
+        format.remove_prefix(1);
+        if (conv == 'm' || conv == 'M') return true;
+    }
+    return false;
+}
+
+bool operationMayUseHierScope(const core::Graph& graph, core::OperationId operation)
+{
+    const auto kind = graph.opKind(operation);
+    if (kind != op::systemTask && kind != op::systemFunction) return false;
+    const auto nameAttr = core::readAttribute<std::string>(graph, operation, "name");
+    if (!nameAttr || nameAttr->empty()) return false;
+    std::string_view name = *nameAttr;
+    if (name.starts_with('$')) name.remove_prefix(1);
+
+    const auto operands = graph.opOperands(operation);
+    std::size_t formatIndex = 0;
+    std::size_t argEnd = operands.size();
+    if (kind == op::systemFunction) {
+        if (name != "sformatf" && name != "psprintf") return false;
+        formatIndex = 0;
+    } else {
+        const auto edges = graph.opAttrRange(operation).find("eventEdge");
+        const std::size_t eventCount = edges && edges->value().get<core::StringListView>()
+            ? edges->value().get<core::StringListView>()->size() : 0;
+        if (operands.size() <= 1 + eventCount) return false;
+        argEnd = operands.size() - eventCount;
+        if (name == "display" || name == "write" || name == "strobe" || name == "monitor" ||
+            name == "info" || name == "warning" || name == "error" || name == "firrtl_printf") {
+            formatIndex = 1;
+        } else if (name == "fwrite" || name == "fdisplay" || name == "fstrobe" || name == "fmonitor") {
+            formatIndex = 2;
+        } else if (name == "fatal" || name == "finish" || name == "stop") {
+            formatIndex = graph.valueType(operands[1]) == core::ValueType::Logic ? 2 : 1;
+        } else {
+            return false;
+        }
+    }
+    if (formatIndex >= argEnd) return false;
+    const auto fmtValue = operands[formatIndex];
+    if (graph.valueType(fmtValue) != core::ValueType::String) return false;
+    const auto def = graph.valueDef(fmtValue);
+    if (def && graph.opKind(def) == op::constant && graph.opOperands(def).empty()) {
+        if (const auto attr = graph.opAttrRange(def).find("constValue")) {
+            if (const auto text = attr->value().get<std::string>())
+                return formatUsesHierScope(*text);
+        }
+    }
+    return true;
+}
+
+std::string composeHierScope(std::string_view parentScope, std::string_view childScope)
+{
+    if (parentScope.empty()) return std::string(childScope);
+    if (childScope.empty()) return std::string(parentScope);
+    std::string out;
+    out.reserve(parentScope.size() + 1 + childScope.size());
+    out.append(parentScope);
+    out.push_back('.');
+    out.append(childScope);
+    return out;
 }
 
 } // namespace wolvrix::lib::dialect::grh

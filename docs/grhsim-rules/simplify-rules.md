@@ -126,7 +126,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | 寄存器写、系统任务或 DPI 调用有非空 `eventEdge`。项数小于操作数总数，尾部逐项对应无形状一位 Logic 触发值，符号性、域均不限，边沿为 `posedge`、`negedge` 或 `both` | 以 `(ValueId.index, ValueId.generation, edge)` 排序去重。每对在图内共享无符号二态一位 `edgeDetect(signal)`，单项直接作为 `fire`，多项按排序左折 `bitOr(累积脉冲,当前脉冲)`，以这两个脉冲的有序 `index` 为键复用已有前缀。每轮采样，`sampleScope="event-round"`、`historyUpdate="unconditional"`，对应 F54 §§2.1–2.3 |
   | `registerWritePort`、`registerWriteMaskPort`、`registerWriteArrayPort`、`registerWriteArrayMaskPort`、`registerFillPort` 须有事件、无结果。非空 `regSymbol` 解析到寄存器声明，`writerOrder` 非负且每状态唯一，`enable` 为一位无形状 Logic | 尾部事件值换成首位 `fire`，随后为 `enable, indices…, data[, mask]`，保留符号及写序。整写、填充写原事件尾部前恰为使能和数据，整值掩码写另有掩码。数据与声明同种类同域，掩码为同域 Logic。整写的数据及掩码取总位宽。索引写的数据及掩码取总宽逐轴除以所索引的轴长，索引为 1 至秩个 Logic 值并按 S-03 平面化。填充写要求数组，GRH 输入数据为叶宽，GRHSIM 校验另接受总宽 |
   | `latchWritePort` 的 `eventEdge` 缺省或为空，无结果。非空 `latchSymbol` 解析到无形状锁存器声明，`writerOrder` 非负且每状态唯一 | 保留三个操作数 `enable,data,mask` 及符号、写序，以一位无形状 Logic `enable` 为电平条件。数据与声明同种类、同宽、同域，掩码为同宽同域 Logic |
-  | `systemTask`、`dpicCall` 的首操作数是无形状 Logic 调用条件。提供的 `procKind` 须为非空字符串，`hasTiming` 须为布尔值。任务 `name` 非空、无结果，`grhsim.literalFormat` 只用于 `name="write"` 且 `firrtl.effectKind="printf"`。DPI 使用 S-03 的签名 | 去事件尾部，操作数改为 `fire, condition, arguments…`，保留 DPI 结果 ID。条件宽于一位时逐调用生成无符号、同域的 `reduceOr(condition)`，一位直接用。无事件（属性缺省或为空）时共享零操作数、二态一位的 `1'h1` 门。`eventDriven` 表示有无事件，缺省 `procKind` 分别为 `always`／`always_comb`，缺省 `hasTiming=eventDriven` |
+  | `systemTask`、`dpicCall` 的首操作数是无形状 Logic 调用条件。提供的 `procKind` 须为非空字符串，`hasTiming` 须为布尔值。任务 `name` 非空、无结果，`grhsim.literalFormat` 只用于 `name="write"` 且 `firrtl.effectKind="printf"`，提供的 `hierScope` 须为非空字符串。DPI 使用 S-03 的签名 | 去事件尾部，操作数改为 `fire, condition, arguments…`，保留 DPI 结果 ID。条件宽于一位时逐调用生成无符号、同域的 `reduceOr(condition)`，一位直接用。无事件（属性缺省或为空）时共享零操作数、二态一位的 `1'h1` 门。`eventDriven` 表示有无事件，缺省 `procKind` 分别为 `always`／`always_comb`，缺省 `hasTiming=eventDriven` |
 
   检测器的 `prevInit` 在换方言前求值，按触发值符号性编码成带宽度的一位十六进制字面量。
 
@@ -164,7 +164,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 ### S-04 显式标记系统函数的副作用
 
 - **做什么**　将 `grh.systemFunction` 转成 `grhsim.systemFunction`，保留操作数和结果，用固定分类记录副作用和采样身份。
-- **何时适用**　非空名称、恰一结果、无事件。已有 `hasSideEffects` 须为布尔值，已有 `sampleId`、`sampleScope` 须为字符串，非纯函数还须非空。与写口、任务一样，换方言时移除原触发注记。
+- **何时适用**　非空名称、恰一结果、无事件。已有 `hasSideEffects` 须为布尔值，已有 `sampleId`、`sampleScope` 须为字符串，非纯函数还须非空；提供的 `hierScope` 须为非空字符串。与写口、任务一样，换方言时移除原触发注记。
 - **变体**
 
   | 适用条件 | 结果 |

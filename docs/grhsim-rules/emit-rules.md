@@ -452,7 +452,7 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | `clog2(x)` | 非零工作值先减 1，再右移至零并计次 |
-  | `sformatf(fmt, ...)`、`psprintf(fmt, ...)` | 纯函数。`Runtime::sformat` 复用系统任务的 `format`，将结果写入字符串并发布。`%m` 使用 `RuntimeOptions.instancePath` 指定的 DUT 根路径，缺省使用模型顶层名 |
+  | `sformatf(fmt, ...)`、`psprintf(fmt, ...)` | 纯函数。`Runtime::sformat` 复用系统任务的 `format`，将结果写入字符串并发布。`%m`/`%M` 使用 `RuntimeOptions.instancePath` 指定的 DUT 根路径（缺省使用模型顶层名）；存在非空 `hierScope` 时追加 `.hierScope` |
   | `countones/onehot/onehot0(x)` | 循环 `bits &= bits - 1` 到零，分别给计数、`count == 1`、`count <= 1` |
   | `isunknown/bits/signed/unsigned(x)` | 分别给二态零、输入宽度、原输入位模式（后两种） |
   | `time/realtime()`、`random/urandom()` | 前两种读取求值计数，`realtime` 转为 `double`；后两种使用运行时随机数 |
@@ -482,7 +482,7 @@ resumed.eval();
   | `event-two-layer` 的 String 常量参数 | 短列表把只读视图直接交给 `arg`。参数表用守卫内的 `static constexpr` 视图和 `loadStringArgument<std::string_view>`。同一参数重复出现时复用视图基址 |
   | `strobe/fstrobe`、`monitor/fmonitor` | 通过调用守卫时注册捕获 `this` 的回调。前两种追加到本次求值队列，后两种安装或替换持续监视回调。回调才从 Output 作用域读值；`beginEval` 清队列并增计数，收敛后 `endEval` 先监视再按入队顺序执行 strobe |
   | 已安装监视器 | 以各实参的十六进制渲染或字符串、Real 的 64 位位模式的十进制文本，构造逐项带长度的快照。已启用且待首次刷新或快照变化时显示。无论启用状态均保存快照并清待刷新位。更换回调或 `monitoron` 标为待刷新，`monitoroff` 禁用，`monitoron` 启用。重置恢复启用状态并清回调、快照、队列和待刷新位 |
-  | 格式与普通输出 | 首参数为 String 才用作格式（文件输出先取描述符，见 E-04）。`%%` 输出百分号，`%m` 输出作用域，缺参数时保留格式标记。余参用默认格式，已有文本时在非 String 余参前加空格。`write/fwrite` 保持原文，其他显示追加换行 |
+  | 格式与普通输出 | 首参数为 String 才用作格式（文件输出先取描述符，见 E-04）。`%%` 输出百分号，`%m`/`%M` 输出作用域（根路径，存在非空 `hierScope` 时追加 `.hierScope`），缺参数时保留格式标记。余参用默认格式，已有文本时在非 String 余参前加空格。`write/fwrite` 保持原文，其他显示追加换行 |
   | `name=write` 且 `firrtl.effectKind=printf` | FIRRTL `printf` 写入标准错误，不自动换行。普通 SV `$write` 和 FIRRTL `cover` 的命中消息仍写入标准输出。 |
   | 格式字段 | `-` 左对齐、`0` 右对齐补零，精度由小数点后数字指定。`%b/%o/%h/%x` 为 Bits 选进制，`%c` 取低字节，`%s` 由高到低输出有效字节，其余走十进制。只有有符号十进制允许负号，`%u/%t` 用无符号值。Real 的 `e/f` 用科学／定点格式 |
   | 日志和终止 | 日志加任务名前缀。`info` 发标准输出，`warning/error/fatal` 发标准错误。`fatal/finish/stop` 以 Bits 首参为退出码，缺省 `fatal` 失败、其余成功。有非空终止消息才输出，然后关闭文件、刷新标准流并退出 |

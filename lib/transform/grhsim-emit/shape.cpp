@@ -1820,6 +1820,15 @@ partition::CommitKind resolveCommitKind(const ActivityPlan& activity, const Stat
                                 : partition::CommitKind::LocalInPlace;
 }
 
+// A scalar register can be driven by a value stored as a flat array.
+// Keep the original storage for stateDiffers, packing only the actual store.
+std::string scalarWriteValue(const std::string& value, const LogicalType& storage,
+                             const LogicalType& destination) {
+    if (storage.shape.empty() || !destination.shape.empty()) return value;
+    return "grh_runtime::packState<" + privateType(destination) + ", " + number(destination.width) +
+           ", " + number(storage.leafWidth()) + ">(" + value + ")";
+}
+
 } // namespace
 
 std::string Lowering::lowerSparseStage(OperationId op, std::string_view nextExpr, std::string_view addedVar,
@@ -1830,9 +1839,12 @@ std::string Lowering::lowerSparseStage(OperationId op, std::string_view nextExpr
     (void)resolveCommitKind(activity_, state, /*nba=*/false, /*isSparseNba=*/true);
     const bool masked = partition::shape_detail::needsWriteMask(graph_, op, state.type, false);
     const std::size_t dataSlot = partition::shape_detail::dataOperand(graph_, op);
-    const auto data = value(args[dataSlot]);
+    const auto scalar = [&](ValueId id) {
+        return scalarWriteValue(value(id), storageType(graph_, id, elements_), state.type);
+    };
+    const auto data = scalar(args[dataSlot]);
     const auto leaf = leafType(state.type);
-    const auto maskValue = masked ? value(args.back()) : std::string{};
+    const auto maskValue = masked ? scalar(args.back()) : std::string{};
     std::string guard;
     if (!omitFireGuard) addPredicate(guard, condition(value(args[0])), false);
     if (!simplify::constantEnable(graph_, args[1])) addPredicate(guard, condition(value(args[1])), false);
@@ -1935,9 +1947,9 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     const auto operand = [&](std::size_t slot) {
         return operands.empty() ? value(args[slot]) : operands[slot];
     };
-    const auto data = operand(dataSlot);
+    const auto rawData = operand(dataSlot);
     const auto leaf = leafType(state.type);
-    const auto maskValue = masked ? operand(args.size() - 1) : std::string{};
+    const auto rawMask = masked ? operand(args.size() - 1) : std::string{};
     const bool deferred = coalescesPublication(statePublications_, state.index);
     branchlessGuard = branchlessGuard && inPlace && !sampling_ && !sharedEnable && operands.empty() &&
         !isExportedPhase1 && canSelectWrite(op, !candidate.empty());
@@ -1954,10 +1966,12 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
     else if (!sharedEnable && !(inPlace && simplify::constantEnable(graph_, args[enable])))
         appendGuard(condition(operand(enable)));
     if (masked)
-        appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(maskValue)
-                         : "grh_runtime::any(" + maskValue + ")");
+        appendGuard(graph_.valueLogicalType(args.back()).shape.empty() ? condition(rawMask)
+                         : "grh_runtime::any(" + rawMask + ")");
     const auto dataStorage = storageType(graph_, args[dataSlot], elements_);
     const auto maskStorage = masked ? storageType(graph_, args.back(), elements_) : LogicalType{};
+    const auto data = scalarWriteValue(rawData, dataStorage, state.type);
+    const auto maskValue = scalarWriteValue(rawMask, maskStorage, state.type);
     const auto preparationWithSample = std::string(preparation) + sampleWrite(declaration);
     if (isExportedPhase1) {
         const auto* entry = activity_.transfer(state.index);
@@ -1991,8 +2005,8 @@ std::string Lowering::write(OperationId op, bool nba, std::span<const std::strin
                                 const std::string& maskOffset) {
         auto call = "grh_runtime::stateDiffers<" + number(leaf.width) + ", " + number(dataStorage.leafWidth());
         if (masked) call += ", " + number(maskStorage.leafWidth());
-        call += ">(" + destination + ", " + data + ", " + dataOffset;
-        if (masked) call += ", " + maskValue + ", " + maskOffset;
+        call += ">(" + destination + ", " + rawData + ", " + dataOffset;
+        if (masked) call += ", " + rawMask + ", " + maskOffset;
         return call + ")";
     };
     const bool branchless = candidate.empty() && !replay && (branchlessGuard || (!nba &&

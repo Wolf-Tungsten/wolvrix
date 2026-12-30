@@ -1,5 +1,6 @@
 #include "core/generation_options.hpp"
 #include "transform/hier_flatten.hpp"
+#include "core/detail/allocator.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/detail/rewrite_provenance.hpp"
 #include "dialect/grh/ops.hpp"
@@ -2891,6 +2892,10 @@ namespace wolvrix::lib::transform
             return result;
         }
 
+        std::size_t sourceOperations = 0;
+        for (const auto& [name, graph] : design().graphs())
+            if (graph) sourceOperations += graph->operations().size();
+        core::detail::collectAfterLargePhase(sourceOperations);
         const bool maintainsSemantics = std::any_of(design().graphs().begin(), design().graphs().end(),
             [](const auto& entry) { return entry.second && entry.second->semanticTree(); });
         const auto* initialTree = top->semanticTree();

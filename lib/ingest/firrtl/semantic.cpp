@@ -1,4 +1,5 @@
 #include "semantic.hpp"
+#include "core/generation_options.hpp"
 #include "../coverage.hpp"
 
 #include <algorithm>
@@ -279,8 +280,11 @@ TypePtr Semantics::merge(TypePtr left, TypePtr right, Range range) {
     else if (left->kind == TypeKind::Bundle) {
         for (std::size_t i = 0; i < left->fields.size(); ++i) result->fields[i].type = merge(left->fields[i].type, right->fields[i].type, range);
     } else {
-        result->width = newWidth(-1, range);
-        constrain(result->width, {left->width, right->width}, [](const auto& args) { return std::max(args[0], args[1]); }, range);
+        const auto bits = widths_[left->width].fixed && widths_[right->width].fixed
+            ? std::max(width(left), width(right)) : -1;
+        result->width = newWidth(bits > 0 ? bits : -1, range);
+        if (bits <= 0)
+            constrain(result->width, {left->width, right->width}, [](const auto& args) { return std::max(args[0], args[1]); }, range);
     }
     return result;
 }
@@ -311,8 +315,8 @@ void Semantics::collect(std::span<const StmtId> statements) {
         } else if (statement.kind == StmtKind::MPort) {
             collectMemoryPort(statement);
         } else if (statement.kind == StmtKind::Node) {
-            nodeDeclarations_.emplace(statement.name, id); declarationOrder.emplace_back(statement.name);
-            nodeLayers_.emplace(statement.name, activeLayer_);
+            nodeDeclarations_.emplace(statement.name, NodeSite{id, activeLayer_});
+            if (!summarizing_) declarationOrder.emplace_back(statement.name);
         } else if (statement.kind == StmtKind::Instance) {
             const auto target = source.findModule(statement.target);
             const auto& signature = source.modules()[*target];
@@ -367,13 +371,13 @@ TypePtr Semantics::expression(ExprId id) {
             const auto node = nodeDeclarations_.find(name);
             if (node == nodeDeclarations_.end()) throw Error(expr.range, "unknown FIRRTL component");
             if (!activeNodes_.insert(name).second) throw Error(expr.range, "cyclic node definition");
-            const auto& definition = body.arena.statements[node->second];
-            auto previous = activeLayer_; activeLayer_ = nodeLayers_.at(name);
+            const auto& definition = body.arena.statements[node->second.statement];
+            auto previous = activeLayer_; activeLayer_ = node->second.layer;
             auto type = expression(definition.operands[0]);
             activeLayer_ = std::move(previous);
             if (!passive(type)) throw Error(definition.range, "a node expression must have a passive type");
             const auto entry = declarations.emplace(name, Declaration{name, type, definition.range, 1, definition.operands[0]}).first;
-            entry->second.layer = nodeLayers_.at(name);
+            entry->second.layer = node->second.layer;
             activeNodes_.erase(name);
             found = &entry->second;
         }
@@ -500,7 +504,19 @@ TypePtr Semantics::expression(ExprId id) {
             }
             return a;
         };
-        result = ground(kind, -1, expr.range, constant); constrain(result->width, widths, std::move(calculate), expr.range);
+        int64_t bits = -1;
+        if (std::all_of(widths.begin(), widths.end(), [&](auto index) { return widths_[index].fixed; })) {
+            std::vector<int64_t> values;
+            values.reserve(widths.size());
+            for (const auto index : widths) values.push_back(widths_[index].value);
+            try {
+                bits = checked(calculate(values), expr.range);
+            } catch (const Error&) {
+                bits = -1;
+            }
+        }
+        result = ground(kind, bits > 0 ? bits : -1, expr.range, constant);
+        if (bits <= 0) constrain(result->width, std::move(widths), std::move(calculate), expr.range);
     } else throw Error(expr.range, "FIRRTL expression lowering is not supported yet for this construct (F06)");
     expressions[id] = result; return result;
 }
@@ -666,10 +682,12 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
                 }
             }
         } else if (statement.kind == StmtKind::Node) {
+            if (!summaryLive_.empty() && !summaryLive_[statement.operands[0]]) continue;
             auto type = expression(statement.operands[0]);
             if (!passive(type)) throw Error(statement.range, "a node expression must have a passive type");
-            declarations.try_emplace(std::string(statement.name), Declaration{std::string(statement.name), type, statement.range, 1, statement.operands[0]});
-            declarations.at(std::string(statement.name)).layer = activeLayer_;
+            const auto entry = declarations.try_emplace(std::string(statement.name),
+                Declaration{std::string(statement.name), type, statement.range, 1, statement.operands[0]}).first;
+            entry->second.layer = activeLayer_;
         } else if (statement.kind == StmtKind::MPort) {
             const auto& entry = memoryPorts.at(std::string(statement.name));
             auto& port = memories.at(entry.first).ports[entry.second]; port.guard = guard;
@@ -942,14 +960,55 @@ void Semantics::prepare() {
 void Semantics::analyze(bool allowUnknownWidths) {
     prepare();
     statements(body.statements, 1); solve(allowUnknownWidths); normalizeGuards();
-    for (const auto& [name, declaration] : declarations) for (const auto& leaf : leavesCached(declaration.type, declaration.flow))
-        if (!allowUnknownWidths || width(leaf.type) >= 0) total(leaf);
+    for (const auto& [name, declaration] : declarations) {
+        if (integerKind(declaration.type->kind)) continue;
+        for (const auto& leaf : leavesCached(declaration.type, declaration.flow))
+            if (!allowUnknownWidths || width(leaf.type) >= 0) total(leaf);
+    }
     analyzed_ = true;
+}
+
+std::vector<bool> Semantics::reachableExpressions(std::span<const std::string_view> roots) const {
+    const auto& arena = body.arena;
+    std::vector<bool> live(arena.expressions.size());
+    std::vector<ExprId> pending;
+    const auto enqueue = [&](ExprId id) {
+        if (!live[id]) {
+            live[id] = true;
+            pending.push_back(id);
+        }
+    };
+    const auto follow = [&](std::string_view name) {
+        const auto found = nodeDeclarations_.find(name);
+        if (found != nodeDeclarations_.end()) enqueue(arena.statements[found->second.statement].operands.front());
+    };
+    const auto containsMux = [&](auto&& self, ExprId id) -> bool {
+        const auto& expr = arena.expressions[id];
+        if (expr.kind == ExprKind::Mux) return true;
+        for (const auto child : expr.operands) if (self(self, child)) return true;
+        return false;
+    };
+    for (const auto id : activeStatements) {
+        const auto& statement = arena.statements[id];
+        if (statement.kind == StmtKind::Node &&
+            (!summarizing_ || !containsMux(containsMux, statement.operands.front()))) continue;
+        for (const auto operand : statement.operands) enqueue(operand);
+    }
+    for (const auto name : roots) follow(name);
+    while (!pending.empty()) {
+        const auto& expression = arena.expressions[pending.back()];
+        pending.pop_back();
+        if (expression.kind == ExprKind::Reference) follow(expression.name);
+        for (const auto operand : expression.operands) enqueue(operand);
+    }
+    return live;
 }
 
 InterfaceSummary Semantics::interfaceSummary() {
     summarizing_ = true;
     prepare();
+    if (core::generationFlag("ingest-prune-nodes") && !nodeDeclarations_.empty())
+        summaryLive_ = reachableExpressions({});
     // Only a non-literal register initialization can require a driver/guard
     // constant proof. Build those temporary records once for such modules,
     // then retain the proof bit rather than the connections or guard DAG.
@@ -1009,6 +1068,7 @@ InterfaceSummary Semantics::interfaceSummary() {
     // Match analyze(true)'s declaration/leaf order, including known arrays
     // when another local width is still unknown.
     for (const auto& [name, declaration] : declarations) {
+        if (integerKind(declaration.type->kind)) continue;
         for (const auto& leaf : leavesCached(declaration.type, declaration.flow)) {
             if (leaf.shape.empty() || std::find(leaf.shape.begin(), leaf.shape.end(), 0) != leaf.shape.end()) continue;
             int64_t maximum = kMaximumWidth;
@@ -1056,35 +1116,30 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
 
 std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<const Source> source,
                                                               std::size_t module,
-                                                              const FirrtlOptions& options) {
-    const auto parsed = parseSharedModule(std::move(source), module);
-    if (!parsed.success()) throw std::invalid_argument("cannot summarize an unparsed FIRRTL module");
-    auto& implementation = Access::get(*parsed.source);
-    std::shared_ptr<ParsedModuleCache> cached;
-    {
-        std::lock_guard lock(implementation.parsedModulesMutex);
-        cached = implementation.parsedModules.at(module);
-        if (!cached) {
-            // A completed lowering can release the cache while an independent
-            // shared reader still owns this AST.
-            cached = std::make_shared<ParsedModuleCache>();
-            cached->body = parsed.sharedBody; cached->parsed = true;
-            implementation.parsedModules[module] = cached;
-        }
-    }
+                                                              const FirrtlOptions& options, bool discardBody) {
+    if (!source || module >= source->modules().size()) throw std::invalid_argument("invalid FIRRTL module index");
+    auto cached = moduleCache(*source, module);
     std::lock_guard lock(cached->mutex);
     if (!cached->summarized || cached->summaryLayers != options.enabledLayers) {
+        cached->parseLocked(*source, module);
+        if (!cached->body || std::any_of(cached->diagnostics.begin(), cached->diagnostics.end(),
+            [](const auto& diagnostic) { return diagnostic.kind == IngestSeverity::Error; }))
+            throw std::invalid_argument("cannot summarize an unparsed FIRRTL module");
         cached->summary.reset(); cached->summaryFailure = {};
         cached->summaryLayers = options.enabledLayers;
         try {
             cached->summary = std::make_shared<const InterfaceSummary>(
-                summarizeInterface(*parsed.source, *parsed.sharedBody, options));
+                summarizeInterface(*source, *cached->body, options));
         } catch (...) {
             cached->summaryFailure = std::current_exception();
         }
         cached->summarized = true;
     }
     if (cached->summaryFailure) std::rethrow_exception(cached->summaryFailure);
+    if (discardBody) {
+        cached->body.reset();
+        cached->parsed = false;
+    }
     return cached->summary;
 }
 

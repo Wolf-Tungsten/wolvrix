@@ -116,10 +116,26 @@ void detail::clearParsedModules(const Source& source) {
     implementation.parsedModules.shrink_to_fit();
 }
 
-void detail::releaseParsedModule(const Source& source, std::size_t module) {
+std::shared_ptr<detail::ParsedModuleCache> detail::moduleCache(const Source& source, std::size_t module) {
     auto& implementation = Access::get(source);
     std::lock_guard lock(implementation.parsedModulesMutex);
-    if (module < implementation.parsedModules.size()) implementation.parsedModules[module].reset();
+    if (implementation.parsedModules.size() < source.modules().size())
+        implementation.parsedModules.resize(source.modules().size());
+    auto& slot = implementation.parsedModules.at(module);
+    if (!slot) slot = std::make_shared<ParsedModuleCache>();
+    return slot;
+}
+
+std::shared_ptr<const ModuleBody> detail::releaseParsedModule(const Source& source, std::size_t module) {
+    auto& implementation = Access::get(source);
+    std::shared_ptr<ParsedModuleCache> cached;
+    {
+        std::lock_guard lock(implementation.parsedModulesMutex);
+        if (module < implementation.parsedModules.size()) cached = std::move(implementation.parsedModules[module]);
+    }
+    if (!cached) return {};
+    std::lock_guard lock(cached->mutex);
+    return cached->body;
 }
 
 bool IndexResult::success() const noexcept { return source && noErrors(diagnostics); }

@@ -1324,7 +1324,9 @@ public:
     const GraphId& id() const noexcept { return graphId_; }
     Design& owner() const noexcept { return *owner_; }
 
-    std::span<const AttrKV> metadata() const noexcept { return metadata_; }
+    std::span<const AttrKV> metadata() const;
+    std::array<std::span<const AttrKV>, 2> metadataSegments() const noexcept;
+    const AttributeValue* findMetadata(std::string_view key) const noexcept;
     std::optional<AttributeValue> metadata(std::string_view key) const;
     void setMetadata(std::string_view key, AttributeValue value);
     bool eraseMetadata(std::string_view key);
@@ -1733,6 +1735,9 @@ private:
     std::string symbol_;
     GraphId graphId_{};
     std::vector<AttrKV> metadata_;
+    struct MetadataExtension;
+    std::shared_ptr<MetadataExtension> metadataExtension_;
+    void detachMetadata();
     GraphSymbolTable symbols_;
     std::shared_ptr<GraphStore> store_;
     std::optional<SemanticTree> semanticTree_;
@@ -1829,6 +1834,7 @@ public:
 
     const std::unordered_map<std::string, std::unique_ptr<Graph>>& graphs() const noexcept { return graphs_; }
     const std::vector<std::string>& graphOrder() const noexcept { return graphOrder_; }
+    void appendCommonGraphMetadata(std::vector<AttrKV> entries);
     // Sort traversal order without moving graphs or changing their IDs.
     void sortGraphOrder();
 

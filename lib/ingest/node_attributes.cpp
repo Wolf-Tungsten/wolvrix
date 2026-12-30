@@ -648,12 +648,8 @@ void requireValid(const core::Graph& graph, ValidationCache& cache) {
 }
 
 namespace {
-const core::AttributeValue* metadataValue(const core::Graph& graph, std::string_view name) {
-    for (const auto& entry : graph.metadata()) if (entry.key == name) return &entry.value;
-    return nullptr;
-}
 std::span<const std::string> metadataKeyView(const core::Graph& graph, std::string_view name) {
-    const auto* value = metadataValue(graph, name);
+    const auto* value = graph.findMetadata(name);
     if (!value) return {};
     const auto* keys = std::get_if<std::vector<std::string>>(value);
     if (!keys) throw std::invalid_argument("wrong FIRRTL inventory metadata type");
@@ -672,7 +668,7 @@ void establishInventory(core::Graph& graph) {
 }
 
 DeadRootBatch::DeadRootBatch(core::Graph& graph)
-    : graph_(graph), enabled_(metadataValue(graph, kInventory) != nullptr) {}
+    : graph_(graph), enabled_(graph.findMetadata(kInventory) != nullptr) {}
 
 void DeadRootBatch::record(core::OperationId op) {
     if (!enabled_) return;
@@ -706,7 +702,7 @@ InventoryImportBatch::InventoryImportBatch(core::Graph& target) : target_(target
 
 void InventoryImportBatch::record(const core::Graph& source,
                                   std::span<const std::string> instancePath) {
-    if (!metadataValue(source, kInventory)) return;
+    if (!source.findMetadata(kInventory)) return;
     const auto append = [&](std::string_view name, std::vector<std::string>& pending) {
         (void)metadataKeyView(target_, name);
         for (const auto& encoded : metadataKeyView(source, name)) {
@@ -717,8 +713,8 @@ void InventoryImportBatch::record(const core::Graph& source,
     };
     append(kInventory, inventory_); append(kEliminated, eliminated_);
     // Enable retention before publishing the imported keys in flush().
-    if (!metadataValue(target_, kInventory)) target_.setMetadata(kInventory, std::vector<std::string>{});
-    if (!eliminated_.empty() && !metadataValue(target_, kEliminated))
+    if (!target_.findMetadata(kInventory)) target_.setMetadata(kInventory, std::vector<std::string>{});
+    if (!eliminated_.empty() && !target_.findMetadata(kEliminated))
         target_.setMetadata(kEliminated, std::vector<std::string>{});
     pendingImport_ = true;
 }
@@ -743,7 +739,7 @@ void importInventory(const core::Graph& source, core::Graph& target,
 }
 
 std::optional<core::AttributeValue> retentionCensus(const core::Graph& graph) {
-    if (!metadataValue(graph, kInventory)) return {};
+    if (!graph.findMetadata(kInventory)) return {};
     const auto inventory = metadataKeyView(graph, kInventory);
     const auto eliminated = metadataKeyView(graph, kEliminated);
     enum Flags : unsigned { Member = 1, Root = 2, Constant = 4, Alias = 8, Shared = 16 };
@@ -802,7 +798,7 @@ std::optional<core::AttributeValue> retentionCensus(const core::Graph& graph) {
 void recordRetention(core::Graph& graph) {
     auto census = retentionCensus(graph);
     if (!census) return;
-    const auto* previous = metadataValue(graph, "firrtl.nodeRetention");
+    const auto* previous = graph.findMetadata("firrtl.nodeRetention");
     if (!previous || *previous != *census)
         graph.setMetadata("firrtl.nodeRetention", std::move(*census));
 }

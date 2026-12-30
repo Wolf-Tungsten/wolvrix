@@ -13,6 +13,7 @@ inline constexpr std::string_view runtimeOptions = R"GRHSIM(
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace grh_runtime {
 
@@ -81,6 +82,7 @@ struct RuntimeOptions {
     SampleOptions sample;
     CountOptions counts;
     std::string instancePath;
+    std::vector<std::string> plusargs;
 };
 
 }
@@ -133,6 +135,7 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -188,6 +191,12 @@ inline constexpr std::string_view runtimeHeader = R"GRHSIM(
 #endif
 
 namespace grh_runtime {
+
+template<std::size_t Width, class Scalar>
+[[gnu::noinline]] void wideShiftLeft(Scalar& destination, const Scalar& source, unsigned amount)
+{
+    destination = amount < Width ? source << amount : 0;
+}
 
 template <bool Parallel, bool DirectLocalOr = false>
 struct Sync {
@@ -2682,11 +2691,50 @@ void readmem(T* memory, std::size_t count, std::string_view path, unsigned radix
     });
 }
 
+template<class Value>
+Value parsePlusarg(std::string_view text, char format) {
+    if constexpr (std::is_same_v<Value, std::string>) {
+        return std::string(text);
+    } else if constexpr (std::is_same_v<Value, double>) {
+        if (text.starts_with('+')) text.remove_prefix(1);
+        double result{};
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, result);
+        return parsed.ec == std::errc{} && parsed.ptr == end ? result : 0.0;
+    } else {
+        Value result{};
+        if (format == 's') {
+            for (unsigned char byte : text) result = result * 256u + byte;
+            return result;
+        }
+        const unsigned base = format == 'b' ? 2 : format == 'o' ? 8 : format == 'd' ? 10 : 16;
+        const bool negative = text.starts_with('-');
+        if (negative || text.starts_with('+')) text.remove_prefix(1);
+        for (char digit : text) {
+            if (digit == '_') continue;
+            const unsigned value = digit >= '0' && digit <= '9' ? digit - '0' :
+                digit >= 'a' && digit <= 'f' ? digit - 'a' + 10 :
+                digit >= 'A' && digit <= 'F' ? digit - 'A' + 10 : 16;
+            if (value >= base) return {};
+            result = result * base + value;
+        }
+        return negative ? -result : result;
+    }
+}
+
 class Runtime {
 public:
     ~Runtime();
     explicit Runtime(std::string_view scope) : scope_(scope) {}
     void setScope(std::string_view scope) { scope_ = scope; }
+    std::vector<std::string> plusargs;
+    std::optional<std::string_view> plusarg(std::string_view prefix) const {
+        for (std::string_view arg : plusargs) {
+            if (arg.starts_with('+') && arg.substr(1).starts_with(prefix))
+                return arg.substr(1 + prefix.size());
+        }
+        return std::nullopt;
+    }
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
 

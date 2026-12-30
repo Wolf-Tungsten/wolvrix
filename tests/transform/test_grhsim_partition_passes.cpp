@@ -3601,8 +3601,8 @@ void testLargePrivateTask()
     options.elidePerfCounters = true;
     const auto model = partition::planSkeleton(g, schedule, std::move(shape), options, 1);
     std::size_t cold = 0;
-    for (const auto& [firstIndex, count] : model.functionGroups) {
-        const auto group = std::span(model.functions).subspan(firstIndex, count);
+    for (const auto& unit : model.functionGroups) {
+        const auto group = std::span(model.functions).subspan(unit.first, unit.count);
         const auto isCold = group.front().cold;
         for (const auto& fn : group) {
             require(fn.cold == isCold, "Cold and hot functions share a translation unit");

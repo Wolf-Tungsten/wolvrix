@@ -348,7 +348,9 @@ void Transaction::collectBlackboxes(const std::string& module) {
         if (record.kind == "firrtl.transforms.BlackBoxInlineAnno") {
             const auto& name = record.fields.at("name"); const auto& text = record.fields.at("text");
             const auto [previous, inserted] = inlineNames_.emplace(name, text);
-            if (!inserted && previous->second != text) throw std::invalid_argument("conflicting inline blackbox filename: " + name);
+            if (!inserted && previous->second != text &&
+                !detail::equivalentInlineSources(sv_, directory_ / "inline" / name, previous->second, text))
+                throw std::invalid_argument("conflicting inline blackbox filename: " + name);
             result_.dependencies.push_back("inline:" + record.target + ":" + name + ":fnv1a64:" + identity(text));
             if (!inserted) continue;
             const auto relative = std::filesystem::path(name);
@@ -452,6 +454,14 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
         const auto& entry = found->second;
 
         try {
+            if (firstRound) {
+                const auto& annotations = annotations_.at(entry.source.get());
+                if (const auto port = firrtl::detail::fullResetPort(*entry.source, name, annotations)) {
+                    const auto body = parseFirrtlModule(entry, name);
+                    firrtl::detail::validateFullReset(*body, *port);
+                    resets[endpoint({name, {*port}})].flags = 2;
+                }
+            }
             bool childChanged = false;
             const ParsedModuleKey parsedKey{entry.source.get(), entry.index};
             auto summary = summaries.find(parsedKey);
@@ -485,6 +495,8 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
                 if (leaf.kind == firrtl::TypeKind::Reset) {
                     const auto id = endpoint({name, path});
                     resets[root(id)].flags |= evaluation.resets[leaf.resetGroup];
+                    if (resets[root(id)].flags == 3)
+                        throw firrtl::detail::Error(leaf.range, "Reset is connected to both synchronous and asynchronous resets");
                     const auto [group, inserted] = groups.emplace(leaf.resetGroup, id);
                     if (!inserted) merge(id, group->second, leaf.range);
                     if (!leaf.target.empty()) merge(id, endpoint({leaf.target, leaf.fields}), leaf.range);
@@ -625,28 +637,33 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
         for (const auto graphIndex : schedule) {
             auto& [name, graph] = graphs[graphIndex];
             const auto& entry = firrtl_.at(name);
-            auto body = parseFirrtlModule(entry, name);
             parsedModules_.erase(ParsedModuleKey{entry.source.get(), entry.index});
+            auto body = firrtl::detail::releaseParsedModule(*entry.source, entry.index);
             pending.emplace_back(name, pool.submit(
                 [source = entry.source, module = entry.index, body = std::move(body), graph = std::move(graph), interfaces, options,
                  annotations = &annotations_.at(entry.source.get())]() mutable {
                     PreloweredFirrtl result;
                     result.graph = std::move(graph);
                     try {
+                        if (!body) {
+                            auto parsed = firrtl::detail::parseSharedModule(source, module);
+                            firrtl::detail::releaseParsedModule(*source, module);
+                            if (!parsed.success()) throw std::invalid_argument("cannot parse FIRRTL module: " + result.graph->symbol());
+                            body = std::move(parsed.sharedBody);
+                        }
                         summarizeBody(*source, *body, options, result);
                         // Boundary signatures are immutable. The same worker
                         // owns the only strict analysis and immediately lowers
                         // it; no full semantic state waits on the coordinator.
                         firrtl::detail::Semantics semantics(*source, *body, options, interfaces.get());
                         semantics.analyze();
-                        result.signature = firrtl::detail::lowerModule(semantics, *result.graph, options);
+                        result.signature = firrtl::detail::lowerModule(semantics, *result.graph, options, *annotations);
                         firrtl::detail::applyAnnotations(*source, source->modules()[module], *annotations, *result.graph);
                     } catch (...) {
                         // Re-throw in ensureFirrtl's deterministic dependency
                         // order through the normal source-aware diagnostics.
                         result.failure = std::current_exception();
                     }
-                    firrtl::detail::releaseParsedModule(*source, module);
                     body.reset();
                     return result;
                 }));
@@ -946,7 +963,8 @@ std::string Transaction::ensureFirrtl(const std::string& name) {
                 firrtl::detail::Semantics semantics(*entry.source, *parsed, request_.firrtl, &interfaces_);
                 semantics.analyze();
                 auto& graph = design_.createGraph(name);
-                entry.signature = firrtl::detail::lowerModule(semantics, graph, request_.firrtl);
+                entry.signature = firrtl::detail::lowerModule(semantics, graph, request_.firrtl,
+                    annotations_.at(entry.source.get()));
                 firrtl::detail::applyAnnotations(*entry.source, entry.source->modules()[entry.index],
                     annotations_.at(entry.source.get()), graph);
             }
@@ -1231,12 +1249,11 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         for (const auto& [source, annotations] : annotations_) for (const auto& record : annotations.records)
             if (record.kind.starts_with("firrtl.transforms.BlackBox"))
                 (collectedBlackboxes_.contains(record.module) ? boundAnnotations : pendingAnnotations).push_back(record.raw);
-        for (const auto& name : design_.graphOrder()) {
-            auto& graph = *design_.findGraph(name);
-            graph.setMetadata("ingest.dependencies", result_.dependencies);
-            graph.setMetadata("firrtl.boundExternalAnnotations", boundAnnotations);
-            graph.setMetadata("firrtl.pendingExternalAnnotations", pendingAnnotations);
-        }
+        std::vector<core::AttrKV> common;
+        common.push_back({"ingest.dependencies", result_.dependencies});
+        common.push_back({"firrtl.boundExternalAnnotations", std::move(boundAnnotations)});
+        common.push_back({"firrtl.pendingExternalAnnotations", std::move(pendingAnnotations)});
+        design_.appendCommonGraphMetadata(std::move(common));
         canonicalizeGeneratedLocations();
         if (!prelowered_.empty())
             throw std::runtime_error("unpublished FIRRTL modules remain at transaction commit");

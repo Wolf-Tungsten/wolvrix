@@ -1643,8 +1643,8 @@ namespace wolvrix::lib::core
             appendQuotedString(out, "metadata");
             out.append(": ");
             std::vector<const AttrKV *> metadata;
-            metadata.reserve(graph.metadata().size());
-            for (const auto &attr : graph.metadata()) metadata.push_back(&attr);
+            for (const auto segment : graph.metadataSegments())
+                for (const auto &attr : segment) metadata.push_back(&attr);
             std::sort(metadata.begin(), metadata.end(), [](const auto *a, const auto *b) { return a->key < b->key; });
             writeAttrsInline(out, metadata, JsonPrintMode::PrettyCompact);
             out.push_back(',');

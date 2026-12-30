@@ -94,6 +94,7 @@ fields, and wrong field types fail.
 | firrtl.passes.wiring.SourceAnnotation | pin | Supply one local source per embedded wiring group. |
 | firrtl.passes.wiring.SinkAnnotation | pin | Route the named source to each matching local sink. |
 | firrtl.passes.InlineAnnotation | none | Preserve optimization provenance; flattening uses the ordinary pass. |
+| circt.FullResetAnnotation | resetType | For `async`, constrain a local `Reset` or `AsyncReset` input in hierarchical reset inference. Only leaf modules whose registers all explicitly reset from that port are supported; no implicit reset insertion. |
 | chisel3.util.experimental.decode.DecodeTableAnnotation | truthTable,minimizedTable | Preserve decoder provenance; do not resynthesize the existing logic. |
 | firrtl.transforms.BlackBoxInlineAnno | name,text | Require extmodule; feed reachable inline SV implementations to slang. |
 | firrtl.transforms.BlackBoxPathAnno | path | Resolve a reachable SV source path. |

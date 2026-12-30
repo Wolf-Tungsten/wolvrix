@@ -13,6 +13,7 @@ namespace wolvrix::lib::ingest::firrtl {
 namespace detail {
 class InterfaceSummary;
 struct ParsedModuleCache {
+    void parseLocked(const Source& source, std::size_t module);
     std::mutex mutex;
     bool parsed = false;
     std::shared_ptr<const ModuleBody> body;
@@ -31,8 +32,8 @@ struct SharedModuleResult {
 // Production callers borrow the cached AST; the public parseModule API keeps
 // returning an owning compatibility copy.
 SharedModuleResult parseSharedModule(std::shared_ptr<const Source> source, std::size_t module);
-// Called after a module has been lowered; outstanding shared readers stay valid.
-void releaseParsedModule(const Source& source, std::size_t module);
+std::shared_ptr<ParsedModuleCache> moduleCache(const Source& source, std::size_t module);
+std::shared_ptr<const ModuleBody> releaseParsedModule(const Source& source, std::size_t module);
 
 // Owned strings back the port names and expression views of all lazy parses.
 struct WiringConnect {

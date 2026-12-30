@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -55,6 +56,20 @@ void planTableGroups(emit::Skeleton& model, std::size_t maxTuFunctions, std::siz
     }
 }
 
+std::size_t wideCompileWeight(std::string_view code)
+{
+    constexpr std::string_view prefix = "_BitInt(";
+    std::size_t weight = 0;
+    for (;;) {
+        const auto pos = code.find(prefix);
+        if (pos == code.npos) return weight;
+        code.remove_prefix(pos + prefix.size());
+        unsigned width = 0;
+        const auto parsed = std::from_chars(code.data(), code.data() + code.size(), width);
+        if (parsed.ec == std::errc{} && width >= 8192) weight += width / 2;
+    }
+}
+
 void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, std::size_t coldBegin)
 {
     const auto sourceBudget = options.maxTuBytes;
@@ -62,6 +77,7 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, s
     for (std::size_t first = 0; first < functions.size();) {
         std::size_t count = 0;
         std::size_t bytes = 0;
+        std::size_t weight = 0;
         while (first + count < functions.size() && count < options.maxTuFunctions) {
             const auto& function = functions[first + count];
             if (count && options.dispatch == emit::ComputeDispatch::GsimByte &&
@@ -69,20 +85,25 @@ void planFunctionGroups(emit::Skeleton& model, const SkeletonOptions& options, s
                  function.cacheGroup != functions[first].cacheGroup || function.cold != functions[first].cold))
                 break;
             std::size_t next = 128 + function.name.size() + function.parameters.size();
+            std::size_t extra = 0;
             for (const auto& statement : function.statements) {
                 next += statement.code.size() + 8;
+                if (model.maxNativeWidth >= 8192) extra += wideCompileWeight(statement.code);
                 if (options.dispatch == emit::ComputeDispatch::Straight) {
                     // Account for indentation in multi-line dispatch groups.
                     next += 4 * std::ranges::count(statement.code, '\n');
                 }
             }
-            if (count > 0 && bytes + next > sourceBudget) break;
-            bytes += next;
+            if (function.name.starts_with("grh_fixed_") || function.name.find("_segment_") != std::string::npos)
+                extra += next;
+            if (count > 0 && bytes + next + extra > sourceBudget) break;
+            bytes += next + extra;
+            weight += extra;
             ++count;
         }
         if (first && functions[first - 1].cacheGroup != functions[first].cacheGroup)
             functions[first].pageAligned = true;
-        model.functionGroups.push_back({first, count});
+        model.functionGroups.push_back({first, count, weight});
         first += count;
     }
 }

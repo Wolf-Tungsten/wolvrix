@@ -1109,37 +1109,33 @@ detail::SharedModuleResult detail::parseSharedModule(std::shared_ptr<const Sourc
     if (!result.source || module >= result.source->modules().size()) {
         result.diagnostics.push_back({IngestSeverity::Error, "invalid FIRRTL module index", {}, "ingest-firrtl"}); return result;
     }
-    std::shared_ptr<ParsedModuleCache> cached;
-    {
-        auto& implementation = Access::get(*result.source);
-        std::lock_guard lock(implementation.parsedModulesMutex);
-        if (implementation.parsedModules.size() < result.source->modules().size())
-            implementation.parsedModules.resize(result.source->modules().size());
-        auto& slot = implementation.parsedModules[module];
-        if (!slot) slot = std::make_shared<ParsedModuleCache>();
-        cached = slot;
-    }
+    auto cached = moduleCache(*result.source, module);
     std::lock_guard lock(cached->mutex);
-    if (cached->parsed) {
-        result.sharedBody = cached->body; result.diagnostics = cached->diagnostics;
-        return result;
-    }
-    const auto& declaration = result.source->modules()[module];
-    ModuleBody body;
+    cached->parseLocked(*result.source, module);
+    result.sharedBody = cached->body;
+    result.diagnostics = cached->diagnostics;
+    return result;
+}
+
+void detail::ParsedModuleCache::parseLocked(const Source& source, std::size_t module) {
+    if (parsed) return;
+    diagnostics.clear();
+    const auto& declaration = source.modules()[module];
+    ModuleBody contents;
     try {
-        detail::Parser parser(*result.source, body.arena, result.diagnostics,
+        detail::Parser parser(source, contents.arena, diagnostics,
             declaration.range.begin - declaration.indentation, declaration.range.end,
             declaration.range.line, declaration.indentation);
-        auto parsed = parser.module(declaration);
-        body.interface = std::move(parsed.interface); body.statements = std::move(parsed.statements);
-        applyWiring(*result.source, module, body);
-        result.sharedBody = std::make_shared<const ModuleBody>(std::move(body));
+        auto syntax = parser.module(declaration);
+        contents.interface = std::move(syntax.interface);
+        contents.statements = std::move(syntax.statements);
+        applyWiring(source, module, contents);
+        body = std::make_shared<const ModuleBody>(std::move(contents));
     } catch (const detail::Error& error) {
-        if (result.diagnostics.size() < detail::kMaxErrors)
-            result.diagnostics.push_back(detail::diagnostic(*result.source, error, declaration.name));
+        if (diagnostics.size() < detail::kMaxErrors)
+            diagnostics.push_back(detail::diagnostic(source, error, declaration.name));
     }
-    cached->body = result.sharedBody; cached->diagnostics = result.diagnostics; cached->parsed = true;
-    return result;
+    parsed = true;
 }
 
 ModuleResult parseModule(std::shared_ptr<const Source> source, std::size_t module) {

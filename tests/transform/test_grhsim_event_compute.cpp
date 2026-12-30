@@ -442,6 +442,11 @@ void checkGsimByte()
 
 void testGrhsimEventCompute()
 {
+    __uint128_t shifted = 3;
+    grh_runtime::wideShiftLeft<128>(shifted, shifted, 127);
+    if (shifted != (__uint128_t{1} << 127)) throw std::runtime_error("Incorrect in-place wide shift");
+    grh_runtime::wideShiftLeft<128>(shifted, shifted, 128);
+    if (shifted != 0) throw std::runtime_error("Out-of-range wide shift must return zero");
     checkLimb(std::uint32_t{0x89abcdef});
     checkLimb((static_cast<__uint128_t>(0xfedcba9876543210ULL) << 64) | 0x1234567887654321ULL);
     checkMaskedOrBytes();

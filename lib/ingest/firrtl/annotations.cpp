@@ -186,6 +186,7 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result, bo
     std::map<std::string, std::vector<std::string>> schemas{
         {"firrtl.transforms.DedupGroupAnnotation", {"class", "target", "group"}},
         {"firrtl.transforms.NoDedupAnnotation", {"class", "target"}},
+        {"circt.FullResetAnnotation", {"class", "target", "resetType"}},
         {"firrtl.transforms.DontTouchAnnotation", {"class", "target"}},
         {"firrtl.passes.InlineAnnotation", {"class", "target"}},
         {"chisel3.util.experimental.decode.DecodeTableAnnotation", {"class", "target", "truthTable", "minimizedTable"}},
@@ -215,20 +216,64 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result, bo
         if (record.kind.starts_with("firrtl.transforms.BlackBox") && source.modules()[*module].kind != ModuleKind::External)
             throw Error(record.range, "blackbox source annotation requires an external module");
         const auto component = record.target.find('>');
+        if (record.kind == "circt.FullResetAnnotation") {
+            const auto& target = source.modules()[*module];
+            if (target.kind != ModuleKind::Module || component == std::string::npos ||
+                record.target.find('/') != std::string::npos || record.fields.at("resetType") != "async")
+                throw Error(record.range, "FullResetAnnotation requires a local asynchronous reset input");
+            const auto name = record.target.substr(component + 1);
+            const auto port = std::find_if(target.ports.begin(), target.ports.end(),
+                [&](const Port& candidate) { return candidate.name == name; });
+            if (port == target.ports.end() || port->direction != LeafDirection::Input)
+                throw Error(record.range, "FullResetAnnotation target is not an input port");
+            const auto kind = source.arena().types.at(port->type).kind;
+            if (kind != TypeKind::Reset && kind != TypeKind::AsyncReset)
+                throw Error(record.range, "FullResetAnnotation requires Reset or AsyncReset");
+        }
         if (record.kind == "firrtl.transforms.NoDedupAnnotation" && record.target.find_first_of(">/") != std::string::npos)
             throw Error(record.range, "NoDedupAnnotation requires a module target");
         if (component != std::string::npos && (component + 1 == record.target.size() || record.target.find('>', component + 1) != std::string::npos))
             throw Error(record.range, "malformed annotation component target");
     }
 }
+std::span<const std::size_t> moduleAnnotations(const Source& source, std::string_view module,
+                                               const AnnotationIndex& annotations) {
+    const auto& origins = Access::get(source).choiceOrigins;
+    const auto origin = origins.find(module);
+    const auto grouped = annotations.byModule.find(std::string(origin == origins.end() ? module : origin->second));
+    if (grouped == annotations.byModule.end()) return {};
+    return grouped->second;
+}
+
+std::optional<std::string> fullResetPort(const Source& source, std::string_view module, const AnnotationIndex& annotations) {
+    if (!annotations.counts.contains("circt.FullResetAnnotation")) return std::nullopt;
+    std::optional<std::string> port;
+    for (const auto index : moduleAnnotations(source, module, annotations)) {
+        const auto& record = annotations.records[index];
+        if (record.kind != "circt.FullResetAnnotation") continue;
+        const auto name = record.target.substr(record.target.find('>') + 1);
+        if (port && *port != name) throw Error(record.range, "conflicting FullResetAnnotation targets");
+        port = name;
+    }
+    return port;
+}
+
+void validateFullReset(const ModuleBody& body, std::string_view port) {
+    for (const auto& stmt : body.arena.statements) {
+        if (stmt.kind == StmtKind::Reg || stmt.kind == StmtKind::Instance)
+            throw Error(stmt.range, "FullResetAnnotation requires a leaf module with explicit register resets");
+        if (stmt.kind != StmtKind::RegReset) continue;
+        const auto& reset = body.arena.expressions.at(stmt.operands.at(1));
+        if (reset.kind != ExprKind::Reference || reset.name != port)
+            throw Error(stmt.range, "register reset differs from FullResetAnnotation target");
+    }
+}
+
 void applyAnnotations(const Source& source, const Module& module, const AnnotationIndex& annotations, core::Graph& graph) {
     std::vector<std::string> counts, records;
     for (const auto& [kind, count] : annotations.counts) counts.push_back(kind + "=" + std::to_string(count));
     std::vector<const Annotation*> targets;
-    const auto& origins = Access::get(source).choiceOrigins;
-    const auto origin = origins.find(module.name);
-    const auto grouped = annotations.byModule.find(std::string(origin == origins.end() ? module.name : origin->second));
-    if (grouped != annotations.byModule.end()) for (const auto index : grouped->second) {
+    for (const auto index : moduleAnnotations(source, module.name, annotations)) {
         const auto& record = annotations.records[index];
         records.emplace_back(record.raw);
         if (record.kind == "firrtl.transforms.DontTouchAnnotation" && record.target.find('>') != std::string::npos)

@@ -364,6 +364,7 @@ resumed.eval();
   | --- | --- |
   | `shl/lShr/aShr/sliceDynamic(x,s)` | 左移上限取源与结果宽的最大值，右移及动态切片取源宽。`s < 上限` 时移位，等于或超过上限时结果零，只有有符号源的 `aShr` 按源符号给全一或零。若位移宽 <32 且 `2^位移宽 ≤ 上限`，省守卫 |
   | 动态移位的宽值转换 | 守卫用原位移量作比较，移位表达式将位移量转为 `unsigned`。有符号算术右移先按源宽解释符号 |
+  | 超宽局部左移 | 二态算箱中源和结果同宽、至少 8192 位的原生整数，位移量不超过 32 位且源是可寻址值时，可用不内联的 `wideShiftLeft` 直接写局部结果。保留越界归零；有跨箱发布或输出通知时仍走普通表达式。分段帧槽也可作为可寻址值供按字读取的静态切片使用。 |
   | `sliceStatic(x, sliceStart)` | `sliceStart ≥ 源宽` 或 `sliceStart ≤ −结果宽` 直接给零。重叠时，位串非负起点右移。若源为 65 至 131072 位的二态宽整数简单左值，起点非负，且结果为二态 1 至 64 位标量，`loadBitIntLimb` 读取所在 64 位字，跨界时合并下一字，仅保留与源重叠的位。例如从位 60 取 8 位，拼接字 0 高四位和字 1 低四位。负起点把源视为无符号，扩至两宽的最大值后左移，必要时收窄 |
   | `loadBitIntLimb(src, byteOffset)` | `src` 按常量引用传入，偏移以字节计。小端路径从对象内复制固定的至多八字节，即使偏移来自参数表也保持固定长度。若尾部不足八字节，读对象末字再右移，起点越过对象直接返回零。例如 16 字节对象偏移 13 时从偏移 8 读取并右移 40 位。切片仍按源有效位屏蔽填充。 |
   | 无形状 ≤64 位 Logic `concat`，全部叶为 `Shift`，折叠后至多 8 项 | 合并相邻相同一位值，已知二态零仅推进偏移，全零则发 `0`。普通项在无符号工作类型中移位后一起按位或。例 `concat(a,b,b,c)` 中一位 `b` 重复两次，对应 `((0 - Wide(b != 0)) & 3) << width(c)`。其余拼接沿用下列分组或平铺路径。 |
@@ -650,6 +651,7 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | `Constant` 或非随机 `Fill` | Constant 按总类型解析并赋整个状态。Fill 只接受数组，按叶类型转换后遍历 `[start,start+count)`。两者需要值，String 可为空。 |
+  | `PlusargMatch`、`PlusargMiss`、`PlusargValue` | `init()` 使用每实例的 `RuntimeOptions.plusargs` 副本，按命令行顺序取第一个前缀匹配项。前两者按命中或未命中写常量，后者命中时把参数后缀转换为目标类型；不满足条件不写。回退模型继承同一参数列表。 |
   | `Random` 或带 `init.random` 的 Fill | Random 支持标量和数组。显式种子（可为 0）用该记录局部 RNG，否则用已复位的 `runtime_.random()`。窄叶清到叶宽，宽叶按 `shift=0,64,…<叶宽` 拼字后赋值；标量写一次，数组走指定范围。 |
   | 省略初值，或数组首条是文件读取／只覆盖部分叶的非常量项 | 先按类型合成缺省常量或整数组填充，两态逻辑／Real 为 0，String 为空；GRH 的四态缺省为 `x`，本发射路线要求二态逻辑。文件初始化及状态导出按下列变体。 |
   | 文件初始化（Readmem） | 显式 `InitSpec` 的类型属性向量须齐全、等长，`-1` 表示缺省范围。要求有效数组、非空路径及 `hex/bin` 格式（16/2），首项为 readmem 时先补缺省填充。缺省 `first=0,count=rows-first`，范围合法且 `count>0` 才调用 `readmem(ptr,rows,path,radix,0,first,first+count-1)` 并逐叶清理整个状态数组的位宽 |
@@ -746,13 +748,13 @@ resumed.eval();
 
   | 适用条件 | 结果 |
   | --- | --- |
-  | 普通对象规则 | 依赖源及清单头，归档依赖对象和 Makefile。 |
+  | 普通对象规则 | 依赖源及清单头，归档依赖对象和 Makefile。按 P-24 额外编译权重从高到低优先请求重对象，权重相同保持原序；归档始终使用原始对象顺序。 |
   | 默认目标收到无限并发的 `-j` | 仅在没有上级 jobserver 时，递归调用 Make 以 `nproc` 为模型编译并发上限（不可用时取 4）。不改串行、显式 `-jN` 或 jobserver 模式，也不改变仿真线程数。 |
   | `GRHSIM_MODEL_PCH` 精确为 `1` | 函数组 TU 对象和 API 对象依赖内部头的 PCH，以 `-include-pch` 编译。发布入口生成的分片调试对象使用独立的调试头 PCH，与调试对象同用 `-O1 -g0`。两套 PCH 各自依赖对应头、清单头和 Makefile。 |
   | 香山包装启用 PCH | `GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 非空时附加对应 Makefile，空时 `build_grhsim_xiangshan_bench_emu` 检查生成 Makefile 是否包含 `GRHSIM_MODEL_PCH`。 |
   | 独立 `run` 入口 | `--generate-only` 关闭时才调用编译目标，传入编译器、编译标志和并行度。 |
 
-- **参数** 生成 Makefile 只在 `CXX` 未定义或为 Make 内建默认时设 `clang++`，以 `?=` 设 `CXXFLAGS=-std=c++20 -O1 -Wno-psabi`、`AR=ar`，直接引用默认空的 `CPPFLAGS`。`--cxx`、`GRHSIM_TEST_CXX` 默认传 `clang++`，`--cxxflags`、`GRHSIM_TEST_CXXFLAGS` 默认传 `-std=c++20 -O2 -Wno-psabi`。`GRHSIM_MODEL_PCH` 在生成 Makefile 未赋值，香山构建包装默认 1；`GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 默认空。`--generate-only` 默认关，`GRHSIM_EMIT_COMPILE` 默认 1，设 0 则传 `--generate-only`。`GRHSIM_EMIT_SKIP_BUILD` 默认 0，设 1 跳过生成器构建依赖；`--compile-jobs`、`GRHSIM_TEST_COMPILE_JOBS` 默认 1；`--case-jobs` 默认 1，HDLBits Make 目标传 `GRHSIM_TEST_CASE_JOBS`，默认 8。
+- **参数** 生成 Makefile 只在 `CXX` 未定义或为 Make 内建默认时设 `clang++`，以 `?=` 设 `CXXFLAGS=-std=c++20 -O1 -Wno-psabi`、`AR=ar`，直接引用默认空的 `CPPFLAGS`。`--cxx`、`GRHSIM_TEST_CXX` 默认传 `clang++`，`--cxxflags`、`GRHSIM_TEST_CXXFLAGS` 默认传 `-std=c++20 -O2 -Wno-psabi`。函数翻译单元达到 32 个且 `CXX` 含 `clang++` 时，生成 Makefile 默认 `GRHSIM_MODEL_PCH=1`，可显式传 `0` 关闭，香山构建包装默认 1；`GRHSIM_XIANGSHAN_BENCH_PCH_OVERLAY` 默认空。`--generate-only` 默认关，`GRHSIM_EMIT_COMPILE` 默认 1，设 0 则传 `--generate-only`。`GRHSIM_EMIT_SKIP_BUILD` 默认 0，设 1 跳过生成器构建依赖；`--compile-jobs`、`GRHSIM_TEST_COMPILE_JOBS` 默认 1；`--case-jobs` 默认 1，HDLBits Make 目标传 `GRHSIM_TEST_CASE_JOBS`，默认 8。
 - **例子** 内部头 `grhsim_LogPerfEndpoint_internal.hpp`、`GRHSIM_MODEL_PCH=1` → `PCH := $(INTERNAL_HEADER).pch`，供 `grhsim_LogPerfEndpoint_tu*.o` 与 `grhsim_LogPerfEndpoint_api.o` 使用。若另有分片观察器，`grhsim_LogPerfEndpoint_debug*.o` 使用 `grhsim_LogPerfEndpoint_debug.hpp.pch`。
 - **代码位置** `lib/emit/grhsim-emit/writer.cpp` · `renderMakefile`、`writeModel`。
 - **相关代码** `scripts/grhsim/emit.py` · `compile_command`、`compile_model`、`run_case`、`main`；`scripts/grhsim/emit.mk`；`scripts/grhsim/xiangshan-build.mk`。

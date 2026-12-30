@@ -67,6 +67,7 @@ struct Skeleton {
     struct TranslationUnit {
         std::size_t first;
         std::size_t count;
+        std::size_t compileWeight = 0;
     };
 
     std::string className;

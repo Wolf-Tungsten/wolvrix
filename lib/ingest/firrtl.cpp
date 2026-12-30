@@ -194,14 +194,10 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
                                           top, "ingest-firrtl", top, indexed.source->position(declaration.range)});
         }
         result.sourceOwners.push_back(indexed.source);
-        // Parse each body once during the production interface scan.  The
-        // former call to validate() parsed every module only to discard its
-        // AST and then lowering parsed reachable modules again.  Keep the
-        // same source-order diagnostics while avoiding the separate census
-        // pass; the explicit validate() API remains available to callers
-        // that need construct statistics.
         const auto modules = indexed.source->modules();
-        std::vector<firrtl::detail::SharedModuleResult> bodies(modules.size());
+        const bool bounded = core::generationFlag("ingest-prune-nodes") && indexed.source->text().size() >= (128u << 20);
+        std::vector<std::vector<IngestDiagnostic>> diagnostics(modules.size());
+        std::vector<uint8_t> valid(modules.size());
         std::vector<std::exception_ptr> failures(modules.size());
         std::vector<std::size_t> jobs(modules.size());
         std::iota(jobs.begin(), jobs.end(), 0);
@@ -217,12 +213,15 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
                 if (job >= jobs.size()) return;
                 const auto index = jobs[job];
                 try {
-                    bodies[index] = firrtl::detail::parseSharedModule(indexed.source, index);
+                    auto body = firrtl::detail::parseSharedModule(indexed.source, index);
+                    valid[index] = body.success();
+                    diagnostics[index] = std::move(body.diagnostics);
                     const auto kind = modules[index].kind;
-                    if (bodies[index].success() && (kind == firrtl::ModuleKind::Module || kind == firrtl::ModuleKind::Class)) {
+                    if (valid[index] && (kind == firrtl::ModuleKind::Module || kind == firrtl::ModuleKind::Class)) {
                         // Semantic failures remain inside the summary until a
                         // reachable module's interface is evaluated.
-                        firrtl::detail::sharedInterfaceSummary(indexed.source, index, request.firrtl);
+                        const bool discard = bounded && body.sharedBody->arena.expressions.size() >= 32768;
+                        firrtl::detail::sharedInterfaceSummary(indexed.source, index, request.firrtl, discard);
                     }
                 } catch (...) { failures[index] = std::current_exception(); }
             }
@@ -237,9 +236,8 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
         bool parsed = true;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             if (failures[index]) std::rethrow_exception(failures[index]);
-            const auto& body = bodies[index];
-            result.diagnostics.insert(result.diagnostics.end(), body.diagnostics.begin(), body.diagnostics.end());
-            if (!body.success()) parsed = false;
+            result.diagnostics.insert(result.diagnostics.end(), diagnostics[index].begin(), diagnostics[index].end());
+            if (!valid[index]) parsed = false;
         }
         if (!parsed) continue;
         for (const auto& module : indexed.source->modules()) {

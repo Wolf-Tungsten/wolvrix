@@ -23,6 +23,14 @@ const AllocatorDefaults allocatorDefaults;
 
 namespace wolvrix::lib::core::detail {
 
+void collectAfterLargePhase(std::size_t operations) noexcept {
+#if defined(WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS)
+    if (operations >= 250000) mi_collect(true);
+#else
+    (void)operations;
+#endif
+}
+
 Configuration configuration() noexcept {
 #if defined(WOLVRIX_BUNDLED_MIMALLOC_DEFAULTS)
     return {true, true, mi_option_get_clamp(mi_option_generic_collect, 1, 1000000L)};

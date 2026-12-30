@@ -467,6 +467,8 @@ static std::string changeCode(bool bytes, const std::string& target, const std::
 }
 
 static bool simpleLvalue(std::string_view text) {
+    if (text.size() >= 3 && text.front() == '\x1f' && text.back() == '\x1f')
+        return text.substr(1, text.size() - 2).find_first_not_of("0123456789") == text.npos;
     if (text.empty() || (!std::isalpha(static_cast<unsigned char>(text.front())) && text.front() != '_'))
         return false;
     int depth = 0;
@@ -1181,6 +1183,14 @@ std::string Lowering::pure(OperationId op, ValueId result, const partition::Loca
         const auto shift = operand(1);
         const auto shiftWidth = operandType(1).width;
         const auto amount = cast("unsigned", shift);
+        if (kind == grh::op::shl && phase_ == Phase::Compute && type.width >= 8192 &&
+            !largeWidth(type.width) && source.width == type.width && shiftWidth <= 32 &&
+            source.domain == LogicDomain::TwoState && type.domain == LogicDomain::TwoState &&
+            source.shape.empty() && type.shape.empty() && !compute_.contains(result) &&
+            !boundaries_.contains(result) && !activity_.hasOutputDirty(result) && simpleLvalue(operand(0))) {
+            return "grh_runtime::wideShiftLeft<" + number(type.width) + ">(" + storage(result, true) +
+                   ", " + operand(0) + ", " + amount + ");\n";
+        }
         const bool arithmetic = kind == grh::op::aShr && source.isSigned;
         const auto sign = arithmetic ? "(" + signedValue(operand(0), source.width) + " < 0)" : "";
         const auto overflow = arithmetic ? "(" + sign + " ? " + mask(type.width) + " : 0)" : "0";
@@ -3208,6 +3218,20 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         std::string prefix;
         std::string code;
         switch (init.kind) {
+        case grh::InitKind::PlusargMatch:
+        case grh::InitKind::PlusargMiss:
+            poolZeroed = false;
+            code = std::string("if (") + (init.kind == grh::InitKind::PlusargMiss ? "!" : "") +
+                "runtime_.plusarg(" + stringView(init.format) + ")) " + cell + " = " +
+                clean(literal(init.value, leaf), leaf) + ";\n";
+            break;
+        case grh::InitKind::PlusargValue:
+            poolZeroed = false;
+            code = "if (const auto arg = runtime_.plusarg(" +
+                stringView(std::string_view(init.format).substr(0, init.format.size() - 2)) +
+                ")) " + cell + " = " + clean("grh_runtime::parsePlusarg<" + elementType +
+                ">(*arg, '" + init.format.back() + "')", leaf) + ";\n";
+            break;
         case grh::InitKind::Constant: {
             if (state.type.kind == ValueType::Logic) {
                 // FIRRTL memory initializers can exceed SVInt::MAX_BITS. In

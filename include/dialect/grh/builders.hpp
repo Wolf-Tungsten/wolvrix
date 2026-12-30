@@ -6,7 +6,7 @@
 namespace wolvrix::lib::dialect::grh {
 
 // The declared type and initialization are stored as attributes on each state op.
-enum class InitKind { Constant, Fill, Readmem, Random };
+enum class InitKind { Constant, Fill, Readmem, Random, PlusargMatch, PlusargMiss, PlusargValue };
 
 struct InitStep {
     InitKind kind = InitKind::Constant;

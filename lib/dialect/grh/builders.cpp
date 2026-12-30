@@ -299,6 +299,9 @@ namespace {
         case InitKind::Fill: return "fill";
         case InitKind::Readmem: return "readmem";
         case InitKind::Random: return "random";
+        case InitKind::PlusargMatch: return "plusarg-match";
+        case InitKind::PlusargMiss: return "plusarg-miss";
+        case InitKind::PlusargValue: return "plusarg-value";
         }
         throw std::invalid_argument("Unknown InitKind");
     }
@@ -309,6 +312,9 @@ namespace {
         if (text == "fill") return InitKind::Fill;
         if (text == "readmem") return InitKind::Readmem;
         if (text == "random") return InitKind::Random;
+        if (text == "plusarg-match") return InitKind::PlusargMatch;
+        if (text == "plusarg-miss") return InitKind::PlusargMiss;
+        if (text == "plusarg-value") return InitKind::PlusargValue;
         throw std::invalid_argument("Unknown initializer kind: " + std::string(text));
     }
 }
@@ -364,6 +370,21 @@ void validateInitSpec(const LogicalType& type, const InitSpec& steps)
             throw std::invalid_argument("readmem requires an array, a file and hex/bin format");
         if (step.kind == InitKind::Fill && type.shape.empty())
             throw std::invalid_argument("fill initializer requires an array");
+        if (step.kind == InitKind::PlusargValue || step.kind == InitKind::PlusargMatch ||
+            step.kind == InitKind::PlusargMiss) {
+            if (!type.shape.empty() || step.start || step.count)
+                throw std::invalid_argument("plusarg initialization requires scalar storage");
+            if (step.kind == InitKind::PlusargValue) {
+                if (step.format.size() < 2 || step.format[step.format.size() - 2] != '%')
+                    throw std::invalid_argument("missing plusarg conversion");
+                const std::string_view allowed = type.kind == ValueType::String ? "s" :
+                    type.kind == ValueType::Real ? "efg" : "bodhxs";
+                if (allowed.find(step.format.back()) == std::string_view::npos)
+                    throw std::invalid_argument("incompatible plusarg conversion and destination");
+            } else if (step.value.empty() && type.kind != ValueType::String) {
+                throw std::invalid_argument("missing conditional plusarg literal");
+            }
+        }
         if ((step.kind == InitKind::Constant || (step.kind == InitKind::Fill && !step.random)) &&
             step.value.empty() && type.kind != ValueType::String)
             throw std::invalid_argument("Initializer is missing its value");
@@ -420,6 +441,9 @@ InitSpec stateInitSpec(const Graph& graph, OperationId declaration)
         type.kind == ValueType::Real || type.domain == LogicDomain::TwoState ? "0" : "x";
     if (result.empty())
         result.push_back({type.shape.empty() ? InitKind::Constant : InitKind::Fill, defaultValue});
+    else if (result.front().kind == InitKind::PlusargMatch || result.front().kind == InitKind::PlusargMiss ||
+             result.front().kind == InitKind::PlusargValue)
+        result.insert(result.begin(), {InitKind::Constant, defaultValue});
     else if (!type.shape.empty())
     {
         const auto& first = result.front();

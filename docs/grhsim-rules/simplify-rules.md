@@ -39,6 +39,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 
 ## 导入前二态投影 · `grhsim-simplify-two-state-map`
 
+纯 FIRRTL 的私有二态入口在未请求波形、覆盖率、重建、快照或后门访问时加 `-all-graphs -prune-local`。仅在不要求保留全部声明、FIRRTL 模块通过局部环检查且没有语义树时，按端口、受保护声明和副作用保留依赖，投影前删除无用的局部驱动链。删除超过半数操作时压紧图。展平后的简化循环若只有共享和状态两步都还在变化，先交替执行这两步；任一步稳定后恢复完整扫描，最后一轮仍完整执行，总轮数上限不变。
+
 普通二态 FIRRTL 模型生成不建立仅用于来源追溯的 SemanticTree；调试表达式重建仍按原请求独立导入。仅单线程、无调试和后门访问的私有模型对 `-all-graphs` 加 `-simplify-leaves`，在展平前复用恒等转接、死码消除、常量折叠和公共表达式共享，避免提前共享改变多线程分区。仅处理投影前已通过局部无环检查、无语义树、无实例且全部运算为纯运算的 FIRRTL 图；保留端口，不在保护声明符号时执行。状态和跨实例优化仍在展平后进行。
 
 `-packed-logic=1` 在单模型四态中把部分 1 到 32 位内部标量和残余 X 寄存器编码为
@@ -203,7 +205,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | --- | --- |
   | `grh.registerDecl` 或 `grh.latch`。宽度在 `[1, INT32_MAX]`、`isSigned` 为布尔值，种类和域可解析，缺省为 Logic 和四态。锁存器无 `shape` 属性。寄存器的可选 `shape` 须为非空正整数列表且状态为 Logic，轴长积能以 `int64_t` 表示并整除总位宽 | 写回 `width`、`isSigned`、`valueType`、`domain` 及非空 `shape`。普通读、索引读和锁存读中，指向同一声明的结果种类须一致，声明缺 `valueType` 时从读口推定后重新归一化和验初值。Real/String 归一为宽度一、无符号、四态 |
   | 声明不带 `initSpec*` | 标量写入 `const`、数组写入 `fill`。二态 Logic 或 Real 的默认值为 `0`，四态 Logic 为 `x`，String 为空字符串 |
-  | 声明带显式 `initSpec*`，步骤通过下列校验 | 以类型化的九组属性写入 `const`、`fill`、`random`、`readmem` 步骤。数组首步为 `readmem`，或首步是其他非 `const` 且起点非 0 或数量非 `N` 时，前置默认 `fill`。此处 `N` 是叶元素数，缺省起点和数量按 0 和 `N` 计算 |
+  | 声明带显式 `initSpec*`，步骤通过下列校验 | 以类型化的九组属性写入 `const`、`fill`、`random`、`readmem` 或条件 plusarg 步骤。数组首步为 `readmem`，或首步是其他非 `const` 且起点非 0 或数量非 `N` 时，前置默认 `fill`。此处 `N` 是叶元素数，缺省起点和数量按 0 和 `N` 计算 |
+  | 标量 `plusarg-match`、`plusarg-miss`、`plusarg-value` | 首步有条件时前置默认 `const`。不得按无写口常量折叠。四态映射时条件字面量分别编码数据和掩码；运行时读取命中时写入已知数据并清掩码，未命中则保留原值及掩码。 |
 
   九组属性为 `initSpecKinds`、`initSpecValues`、`initSpecFiles`、`initSpecFormats`、`initSpecStarts`、`initSpecCounts`、`initSpecSeeds`、`initSpecHasSeeds`、`initSpecRandom`，均须类型正确、等长、至少一项。范围以叶元素计，`0≤start≤N`、`0≤count≤N−start`，校验数量时缺省起点取 0。起点和数量以 `-1` 编码缺省，拒绝更小值。缺省种子用 `0` 和 `initSpecHasSeeds=false`。仅数组允许 `fill` 或 `readmem`，后者须有非空文件及 `hex` 或 `bin` 格式。随机填充标记只用于 `fill`，种子只用于 `random` 或随机 `fill`。`const` 和非随机 `fill` 须有值，String 可为空。
 - **例子**　四个二态 8 位元素的 `registerDecl @a` 声明只有 `readmem(file="a.hex",format=hex,start=1,count=2)` → 补 `valueType="logic"`，初始化步骤为 `[fill(value="0"), readmem(file="a.hex",format=hex,start=1,count=2)]`。起点、数量字段分别为 `[-1,1]`、`[-1,2]`。

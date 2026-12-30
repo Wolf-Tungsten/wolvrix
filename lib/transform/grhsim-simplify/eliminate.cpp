@@ -35,9 +35,7 @@ constexpr std::string_view activityMetadata = "f54.value-activities";
 
 bool hasValueMetadata(const Graph& graph)
 {
-    return std::ranges::any_of(graph.metadata(), [](const auto& entry) {
-        return entry.key == valueSourcesMetadata || entry.key == activityMetadata;
-    });
+    return graph.findMetadata(valueSourcesMetadata) || graph.findMetadata(activityMetadata);
 }
 
 // Interned names survive value erasure. Keep a bit per symbol instead of
@@ -68,11 +66,12 @@ public:
 
 private:
     static bool hasUninternedRows(const Graph& graph) {
-        for (const auto& entry : graph.metadata()) {
-            if (entry.key != valueSourcesMetadata && entry.key != activityMetadata) continue;
-            const auto& rows = std::get<std::vector<std::string>>(entry.value);
+        for (const auto key : {valueSourcesMetadata, activityMetadata}) {
+            const auto* value = graph.findMetadata(key);
+            if (!value) continue;
+            const auto& rows = std::get<std::vector<std::string>>(*value);
             if (rows.size() % 2 != 0)
-                throw std::runtime_error("Invalid stage-one value metadata: " + entry.key);
+                throw std::runtime_error("Invalid stage-one value metadata: " + std::string(key));
             for (std::size_t i = 0; i < rows.size(); i += 2)
                 if (!graph.lookupSymbol(rows[i]).valid()) return true;
         }
@@ -86,10 +85,9 @@ private:
 
 void pruneValueMetadata(Graph& graph, std::string_view key, const RemovedValues& removed)
 {
-    const auto metadata = graph.metadata();
-    const auto found = std::ranges::find(metadata, key, &AttrKV::key);
-    if (found == metadata.end()) return;
-    const auto& oldRows = std::get<std::vector<std::string>>(found->value);
+    const auto* found = graph.findMetadata(key);
+    if (!found) return;
+    const auto& oldRows = std::get<std::vector<std::string>>(*found);
     if (oldRows.size() % 2 != 0)
         throw std::runtime_error("Invalid stage-one value metadata: " + std::string(key));
     std::vector<std::string> rows;

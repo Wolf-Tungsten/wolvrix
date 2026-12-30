@@ -2,6 +2,7 @@
 #define WOLVRIX_INGEST_SV_HPP
 
 #include "core/wolvrix.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/logging.hpp"
 #include "core/diagnostics.hpp"
@@ -533,6 +534,8 @@ struct RegisterInit {
     PlanSymbolId reg;
     std::string initValue;  // "0", "1", "8'hAB", "$random", "$random(12345)"
     slang::SourceLocation location{};
+    dialect::grh::InitKind kind = dialect::grh::InitKind::Constant;
+    std::string format;
 };
 
 struct LoweringPlan {

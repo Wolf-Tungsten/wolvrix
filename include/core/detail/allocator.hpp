@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace wolvrix::lib::core::detail {
@@ -12,6 +13,7 @@ struct Configuration {
 
 // A zero interval means that this allocator does not expose the option.
 Configuration configuration() noexcept;
+void collectAfterLargePhase(std::size_t operations) noexcept;
 
 struct Statistics {
     bool enabled = false;

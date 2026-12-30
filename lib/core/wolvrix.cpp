@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <span>
@@ -909,7 +910,8 @@ namespace wolvrix::lib::core
         clone.reserveSymbolCapacity(sourceValues.size() + sourceOperations.size());
         if (!sourceValues.empty()) clone.reserveValueCapacity(sourceValues.size());
         if (!sourceOperations.empty()) clone.reserveOperationCapacity(sourceOperations.size());
-        for (const AttrKV& entry : source.metadata()) clone.setMetadata(entry.key, entry.value);
+        clone.metadata_ = source.metadata_;
+        clone.metadataExtension_ = source.metadataExtension_;
         if (source.semanticTree_) {
             clone.semanticTree_ = source.semanticTree_;
             clone.semanticTree_->clearMembers();
@@ -3642,6 +3644,7 @@ namespace wolvrix::lib::core
         target.symbolIndex_ = source.symbolIndex_;
 
         clone.metadata_ = metadata_;
+        clone.metadataExtension_ = metadataExtension_;
         clone.semanticTree_ = semanticTree_;
         clone.semanticBindings_ = semanticBindings_;
         clone.semanticNodeBitSlices_ = semanticNodeBitSlices_;
@@ -3682,6 +3685,7 @@ namespace wolvrix::lib::core
         static_assert(std::is_nothrow_swappable_v<std::optional<SemanticTree>>);
         using std::swap;
         metadata_.swap(other.metadata_);
+        metadataExtension_.swap(other.metadataExtension_);
         symbols_.swapStringState(other.symbols_);
         store_.swap(other.store_);
         semanticTree_.swap(other.semanticTree_);
@@ -5291,10 +5295,74 @@ namespace wolvrix::lib::core
         return annotated;
     }
 
+    struct Graph::MetadataExtension {
+        std::shared_ptr<const std::vector<AttrKV>> common;
+        std::once_flag initialized;
+        std::vector<AttrKV> contiguous;
+    };
+
+    void Design::appendCommonGraphMetadata(std::vector<AttrKV> entries)
+    {
+        if (entries.empty()) return;
+        std::unordered_set<std::string_view> keys;
+        for (const auto& entry : entries)
+            if (entry.key.empty() || !keys.insert(entry.key).second ||
+                !detail::attributeValueIsJsonSerializable(entry.value))
+                throw std::invalid_argument("Invalid common graph metadata");
+        for (const auto& name : graphOrder_)
+            for (const auto segment : findGraph(name)->metadataSegments())
+                for (const auto& attr : segment)
+                    if (keys.contains(attr.key))
+                        throw std::invalid_argument("Duplicate graph metadata: " + attr.key);
+        auto common = std::make_shared<const std::vector<AttrKV>>(std::move(entries));
+        touch();
+        for (const auto& name : graphOrder_) {
+            auto& graph = *findGraph(name);
+            graph.detachMetadata();
+            graph.metadataExtension_ = std::make_shared<Graph::MetadataExtension>();
+            graph.metadataExtension_->common = common;
+            graph.compacted_ = false;
+        }
+    }
+
+    std::array<std::span<const AttrKV>, 2> Graph::metadataSegments() const noexcept
+    {
+        return {metadata_, metadataExtension_ ? std::span<const AttrKV>(*metadataExtension_->common)
+                                              : std::span<const AttrKV>{}};
+    }
+
+    std::span<const AttrKV> Graph::metadata() const
+    {
+        if (!metadataExtension_) return metadata_;
+        auto& extension = *metadataExtension_;
+        if (metadata_.empty()) return *extension.common;
+        std::call_once(extension.initialized, [&] {
+            auto merged = metadata_;
+            merged.insert(merged.end(), extension.common->begin(), extension.common->end());
+            extension.contiguous = std::move(merged);
+        });
+        return extension.contiguous;
+    }
+
+    void Graph::detachMetadata()
+    {
+        if (!metadataExtension_) return;
+        const auto& common = *metadataExtension_->common;
+        metadata_.insert(metadata_.end(), common.begin(), common.end());
+        metadataExtension_.reset();
+    }
+
+    const AttributeValue* Graph::findMetadata(std::string_view key) const noexcept
+    {
+        for (const auto segment : metadataSegments())
+            for (const AttrKV& entry : segment)
+                if (entry.key == key) return &entry.value;
+        return nullptr;
+    }
+
     std::optional<AttributeValue> Graph::metadata(std::string_view key) const
     {
-        for (const AttrKV& entry : metadata_)
-            if (entry.key == key) return entry.value;
+        if (const auto* value = findMetadata(key)) return *value;
         return std::nullopt;
     }
 
@@ -5302,22 +5370,26 @@ namespace wolvrix::lib::core
     {
         if (key.empty() || !detail::attributeValueIsJsonSerializable(value))
             throw std::invalid_argument("Invalid graph metadata");
+        std::string ownedKey(key);
+        detachMetadata();
         owner_->touch();
         compacted_ = false;
         for (AttrKV& entry : metadata_)
         {
-            if (entry.key != key) continue;
+            if (entry.key != ownedKey) continue;
             entry.value = std::move(value);
             return;
         }
-        metadata_.push_back({std::string(key), std::move(value)});
+        metadata_.push_back({std::move(ownedKey), std::move(value)});
     }
 
     bool Graph::eraseMetadata(std::string_view key)
     {
+        if (!findMetadata(key)) return false;
+        const std::string ownedKey(key);
+        detachMetadata();
         const auto it = std::find_if(metadata_.begin(), metadata_.end(),
-                                     [&](const AttrKV& entry) { return entry.key == key; });
-        if (it == metadata_.end()) return false;
+                                     [&](const AttrKV& entry) { return entry.key == ownedKey; });
         owner_->touch();
         compacted_ = false;
         metadata_.erase(it);
@@ -7600,12 +7672,13 @@ namespace wolvrix::lib::core
         }
         writer.writeProperty("metadata");
         writer.startObject();
-        for (const AttrKV& entry : metadata_)
-        {
-            writer.writeProperty(entry.key);
-            writer.startObject();
-            writeAttributeValue(writer, entry.value);
-            writer.endObject();
+        for (const auto segment : metadataSegments()) {
+            for (const AttrKV& entry : segment) {
+                writer.writeProperty(entry.key);
+                writer.startObject();
+                writeAttributeValue(writer, entry.value);
+                writer.endObject();
+            }
         }
         writer.endObject();
 

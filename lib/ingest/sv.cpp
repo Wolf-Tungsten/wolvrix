@@ -10,6 +10,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/diagnostics/ExpressionsDiags.h"
 #include "slang/driver/Driver.h"
+#include "slang/parsing/Preprocessor.h"
 #include "slang/ast/EvalContext.h"
 #include "slang/ast/Scope.h"
 #include "slang/ast/Statement.h"
@@ -325,6 +326,53 @@ IngestDiagnostic ownSvDiagnostic(const ConvertDiagnostic& diagnostic,
 }
 
 } // namespace
+
+bool detail::equivalentInlineSources(const IngestRequest& request, const std::filesystem::path& path,
+                                     std::string_view first, std::string_view second) {
+    for (const auto text : {first, second}) {
+        for (auto pos = text.find('`'); pos != text.npos; pos = text.find('`', pos + 1)) {
+            const auto word = text.substr(pos + 1, text.find_first_of(" \t\r\n", pos) - pos - 1);
+            if (word != "ifdef" && word != "ifndef" && word != "elsif" && word != "else" && word != "endif")
+                return false;
+        }
+    }
+    slang::driver::Driver driver;
+    driver.addStandardArgs();
+    driver.options.singleUnit = true;
+    std::vector<std::string> args{"inline_sv"};
+    const auto match = std::find_if(request.sources.begin(), request.sources.end(),
+        [&](const auto& source) { return source.path == path; });
+    if (match == request.sources.end()) return false;
+    for (auto it = request.sources.begin(); it != std::next(match); ++it)
+        args.push_back((request.inputRoot / it->path).string());
+    args.insert(args.end(), request.slangArgs.begin(), request.slangArgs.end());
+    std::vector<const char*> argv;
+    for (const auto& arg : args) argv.push_back(arg.c_str());
+    if (!driver.parseCommandLine(static_cast<int>(argv.size()), argv.data()) || !driver.processOptions())
+        return false;
+    auto buffers = driver.sourceLoader.loadSources();
+    if (buffers.empty() || driver.sourceManager.getFullPath(buffers.back().id) != std::filesystem::canonical(path))
+        return false;
+    buffers.pop_back();
+    slang::BumpAllocator allocator;
+    slang::Diagnostics diagnostics;
+    const auto options = driver.createParseOptionBag();
+    slang::parsing::Preprocessor left(driver.sourceManager, allocator, diagnostics, options);
+    slang::parsing::Preprocessor right(driver.sourceManager, allocator, diagnostics, options);
+    left.pushSource(first, "first");
+    right.pushSource(second, "second");
+    for (auto it = buffers.rbegin(); it != buffers.rend(); ++it) {
+        left.pushSource(*it);
+        right.pushSource(*it);
+    }
+    for (;;) {
+        const auto lhs = left.next();
+        const auto rhs = right.next();
+        if (lhs.kind != rhs.kind || lhs.rawText() != rhs.rawText()) return false;
+        if (lhs.kind == slang::parsing::TokenKind::EndOfFile) break;
+    }
+    return diagnostics.empty();
+}
 
 IngestResult readSystemVerilog(const IngestRequest& request) {
     return readSystemVerilog(request, {});
@@ -2494,6 +2542,8 @@ struct StmtLowererState {
     ConvertDiagnostics* diagnostics;
     LoweringPlan& lowering;
     std::unordered_map<const slang::ast::Expression*, ExprNodeId> lowered;
+    using FunctionValues = std::unordered_map<const slang::ast::ValueSymbol*, ExprNodeId>;
+    const FunctionValues* functionValues = nullptr;
     int32_t widthContext = 0;
     uint32_t maxLoopIterations = 0;
     ControlDomain domain = ControlDomain::Unknown;
@@ -2537,6 +2587,7 @@ struct StmtLowererState {
         bool hasTiming = false;
         bool edgeSensitive = false;
         bool implicitEvent = false;
+        bool hasPlusargs = false;
         ProcKind procKind = ProcKind::Unknown;
         std::vector<EventEdge> edges;
         std::vector<ExprNodeId> operands;
@@ -3529,6 +3580,181 @@ struct StmtLowererState {
         recordMessage({"error", {assertionMessage(location)}}, failed, location);
     }
 
+    using InitKind = dialect::grh::InitKind;
+    struct PlusargCondition {
+        std::string prefix;
+        bool inverted = false;
+    };
+    std::optional<PlusargCondition> initialPlusarg;
+    std::unordered_map<PlanIndex, PlusargCondition> plusargFlags;
+
+    static bool isPlusarg(const slang::ast::CallExpression& call)
+    {
+        return call.isSystemCall() && (call.getSubroutineName() == "$test$plusargs" ||
+                                       call.getSubroutineName() == "$value$plusargs");
+    }
+
+    static const slang::ast::Expression& plusargOperand(const slang::ast::Expression& expr,
+                                                       bool& inverted)
+    {
+        const auto* operand = &expr.unwrapImplicitConversions();
+        if (const auto* unary = operand->as_if<slang::ast::UnaryExpression>();
+            unary && unary->op == slang::ast::UnaryOperator::LogicalNot) {
+            inverted = true;
+            operand = &unary->operand().unwrapImplicitConversions();
+        }
+        return *operand;
+    }
+
+    PlanSymbolId plusargStorage(const slang::ast::Type& type)
+    {
+        SignalInfo info;
+        info.symbol = makeInternalPlanValueSymbol(plan);
+        info.kind = SignalKind::Variable;
+        info.width = std::max(1u, type.getBitWidth());
+        info.isSigned = type.isSigned();
+        info.valueType = classifyValueType(type);
+        plan.signals.push_back(std::move(info));
+        return plan.signals.back().symbol;
+    }
+
+    void recordPlusargFlag(PlanSymbolId target, const PlusargCondition& condition,
+                           slang::SourceLocation location)
+    {
+        lowering.registerInits.push_back({target, condition.inverted ? "1" : "0", location});
+        lowering.registerInits.push_back({target, condition.inverted ? "0" : "1", location,
+                                          InitKind::PlusargMatch, condition.prefix});
+    }
+
+    ExprNodeId lowerPlusarg(const slang::ast::CallExpression& call, PlusargCondition& condition,
+                            PlanSymbolId flag = {}, bool initializer = false)
+    {
+        const auto args = call.arguments();
+        const auto location = call.sourceRange.start();
+        const bool read = call.getSubroutineName() == "$value$plusargs";
+        const bool initial = initializer || eventContext.procKind == ProcKind::Initial;
+        if (initial && read && (initialPlusarg || currentPathGuard() != kInvalidPlanIndex)) {
+            reportUnsupported(call, "Nested initial $value$plusargs writes are unsupported");
+            return kInvalidPlanIndex;
+        }
+        if (args.size() != (read ? 2 : 1)) {
+            reportUnsupported(call, "Invalid plusarg argument count");
+            return kInvalidPlanIndex;
+        }
+        slang::ast::EvalContext context(*plan.body);
+        auto format = args.front()->eval(context);
+        if (format.isInteger()) format = format.convertToStr();
+        if (!format.isString()) {
+            reportUnsupported(call, "Plusarg format must be a constant string");
+            return kInvalidPlanIndex;
+        }
+        condition.prefix = format.str();
+        char conversion = 0;
+        if (read) {
+            auto& prefix = condition.prefix;
+            const auto percent = prefix.rfind('%');
+            if (percent == std::string::npos || percent + 2 > prefix.size() ||
+                prefix.find_first_not_of('0', percent + 1) != prefix.size() - 1) {
+                reportUnsupported(call, "Expected a trailing $value$plusargs conversion");
+                return kInvalidPlanIndex;
+            }
+            conversion = toLowerCopy(prefix.substr(prefix.size() - 1)).front();
+            prefix.resize(percent);
+            for (auto pos = prefix.find('%'); pos != std::string::npos; pos = prefix.find('%', pos + 1)) {
+                if (pos + 1 >= prefix.size() || prefix[pos + 1] != '%') {
+                    reportUnsupported(call, "Expected one $value$plusargs conversion");
+                    return kInvalidPlanIndex;
+                }
+                prefix.erase(pos, 1);
+            }
+        }
+        if (!flag.valid()) flag = plusargStorage(*call.type);
+        recordPlusargFlag(flag, condition, location);
+        const auto result = makeSymbolExpr(flag, location);
+        lowering.values[result].widthHint = call.type->getBitWidth();
+        lowering.values[result].isSigned = call.type->isSigned();
+        if (!read) return result;
+
+        const auto* dest = &args.back()->unwrapImplicitConversions();
+        if (const auto* assignment = dest->as_if<slang::ast::AssignmentExpression>())
+            dest = &assignment->left();
+        const auto& type = *dest->type;
+        const std::string_view allowed = type.isString() ? "s" : type.isFloating() ? "efg" :
+            type.isIntegral() ? "bodhxs" : "";
+        std::vector<LValueTarget> targets;
+        LValueCompositeInfo composite;
+        if (allowed.find(conversion) == std::string_view::npos ||
+            !resolveLValueTargets(*dest, targets, composite) || targets.size() != 1 ||
+            composite.isComposite || targets.front().isXmr || !targets.front().slices.empty() ||
+            isProceduralLocalSymbol(targets.front().target)) {
+            reportUnsupported(call, "Expected a compatible whole module variable for $value$plusargs");
+            return kInvalidPlanIndex;
+        }
+        const auto target = targets.front().target;
+        const auto storage = initial ? target : plusargStorage(type);
+        lowering.registerInits.push_back({storage, {}, location, InitKind::PlusargValue,
+                                          condition.prefix + "%" + conversion});
+        if (!initial) {
+            const auto hit = resizeValueToWidth(result, 1, false, location);
+            const auto value = makeSymbolExpr(storage, location);
+            lowering.values[value].widthHint = type.getBitWidth();
+            lowering.values[value].valueType = classifyValueType(type);
+            lowering.values[value].isSigned = type.isSigned();
+            const auto existing = lookupProceduralValue(target);
+            const auto prior = existing ? *existing : makeSymbolExpr(target, location);
+            updateProceduralValue(target, makeMux(hit, value, prior, location));
+            WriteIntent intent;
+            intent.target = target;
+            intent.value = value;
+            intent.guard = combineGuard(currentGuard(location), hit, location);
+            intent.domain = domain;
+            intent.location = location;
+            recordWriteIntent(std::move(intent));
+        }
+        return result;
+    }
+
+    std::optional<std::string> initialLiteral(const slang::ast::Expression& expr)
+    {
+        slang::ast::EvalContext context(*plan.body);
+        const auto value = expr.eval(context);
+        if (value.isString()) return value.str();
+        if (value.isInteger()) return formatIntegerLiteral(value.integer());
+        if (value.isReal()) return value.toString();
+        return std::nullopt;
+    }
+
+    bool recordInitialPlusarg(PlanSymbolId target, const slang::ast::Expression& rhs)
+    {
+        PlusargCondition condition;
+        const auto* ternary = rhs.unwrapImplicitConversions().as_if<slang::ast::ConditionalExpression>();
+        const auto& test = ternary && ternary->conditions.size() == 1 ? *ternary->conditions.front().expr : rhs;
+        const auto* call = plusargOperand(test, condition.inverted).as_if<slang::ast::CallExpression>();
+        if (initialPlusarg) {
+            const auto literal = initialLiteral(rhs);
+            if (!literal) {
+                reportUnsupported(rhs, "Expected a constant initializer under a plusarg condition");
+                return true;
+            }
+            lowering.registerInits.push_back({target, *literal, rhs.sourceRange.start(),
+                initialPlusarg->inverted ? InitKind::PlusargMiss : InitKind::PlusargMatch, initialPlusarg->prefix});
+            return true;
+        }
+        if (!call || !isPlusarg(*call)) return false;
+        if (!ternary) {
+            if (lowerPlusarg(*call, condition, target, true) != kInvalidPlanIndex)
+                plusargFlags[target.index] = condition;
+            return true;
+        }
+        if (lowerPlusarg(*call, condition, {}, true) == kInvalidPlanIndex) return true;
+        initialPlusarg = condition;
+        recordInitialPlusarg(target, ternary->left());
+        initialPlusarg->inverted = !condition.inverted;
+        recordInitialPlusarg(target, ternary->right());
+        initialPlusarg.reset();
+        return true;
+    }
+
     void visitConditional(const slang::ast::ConditionalStatement& stmt)
     {
         if (stmt.conditions.empty())
@@ -3548,6 +3774,42 @@ struct StmtLowererState {
         {
             reportError(stmt, "Patterned condition lowering is unsupported");
             return;
+        }
+        if (eventContext.hasPlusargs && stmt.conditions.size() == 1) {
+            PlusargCondition condition;
+            const auto& test = *stmt.conditions.front().expr;
+            const auto& operand = plusargOperand(test, condition.inverted);
+            const auto* call = operand.as_if<slang::ast::CallExpression>();
+            const auto flag = plusargFlags.find(resolveSimpleSymbolForPlan(operand, plan).index);
+            if ((call && isPlusarg(*call)) || flag != plusargFlags.end()) {
+                if (initialPlusarg || currentPathGuard() != kInvalidPlanIndex) {
+                    reportUnsupported(stmt, "Nested initial plusarg conditions are unsupported");
+                    return;
+                }
+                const auto location = stmt.sourceRange.start();
+                ExprNodeId value;
+                if (flag != plusargFlags.end()) {
+                    condition.prefix = flag->second.prefix;
+                    condition.inverted ^= flag->second.inverted;
+                    value = lowerExpression(test);
+                } else {
+                    value = lowerPlusarg(*call, condition);
+                }
+                const auto guard = resizeValueToWidth(value, 1, false, location);
+                if (guard == kInvalidPlanIndex) return;
+                if (covers("branch")) {
+                    probe("branch", location, guard, "true");
+                    probe("branch", location, makeLogicNot(guard, location), "false");
+                }
+                initialPlusarg = condition;
+                visitBranches(stmt, guard, &stmt.ifTrue, nullptr);
+                if (stmt.ifFalse) {
+                    initialPlusarg->inverted = !condition.inverted;
+                    visitBranches(stmt, guard, nullptr, stmt.ifFalse);
+                }
+                initialPlusarg.reset();
+                return;
+            }
         }
         for (const auto& cond : stmt.conditions)
         {
@@ -3573,6 +3835,9 @@ struct StmtLowererState {
         for (const auto& cond : stmt.conditions)
         {
             ExprNodeId condId = lowerExpression(*cond.expr);
+            if (const auto* call = cond.expr->unwrapImplicitConversions().as_if<slang::ast::CallExpression>();
+                call && isPlusarg(*call))
+                condId = resizeValueToWidth(condId, 1, false, cond.expr->sourceRange.start());
             if (condId == kInvalidPlanIndex)
             {
                 reportUnsupported(stmt, "Failed to lower conditional guard");
@@ -3972,6 +4237,7 @@ struct StmtLowererState {
             return;
         }
 
+        if (recordInitialPlusarg(target, *init)) return;
         std::string initValue = tryExtractInitValue(*init);
         if (initValue.empty())
         {
@@ -5019,6 +5285,11 @@ struct StmtLowererState {
     public:
         explicit AssignmentExprVisitor(StmtLowererState& state) : state_(state) {}
 
+        void handle(const slang::ast::CallExpression& call)
+        {
+            if (!isPlusarg(call)) visitDefault(call);
+        }
+
         void handle(const slang::ast::AssignmentExpression& expr)
         {
             if (state_.suppressAssignmentWrites)
@@ -5060,6 +5331,14 @@ struct StmtLowererState {
 private:
     bool handleExpressionStatement(const slang::ast::Expression& expr)
     {
+        const auto* operand = &expr;
+        if (const auto* cast = expr.as_if<slang::ast::ConversionExpression>(); cast && expr.type->isVoid())
+            operand = &cast->operand();
+        if (const auto* arg = operand->as_if<slang::ast::CallExpression>(); arg && isPlusarg(*arg)) {
+            PlusargCondition condition;
+            lowerPlusarg(*arg, condition);
+            return true;
+        }
         const auto* call = expr.as_if<slang::ast::CallExpression>();
         if (!call)
         {
@@ -10996,12 +11275,105 @@ private:
 
     // ================= end stage-04 struct aggregate support =================
 
+    ExprNodeId lowerAutomaticFunction(const slang::ast::CallExpression& call,
+                                      const slang::ast::SubroutineSymbol& function) {
+        using namespace slang::ast;
+        const auto formals = function.getArguments();
+        const auto args = call.arguments();
+        if (functionValues || function.defaultLifetime != VariableLifetime::Automatic ||
+            function.subroutineKind != SubroutineKind::Function || !function.returnValVar ||
+            !function.getReturnType().isIntegral() || formals.size() != args.size()) {
+            reportUnsupported(call, "Expected a non-nested automatic integral function");
+            return kInvalidPlanIndex;
+        }
+        FunctionValues values;
+        const auto bind = [&](const ValueSymbol& target, const Expression& rhs) {
+            const auto& type = target.getType();
+            const auto width = type.getBitstreamWidth();
+            if (!type.isIntegral() || !width || width > std::numeric_limits<int32_t>::max()) return false;
+            WidthContextScope context(*this, 0);
+            const auto value = lowerExpression(rhs);
+            if (value == kInvalidPlanIndex) return false;
+            ExprNode node;
+            node.kind = ExprNodeKind::Operation;
+            node.op = ::wolvrix::lib::dialect::grh::op::assign;
+            node.location = rhs.sourceRange.start();
+            node.operands = {resizeValueToWidth(value, static_cast<int32_t>(width),
+                                                rhs.type->isSigned(), node.location)};
+            node.tempSymbol = makeTempSymbol();
+            node.widthHint = static_cast<int32_t>(width);
+            node.isSigned = type.isSigned();
+            values[&target] = addNode(nullptr, std::move(node));
+            return true;
+        };
+        for (std::size_t index = 0; index < args.size(); ++index) {
+            if (formals[index]->direction != ArgumentDirection::In || !args[index] ||
+                !bind(*formals[index], *args[index])) {
+                reportUnsupported(call, "Automatic function requires integral input arguments");
+                return kInvalidPlanIndex;
+            }
+        }
+        values.emplace(function.returnValVar, kInvalidPlanIndex);
+        bool returned = false;
+        const auto lower = [&](auto&& self, const Statement& stmt) -> bool {
+            if (returned) return false;
+            if (const auto* list = stmt.as_if<StatementList>()) {
+                for (const auto* child : list->list)
+                    if (!self(self, *child)) return false;
+                return true;
+            }
+            if (const auto* block = stmt.as_if<BlockStatement>())
+                return block->blockKind == StatementBlockKind::Sequential && self(self, block->body);
+            if (const auto* decl = stmt.as_if<VariableDeclStatement>()) {
+                const auto& symbol = decl->symbol;
+                if (symbol.lifetime != VariableLifetime::Automatic || !symbol.getType().isIntegral())
+                    return false;
+                values.emplace(&symbol, kInvalidPlanIndex);
+                const auto* initializer = symbol.getInitializer();
+                return !initializer || bind(symbol, *initializer);
+            }
+            if (const auto* result = stmt.as_if<ReturnStatement>()) {
+                returned = true;
+                return result->expr && bind(*function.returnValVar, *result->expr);
+            }
+            const auto* expression = stmt.as_if<ExpressionStatement>();
+            const auto* assign = expression ? expression->expr.as_if<AssignmentExpression>() : nullptr;
+            if (!assign || assign->isNonBlocking() || assign->isCompound() || assign->timingControl)
+                return false;
+            const auto* lhs = assign->left().as_if<NamedValueExpression>();
+            return lhs && values.contains(&lhs->symbol) && bind(lhs->symbol, assign->right());
+        };
+        functionValues = &values;
+        const bool valid = lower(lower, function.getBody());
+        functionValues = nullptr;
+        if (!valid || values.at(function.returnValVar) == kInvalidPlanIndex) {
+            reportUnsupported(call, "Expected straight-line automatic function with local blocking assignments and a result");
+            return kInvalidPlanIndex;
+        }
+        return values.at(function.returnValVar);
+    }
+
     ExprNodeId lowerExpression(const slang::ast::Expression& expr)
     {
+        if (functionValues) {
+            if (const auto* named = expr.as_if<slang::ast::NamedValueExpression>()) {
+                if (const auto found = functionValues->find(&named->symbol); found != functionValues->end())
+                    return found->second;
+                if (named->symbol.kind != slang::ast::SymbolKind::Parameter &&
+                    named->symbol.kind != slang::ast::SymbolKind::EnumValue)
+                    return kInvalidPlanIndex;
+            }
+            if (expr.as_if<slang::ast::HierarchicalValueExpression>()) return kInvalidPlanIndex;
+            if (const auto* call = expr.as_if<slang::ast::CallExpression>()) {
+                const auto name = normalizeSystemTaskName(call->getSubroutineName());
+                if (!call->isSystemCall() || (name != "signed" && name != "unsigned" && name != "bits"))
+                    return kInvalidPlanIndex;
+            }
+        }
         const bool usesLoopLocal = exprUsesLoopLocal(expr);
         const bool usesProcedural = exprUsesProceduralValue(expr);
         const bool cacheable =
-            !(usesLoopLocal || usesProcedural || widthContext > 0);
+            !(functionValues || usesLoopLocal || usesProcedural || widthContext > 0);
         auto addNodeForExpr = [&](ExprNode node) -> ExprNodeId {
             return addNode(cacheable ? &expr : nullptr, std::move(node));
         };
@@ -11373,6 +11745,10 @@ private:
             {
                 const std::string name =
                     normalizeSystemTaskName(call->getSubroutineName());
+                if (isPlusarg(*call)) {
+                    PlusargCondition condition;
+                    return lowerPlusarg(*call, condition);
+                }
                 if (name == "bits")
                 {
                     const auto args = call->arguments();
@@ -11663,6 +12039,9 @@ private:
                     {
                         return dpiResult;
                     }
+                }
+                else if (*subroutine) {
+                    return lowerAutomaticFunction(*call, **subroutine);
                 }
             }
         }
@@ -12846,9 +13225,24 @@ private:
 
         // Get the register symbol
         PlanSymbolId regSym = target.target;
+        if (eventContext.hasPlusargs) {
+            plusargFlags.erase(regSym.index);
+            if (currentPathGuard() != kInvalidPlanIndex && !initialPlusarg) {
+                reportUnsupported(expr, "Unsupported conditional assignment in a plusarg initial block");
+                return true;
+            }
+        }
+        if (recordInitialPlusarg(regSym, expr.right())) return true;
 
         // Try to extract init value from RHS
         std::string initValue = tryExtractInitValue(expr.right());
+        if (initValue.empty() && eventContext.hasPlusargs) {
+            if (auto literal = initialLiteral(expr.right()))
+                lowering.registerInits.push_back({regSym, *literal, expr.sourceRange.start()});
+            else
+                reportUnsupported(expr, "Expected a constant or direct plusarg initializer");
+            return true;
+        }
         if (initValue.empty()) {
             // Complex expression - will be ignored by emitter with warning
             return false;
@@ -13073,6 +13467,7 @@ public:
             std::unordered_set<const slang::ast::ValueSymbol*> assignedSymbols;
             bool hasHier = false;
             bool hasTaskCall = false;
+            bool hasPlusargs = false;
 
             void handle(const slang::ast::NamedValueExpression& expr)
             {
@@ -13169,6 +13564,7 @@ public:
             {
                 hasTaskCall |= expr.type->isVoid();
                 hasTaskCall |= isImportedCall(expr);
+                hasPlusargs |= isPlusarg(expr);
                 visitDefault(expr);
             }
 
@@ -13181,9 +13577,11 @@ public:
 
         InitialSymbolCollector collector;
         block.getBody().visit(collector);
+        eventContext.hasPlusargs = collector.hasPlusargs;
+        plusargFlags.clear();
         // Script evaluation can accept a task call without emitting its
         // runtime action. Lower such blocks through the statement visitor.
-        if (collector.hasHier || collector.hasTaskCall)
+        if (collector.hasHier || collector.hasTaskCall || collector.hasPlusargs)
         {
             return false;
         }
@@ -20903,20 +21301,21 @@ private:
         {
             return;
         }
-        const RegisterInit* finalInit = nullptr;
+        dialect::grh::InitSpec steps;
         for (const auto& init : lowering_.registerInits)
         {
             if (init.reg.index != reg.index)
             {
                 continue;
             }
-            finalInit = &init;
+            if (init.kind == dialect::grh::InitKind::Constant) {
+                steps.clear();
+                steps.push_back(literalInit(init.initValue, init.kind));
+            } else {
+                steps.push_back({init.kind, init.initValue, {}, init.format});
+            }
         }
-        if (!finalInit)
-        {
-            return;
-        }
-        dialect::grh::setStateInitSpec(graph_, op, {literalInit(finalInit->initValue, dialect::grh::InitKind::Constant)});
+        if (!steps.empty()) dialect::grh::setStateInitSpec(graph_, op, steps);
     }
 
     bool ensureMemoryOp(PlanSymbolId memory, SignalId signal, slang::SourceLocation location)

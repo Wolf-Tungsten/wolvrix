@@ -241,7 +241,7 @@ class Unknowns {
                 auto& domain = states[id];
                 for (const auto& step : grh::stateInitSpec(g, id)) {
                     if (step.kind == grh::InitKind::Readmem) domain = Domain::MayXZ;
-                    else if (step.kind != grh::InitKind::Random && !step.random)
+                    else if (step.kind != grh::InitKind::Random && step.kind != grh::InitKind::PlusargValue && !step.random)
                         domain = std::max(domain, literalDomain(step.value));
                 }
             }
@@ -689,7 +689,14 @@ class Mapper {
                 b[i].value = "'0";
                 continue;
             }
-            if (a[i].kind != grh::InitKind::Constant && a[i].kind != grh::InitKind::Fill)
+            if (a[i].kind == grh::InitKind::PlusargValue) {
+                b[i].kind = grh::InitKind::PlusargMatch;
+                b[i].format.resize(b[i].format.size() - 2);
+                b[i].value = "'0";
+                continue;
+            }
+            if (a[i].kind != grh::InitKind::Constant && a[i].kind != grh::InitKind::Fill &&
+                a[i].kind != grh::InitKind::PlusargMatch && a[i].kind != grh::InitKind::PlusargMiss)
                 throw std::invalid_argument("unsupported four-state initializer for " + name);
             const auto width = a[i].kind == grh::InitKind::Fill ? type.leafWidth() : type.width;
             std::tie(a[i].value, b[i].value) = encode(a[i].value, width);

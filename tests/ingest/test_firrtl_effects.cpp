@@ -29,6 +29,8 @@ void annotations() {
         require(location && location->line == 3 && location->sourceLine.find("class") != std::string::npos,
                 "annotation error does not point to its JSON record");
     };
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>missing","resetType":"async"})JSON", "not an input port");
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>rst","resetType":"unknown"})JSON", "asynchronous reset input");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top","extra":"x"})JSON", "annotation fields");
     reject(R"JSON({"class":"firrtl.transforms.NoDedupAnnotation","target":"~|top>field"})JSON", "module target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top|other"})JSON", "annotation target");
@@ -191,6 +193,101 @@ int main(){for(int i=0;i<3;++i){GrhSIM_top m;m.init();m.en=0;m.a__DOT__x=65;m.a_
     error("probe-vector-connect", "    input a : Probe<UInt<8>>[2]\n    output b : Probe<UInt<8>>[2]\n    connect b, a\n", "probes require define");
     error("probe-invalidate-undefined", "    wire p : Probe<UInt<8>>\n    invalidate p\n", "not fully initialized");
 }
+void nodePruning() {
+    const auto path = artifact("firrtl-fixtures") / "prune-nodes.fir";
+    std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
+circuit top :%[[{"class":"firrtl.transforms.DontTouchAnnotation","target":"~|top>anchor"}]]
+  layer Verification, bind :
+    layer Assert, inline :
+  module child :
+    input in : UInt<8>
+    output out : UInt<8>
+    node inverted = not(in)
+    connect out, inverted
+  public module top :
+    input clk : Clock
+    input data : UInt<8>
+    output out : UInt<8>
+    output readback : UInt<8>
+    node address = bits(data, 2, 2)
+    cmem storage : UInt<8>[2]
+    write mport writer = storage[address], clk
+    connect writer, data
+    read mport reader = storage[address], clk
+    connect readback, reader
+    node dead = not(data)
+    node unused = not(dead)
+    wire discarded : UInt<8>
+    connect discarded, xor(data, UInt<8>(3))
+    node observed = bits(data, 0, 0)
+    node check = not(observed)
+    node kept = not(data)
+    node anchor = not(kept)
+    node clockAlias = clk
+    reg state : UInt<8>, clockAlias
+    node gate = bits(data, 1, 1)
+    when gate :
+      connect state, data
+    node alias = state
+    node result = not(alias)
+    inst unit of child
+    connect unit.in, result
+    connect out, unit.out
+    layerblock Verification :
+      layerblock Assert :
+        assert(clk, check, UInt<1>(1), "check")
+)FIR";
+    for (const auto threads : {1, 4}) {
+        for (const auto mode : {"raw", "prune", "assert", "trace", "coverage", "semantic"}) {
+            const std::string_view selection = mode;
+            ingest::IngestRequest request;
+            request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+            request.firrtl.nodeAnnotations = selection == "semantic";
+            request.firrtl.lowerThreads = threads;
+            std::string error;
+            if (selection != "raw") require(request.generation.parse("-gen-ingest-prune-nodes=1", error), error);
+            if (selection == "trace") require(request.generation.parse("-gen-nets=*", error), error);
+            if (selection == "coverage") require(request.generation.parse("-gen-coverage=branch", error), error);
+            if (selection == "assert") request.firrtl.enabledLayers = {"Verification.Assert"};
+            auto result = ingest::readSources(request);
+            require(result.success(), diagnostics(result));
+            const auto& graph = *result.design->findGraph("top");
+            const bool prune = selection == "prune" || selection == "assert";
+            require(bool(result.design->findGraph("child")->findValue("inverted")), "lost child output dependency");
+            for (const auto name : {"kept", "anchor", "clockAlias", "gate", "result", "address"})
+                require(bool(graph.findValue(name)), "observable dependency lost");
+            for (const auto name : {"unused", "dead"})
+                require(bool(graph.findValue(name)) == !prune, "dead node pruning changed observability");
+            for (const auto name : {"observed", "check"})
+                require(bool(graph.findValue(name)) == (selection != "prune"), "wrong assertion cone");
+            valid(*result.design);
+            if (prune) {
+                require(graph.findValue("alias") && graph.findValue("discarded"), "strict lowering lost a driver");
+                constexpr std::string_view arguments[]{"-all-graphs", "-prune-local"};
+                runPass(*result.design, {.keepDeclaredSymbols = false}, "grhsim-simplify-two-state-map", arguments, true);
+                require(!graph.findValue("discarded") && graph.findValue("anchor") && graph.findValue("result"),
+                        "local pruning must preserve DontTouch and instance input drivers");
+                require(count(graph, ::wolvrix::lib::dialect::grh::op::systemTask) == (selection == "assert"),
+                        "local pruning lost an enabled effect");
+            }
+        }
+    }
+    std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  public module top :
+    input data : UInt<8>
+    node unused = bits(data, 8, 0)
+)FIR";
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+    request.firrtl.nodeAnnotations = false;
+    request.firrtl.lowerThreads = 4;
+    std::string error;
+    require(request.generation.parse("-gen-ingest-prune-nodes=1", error), error);
+    const auto invalid = ingest::readSources(request);
+    require(!invalid.success() && diagnostics(invalid).find("bits range") != std::string::npos,
+            "dead nodes must still receive strict width checks");
+}
 void layers(const std::filesystem::path& output) {
     const auto path = artifact("firrtl-fixtures") / "effects-layers.fir";
     std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
@@ -340,6 +437,7 @@ void test() {
     ordered(output);
     sourceLines();
     annotations();
+    nodePruning();
     probes(output); layers(output);
     terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
     terminal(output, "stop-negative", "stop(clk, en, -1)", 255, "");

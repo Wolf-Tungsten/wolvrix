@@ -114,7 +114,7 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
                                      const FirrtlOptions& options);
 std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<const Source> source,
                                                               std::size_t module,
-                                                              const FirrtlOptions& options);
+                                                              const FirrtlOptions& options, bool discardBody = false);
 
 // Reduced Boolean DAG used for path coverage, independently of emitted RTL ops.
 class Guards {
@@ -225,6 +225,7 @@ public:
               const std::map<std::string, ModuleSignature>* interfaces = nullptr);
     void analyze(bool allowUnknownWidths = false);
     InterfaceSummary interfaceSummary();
+    std::vector<bool> reachableExpressions(std::span<const std::string_view> roots) const;
     bool analyzed() const noexcept { return analyzed_; }
     TypePtr expression(ExprId id);
     std::vector<Leaf> leaves(TypePtr type, int flow = 1) const;
@@ -284,14 +285,18 @@ private:
     std::vector<std::function<void()>> checks_;
     std::vector<TypePtr> conditions_;
     std::vector<int> conditionGuards_;
-    std::unordered_map<std::string, StmtId> nodeDeclarations_;
-    std::unordered_map<std::string, std::string> nodeLayers_;
+    struct NodeSite {
+        StmtId statement;
+        std::string layer;
+    };
+    std::unordered_map<std::string_view, NodeSite> nodeDeclarations_;
     std::unordered_set<std::string> activeNodes_;
     std::unordered_set<std::string> knownLayers_;
     std::vector<std::string> enabledLayers_;
     std::string activeLayer_;
     bool analyzed_ = false;
     bool summarizing_ = false;
+    std::vector<bool> summaryLive_;
     bool captureSummaryConnections_ = false;
     std::vector<InterfaceCheck> summaryChecks_;
     const std::map<std::string, ModuleSignature>* interfaces_;
@@ -341,8 +346,9 @@ ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
 ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
                             core::Graph& graph, const FirrtlOptions& options,
                             const std::map<std::string, ModuleSignature>* interfaces = nullptr);
+struct AnnotationIndex;
 ModuleSignature lowerModule(Semantics& semantics, core::Graph& graph,
-                            const FirrtlOptions& options);
+                            const FirrtlOptions& options, const AnnotationIndex& annotations);
 
 } // namespace wolvrix::lib::ingest::firrtl::detail
 #endif

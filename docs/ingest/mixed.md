@@ -28,6 +28,26 @@ and resource paths use `input_root`; slang option paths retain slang semantics.
 An empty top list with FIRRTL inputs selects their circuit main modules.
 `node_annotations` defaults to `True`; the bounded bringup configuration below
 shows how to disable these optional source associations explicitly.
+
+For private two-state models with FIRRTL-only inputs, the GRHSIM driver passes
+`-gen-ingest-prune-nodes=1` unless tracing, coverage, snapshot, backdoor or
+reconstruction requires the original design. Raw ingest and mixed SV/FIRRTL
+inputs keep all nodes by default.
+After semantic and width checks, lowering walks the operands of all
+active non-node statements and `DontTouch` targets backwards through node
+definitions. Only unreachable pure nodes are omitted. In particular, every
+connection (including instance inputs), state update, memory access, guard
+and enabled effect remains a root. Nodes used only by a disabled assertion
+layer need not become GRH values, even if declared outside the layer.
+Interface inference also follows active non-node operands and retains node
+expressions containing muxes because the arms may unify abstract resets.
+Strict analysis still checks *all* active definitions, including unused ones.
+Positive primitive and mux widths with fixed operands are evaluated directly;
+unknown or zero results still use the width solver. Private lowering shares
+identical binary scalar constants per module and can bind a fresh single-result
+operation directly to a named node. References to existing values and shared
+constants keep their own drivers.
+
 `lower_threads` defaults to `1`. Values greater than one create a fixed worker
 pool for the transaction. Workers take reachable FIRRTL modules from a shared
 queue and lower each directly into its own graph in the final design; a worker
@@ -63,8 +83,11 @@ generated SV wrapper passes parameters to slang and is discarded after importing
 the implementation. Integer width, sign and all bits are preserved; strings,
 reals and raw SV string parameters remain distinct.
 
-The validation, interface-summary and lowering paths share the same parsed
-module body within a transaction. Cached parse failures retain their original
+Normally validation, interface inference and lowering share a parsed body.
+In private pruning mode, for sources of at least 128 MiB the scan releases
+successful bodies with at least 32,768 expressions after summarizing them.
+Only reachable bodies are parsed again, on demand in the lowering worker.
+The interface fixed point reuses the summary without reparsing. Cached parse failures retain their original
 source-aware diagnostics. The public owning parser API can still return a
 copy for callers that need independent mutable storage.
 
@@ -192,7 +215,17 @@ including unused records; unknown observable annotations fail. Only reachable
 extmodule sources are passed to slang. Resource roots are explicit; missing or
 ambiguous resources fail. Inline paths must be relative without parent traversal.
 Sources materialize under `ptmp/firrtl-ingest/transactions/`, preserving relative
-inline filenames. Identical records deduplicate; conflicting filenames fail.
+inline filenames. Identical records deduplicate. Two different texts sharing
+a filename can also deduplicate when their only directives are conditional
+compilation guards and slang produces identical token kinds and spellings
+under the current defines and preceding sources. Otherwise the collision
+fails; changing a define can expose a real conflict.
+
+The SV expression lowerer can inline straight-line automatic functions with
+integral input arguments, local blocking assignments and an integral result.
+Each call has independent local values. Assign the function name or use a
+final `return`. Static state, output arguments, control flow, nonlocal writes
+and nested user calls in the function body are not supported by this path.
 
 `ingest.dependencies` records FIRRTL content, actual SV/include contents,
 annotations, source content, slang arguments and specialization identities.
@@ -200,6 +233,11 @@ Generated source entries use content hashes instead of transaction paths.
 Repeated reads have stable dependencies. FNV-1a hashes identify content; they
 are not cryptographic integrity checks. `firrtl.boundExternalAnnotations` records
 used payloads and `firrtl.pendingExternalAnnotations` retains unused payloads.
+These three entries share immutable storage across graphs until metadata is
+modified. `findMetadata(key)` borrows a value until the next metadata mutation;
+`metadata(key)` returns an owning copy. Use `metadataSegments()` to enumerate
+entries in order without requesting the contiguous copy made by `metadata()`.
+The per-graph JSON representation is unchanged.
 
 Node member/root attributes survive imports and hierarchy flattening, retaining
 individual instance path components. Full GSIM-style node CSE and nonsink node
@@ -278,7 +316,10 @@ defaults to `1000000` generic slow allocations between whole-heap scans and
 accepts integers in `[1, 1000000]`. The library sets this default once during
 initialization. Explicit `MIMALLOC_GENERIC_COLLECT` settings retain precedence;
 the bundled allocator clamps `0` to `1`, which increases scan frequency.
-Delayed-free maintenance between these scans remains enabled.
+Delayed-free maintenance between these scans remains enabled. For graphs of
+at least 250,000 operations the bundled allocator is also asked to release
+unused pages before hierarchy expansion, after simulation import and before
+simplification verification. These requests do not change allocator options.
 
 Imported/shared allocator defaults are managed by the embedding application.
 `SLANG_USE_MIMALLOC=OFF` disables Slang's global replacement while retaining

@@ -53,6 +53,7 @@ constexpr Definition definitions[] = {
     {"hot-plain-remote-toggle", Kind::Fraction},
     {"hot-tage-damp", Kind::Fraction},
     {"ingest-profile", Kind::Boolean},
+    {"ingest-prune-nodes", Kind::Boolean},
     {"ingest-transaction-dir", Kind::Text},
     {"island-clone", Kind::Boolean},
     {"island-clone-budget", Kind::Fraction},

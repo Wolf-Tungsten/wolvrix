@@ -100,9 +100,11 @@
 | --- | --- | --- | --- |
 | `-all-graphs` | 关闭 | 展平前投影全部模块，S-01 | `grhsim-simplify-two-state-map` |
 | `-simplify-leaves` | 关闭 | 仅配合 `-all-graphs` 在二态投影后先化简无环 FIRRTL 纯组合叶模块，S-01 | `grhsim-simplify-two-state-map` |
+| `-prune-local` | 关闭 | 仅配合 `-all-graphs` 在二态投影前清理通过局部环检查的 FIRRTL 模块的无用驱动链，S-01 | `grhsim-simplify-two-state-map` |
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-reconstruct-*`、`grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `--generation-option`、`--event-staged-generation-option`、`GRHSIM_GENERATION_OPTIONS` | 内部驱动可重复传入 `名称=值` | 分阶段转发原生参数，其余转换为公共生成参数；发布入口不提供此选项 | — |
 | `-gen-ingest-transaction-dir` | 默认系统临时目录 | 混合前端事务临时文件的父目录 | — |
+| `-gen-ingest-prune-nodes` | 关闭；纯 FIRRTL 私有二态模型自动开启 | 语义检查后跳过不可达的纯 FIRRTL node；保留有效语句、实例输入和 DontTouch 的依赖，波形、覆盖率和语义树路径不裁剪 | — |
 | `-gen-ingest-profile`、`-gen-flatten-profile` | 关闭 | 混合输入和层次展平的计时诊断。显式生成请求不继承通用工具的诊断环境设置 | — |
 | `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE`、`GRHSIM_PARTITION_EXPRESSION_CAPACITY`、`GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING` | Make 默认 0 | 显式转发对应公共生成参数 | — |
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | Make 默认 1、0.10、0 | 显式转发共享值拆分参数 | — |

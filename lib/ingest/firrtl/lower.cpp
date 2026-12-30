@@ -1,4 +1,5 @@
 #include "core/generation_options.hpp"
+#include "annotations.hpp"
 #include "semantic.hpp"
 #include "../coverage.hpp"
 #include "dialect/grh/builders.hpp"
@@ -144,7 +145,7 @@ class Lowerer {
 public:
     Lowerer(Semantics& semantics, core::Graph& graph, const FirrtlOptions& options)
         : semantics_(semantics), graph_(graph), options_(options), sourceFile_(semantics.source.path().generic_string()) {}
-    ModuleSignature run();
+    ModuleSignature run(const AnnotationIndex* annotations = nullptr);
 private:
     Semantics& semantics_;
     core::Graph& graph_;
@@ -162,6 +163,9 @@ private:
     // Empty field paths (including arrays) use one hash lookup. Both the key
     // storage and Driver addresses belong to stable, never-erased map nodes.
     std::unordered_map<std::string_view, Driver*> rootDrivers_;
+    bool privateModel_ = false;
+    ValueId lastTemporary_;
+    std::unordered_map<std::string, ValueId> constants_;
     std::vector<Driver*> pendingUpdates_;
     std::map<LeafKey, core::SemanticId, LeafKeyLess> semanticLeaves_;
     std::map<std::pair<core::SemanticPathId, std::string>, core::SemanticPathId> semanticPaths_;
@@ -381,11 +385,20 @@ ValueId Lowerer::op(OperationKind kind, const LogicalType& type, std::span<const
     graph_.setOpAndValueSrcLocView(operation, result, location(range));
 
     setOpSemantic(operation);
+    lastTemporary_ = result;
     return result;
 }
 ValueId Lowerer::constant(const LogicalType& type, std::string bits, Range range) {
+    if (!type.width) return {};
+    auto literal = std::to_string(type.width) + (type.isSigned ? "'sb" : "'b") + bits;
+    const bool share = privateModel_ && type.shape.empty() && type.domain == core::LogicDomain::FourState &&
+                       bits.find_first_not_of("01") == std::string::npos;
+    if (share) {
+        if (const auto found = constants_.find(literal); found != constants_.end()) return found->second;
+    }
     const auto value = op(::wolvrix::lib::dialect::grh::op::constant, type, {}, range);
-    if (value) graph_.setAttr(graph_.valueDef(value), "constValue", std::to_string(type.width) + (type.isSigned ? "'sb" : "'b") + bits);
+    if (share) constants_.emplace(literal, value);
+    graph_.setAttr(graph_.valueDef(value), "constValue", std::move(literal));
     return value;
 }
 ValueId Lowerer::number(int64_t value, int32_t width, Range range) {
@@ -1750,7 +1763,7 @@ void Lowerer::instances() {
         }
     }
 }
-ModuleSignature Lowerer::run() {
+ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     const auto& module = semantics_.body.interface;
     ModuleSignature signature; signature.language = SourceLanguage::Firrtl;
     signature.name = module.name; signature.sourceUnit = semantics_.source.unit();
@@ -1771,15 +1784,40 @@ ModuleSignature Lowerer::run() {
     if (options_.nodeAnnotations)
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
-    std::set<std::string> names; std::vector<std::string> elided;
+    std::unordered_set<std::string> names; std::vector<std::string> elided;
+    names.reserve(semantics_.declarationOrder.size());
     const bool traceNets = core::generationOption("nets") != nullptr;
+    std::vector<bool> live;
+    if (annotations && !semanticTree && !traceNets && !core::generationOption("waveform") &&
+        !core::generationOption("coverage") && core::generationFlag("ingest-prune-nodes")) {
+        privateModel_ = true;
+        std::vector<std::string_view> roots;
+        for (const auto index : moduleAnnotations(semantics_.source, semantics_.body.interface.name, *annotations)) {
+            const auto& record = annotations->records[index];
+            if (record.kind != "firrtl.transforms.DontTouchAnnotation") continue;
+            const auto separator = record.target.find('>');
+            if (separator == std::string::npos) continue;
+            const auto target = std::string_view(record.target).substr(separator + 1);
+            roots.push_back(target.substr(0, target.find_first_of(".[")));
+        }
+        live = semantics_.reachableExpressions(roots);
+    }
+    const auto unused = [&](const Declaration& declaration) {
+        return !live.empty() && declaration.definition && !live[*declaration.definition];
+    };
     rootDrivers_.reserve(semantics_.declarationOrder.size());
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);
+        if (unused(declaration) && (declaration.type->kind == TypeKind::UInt || declaration.type->kind == TypeKind::SInt)
+            && semantics_.width(declaration.type) > 0) {
+            if (!names.insert(name).second) throw Error(declaration.range, "flattened FIRRTL name collision '" + name + "'");
+            continue;
+        }
         for (const auto& leaf : semantics_.leavesCached(declaration.type, declaration.flow)) {
             auto symbol = name; for (const auto& field : leaf.fields) symbol += "__DOT__" + field;
             if (!names.insert(symbol).second) throw Error(declaration.range, "flattened FIRRTL name collision '" + symbol + "'");
             const auto type = logical(leaf); ValueId value;
+            if (type.width && unused(declaration)) continue;
             core::SemanticId semantic = 0;
             if (semanticTree)
                 semantic = semanticLeaf(name, leaf.fields);
@@ -1868,14 +1906,23 @@ ModuleSignature Lowerer::run() {
     }
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);
-        if (!declaration.definition) continue;
+        if (!declaration.definition || unused(declaration)) continue;
         for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
             auto& driver = findDriver(name, leaf.fields);
             if (!driver.value) continue;
             currentSemantic_ = driver.semantic;
             core::SemanticId directSource = 0;
+            lastTemporary_ = {};
             const auto rhs = expression(*declaration.definition, leaf.fields, &directSource);
-            drive(driver.value, rhs, declaration.range, true, directSource);
+            const auto producer = privateModel_ && rhs && rhs == lastTemporary_ ? graph_.valueDef(rhs) : core::OperationId{};
+            if (producer && !graph_.valueSymbol(rhs).valid() && graph_.valueUsers(rhs).empty() &&
+                graph_.opKind(producer) != dialect::grh::op::constant && graph_.opResults(producer).size() == 1 &&
+                graph_.sameValueType(rhs, driver.value)) {
+                graph_.replaceResult(producer, 0, driver.value);
+                if (!graph_.eraseValue(rhs)) throw std::logic_error("cannot remove FIRRTL node temporary");
+            } else {
+                drive(driver.value, rhs, declaration.range, true, directSource);
+            }
             currentSemantic_ = 0;
         }
     }
@@ -2029,8 +2076,8 @@ ModuleSignature lowerModule(const Source& source, const ModuleBody& body,
 }
 
 ModuleSignature lowerModule(Semantics& semantics, core::Graph& graph,
-                            const FirrtlOptions& options) {
+                            const FirrtlOptions& options, const AnnotationIndex& annotations) {
     if (!semantics.analyzed()) throw std::logic_error("FIRRTL lowering requires analyzed semantics");
-    return Lowerer(semantics, graph, options).run();
+    return Lowerer(semantics, graph, options).run(&annotations);
 }
 } // namespace wolvrix::lib::ingest::firrtl::detail

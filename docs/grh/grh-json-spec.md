@@ -236,7 +236,8 @@ Python `Session.semantic_stats` 直接遍历已加载 Graph，返回 `trees/root
 - GRHSIM 使用 `grhsim.edgeDetect` 等注册 op 名称，op 的 `grhsim.partition:string[]` 保存其分区归属。仿真流程检查转换结果和虚拟归属，并从执行配置恢复运行边界。
 - 状态的完整类型使用声明 attrs 的 `width/isSigned/valueType/domain/shape`。
   typed InitSpec 保存为等长数组 `initSpecKinds/Values/Files/Formats/Starts/Counts/Seeds/HasSeeds/Random`，
-  数组完整键名均带 `initSpec` 前缀。kind 是 const/fill/readmem/random；start/count=-1
+  数组完整键名均带 `initSpec` 前缀。kind 是 const/fill/readmem/random 或
+  [标量 plusarg 步骤](grh-ir.md#plusarg-初始化) plusarg-match/plusarg-miss/plusarg-value；start/count=-1
   表示省略，hasSeeds 区分缺省 seed 与 seed=0。数组顺序就是初始化覆盖顺序。
   声明省略整组属性时表示没有显式初始化步骤。`setStateInitSpec` 写入这组属性。
 

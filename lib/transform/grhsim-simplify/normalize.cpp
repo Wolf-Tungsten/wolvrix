@@ -566,10 +566,9 @@ public:
     ValueSources() = default;
 
     explicit ValueSources(const Graph& graph) {
-        const auto metadata = graph.metadata();
-        const auto annotation = std::ranges::find(metadata, valueSourcesMetadata, &AttrKV::key);
-        if (annotation == metadata.end()) return;
-        const auto* rows = std::get_if<std::vector<std::string>>(&annotation->value);
+        const auto* annotation = graph.findMetadata(valueSourcesMetadata);
+        if (!annotation) return;
+        const auto* rows = std::get_if<std::vector<std::string>>(annotation);
         if (!rows || rows->size() % 2 != 0)
             throw std::runtime_error("Invalid stage-one value source annotations");
         paths_.reserve(rows->size() / 2);

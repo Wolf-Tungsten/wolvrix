@@ -1161,6 +1161,18 @@ A7 select-state-stores 重新推导，不属于 IR 语义。
 声明可携带有序的 `InitSpec`。JSON 使用 [`initSpec` 属性数组](grh-json-spec.md#加载与校验)
 表示各步骤。
 
+**Plusarg 初始化**<a id="plusarg-初始化"></a>
+
+以下步骤只作用于标量声明，不增加读写端口的操作数。无范围、文件或随机种子。
+若首步为条件步骤，先补声明类型的默认值。按顺序执行，未满足条件时不改变此前的值。
+
+- `plusarg-match` / `plusarg-miss`：`format` 为不含前导 `+` 的前缀，`value` 为命中 / 未命中时写入的常量。
+- `plusarg-value`：`format` 为前缀加末尾转换符；`value` 留空。取第一个匹配前缀的参数，转换其剩余部分并写入声明。
+
+例如 `initial if (!$value$plusargs("limit=%d", limit)) limit = 19;` 表示为
+`plusarg-value(format="limit=%d")`，再执行 `plusarg-miss(format="limit=", value="19")`。
+输入 `+limit=42` 得 42，空参数列表得 19。
+
 **shape 语义**:
 
 `shape` 非空时，寄存器是 `width / ∏shape` 位元素的多维数组（行主序，canonical index 0 =

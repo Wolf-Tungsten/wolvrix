@@ -2,6 +2,7 @@
 
 #include "../grhsim-stats.hpp"
 #include "core/attributes.hpp"
+#include "core/detail/allocator.hpp"
 #include "core/op_definition.hpp"
 #include "core/store.hpp"
 #include "dialect/grh/builders.hpp"
@@ -293,6 +294,7 @@ struct Options {
     bool compactSparse = false;
     bool allGraphs = false;
     bool simplifyLeaves = false;
+    bool pruneLocal = false;
     StateOptions state;
     CanonicalOptions canonical;
     WordMatchOptions wordMatch;
@@ -387,6 +389,14 @@ public:
                     if (imported(*graph))
                         throw std::invalid_argument("Two-state mapping requires a graph before stage-one import");
                     const bool simplifyLeaf = options_.simplifyLeaves && !keepDeclared && graph->localCyclesChecked();
+                    if (options_.pruneLocal && !keepDeclared && graph->localCyclesChecked() &&
+                        !graph->semanticTree() && graph->findMetadata("firrtl.version")) {
+                        const auto before = graph->operations().size();
+                        if (eliminateDeadCode(*graph, 1, true, true)) {
+                            result.changed = true;
+                            if (before > 2 * graph->operations().size()) graph->compactForRewrite();
+                        }
+                    }
                     result.changed |= options_.fourState ?
                         mapFourState(*graph, options_.variant,
                                      options_.randomizeInitialX ? PowerUp::ResidualX :
@@ -399,6 +409,7 @@ public:
                 }
                 if (options_.step == Step::Import) {
                     result.changed |= importGraph(*graph, options_.threads);
+                    core::detail::collectAfterLargePhase(graph->operations().size());
                     continue;
                 }
                 if (!imported(*graph))
@@ -452,6 +463,7 @@ public:
                         result.changed |= optimizeState(*graph, options_.threads, stateOptions);
                         break;
                     case Step::Verify:
+                        core::detail::collectAfterLargePhase(graph->operations().size());
                         for (const auto& issue : verifyGraph(*graph, options_.threads)) {
                             error(*graph, issue);
                             result.failed = true;
@@ -585,6 +597,10 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         if (argument == "-simplify-leaves" && options.step == Step::Projection && seen.insert(key).second) {
             options.simplifyLeaves = true;
+            continue;
+        }
+        if (argument == "-prune-local" && options.step == Step::Projection && seen.insert(key).second) {
+            options.pruneLocal = true;
             continue;
         }
         if (argument == "-compact-sparse" && options.step == Step::Cheapen && seen.insert(key).second) {
@@ -743,8 +759,8 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         error = "Cannot combine -all-graphs with -top";
         return nullptr;
     }
-    if (options.simplifyLeaves && (!options.allGraphs || options.fourState)) {
-        error = "-simplify-leaves requires -all-graphs and two-state projection";
+    if ((options.simplifyLeaves || options.pruneLocal) && (!options.allGraphs || options.fourState)) {
+        error = "-simplify-leaves and -prune-local require -all-graphs and two-state projection";
         return nullptr;
     }
     if (options.packedLogic && (!options.fourState || !options.variant.empty())) {

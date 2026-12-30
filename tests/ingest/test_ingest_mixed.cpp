@@ -303,6 +303,28 @@ circuit top :
     const auto reset = oracle.eval({{"arst", 1}});
     require(slang::SVInt::fromString(reset.outputs.at("q")).as<uint64_t>() == 7,
         "hierarchical reset did not fire independently of the clock");
+
+    const auto sidecar = artifact("ingest-mixed") / "full-reset.json";
+    std::ofstream(sidecar) << R"([{"class":"circt.FullResetAnnotation","target":"~|leaf>rst","resetType":"async"}])";
+    hierarchical.firrtl.annotationFiles.push_back(sidecar.string());
+    std::ifstream input(path);
+    const std::string original(std::istreambuf_iterator<char>{input}, {});
+    const auto annotated = [&](std::string_view replacement) {
+        auto text = original;
+        text.replace(text.find("arst : AsyncReset"), std::string("arst : AsyncReset").size(), replacement);
+        std::ofstream(path) << text;
+        return ingest::readSources(hierarchical);
+    };
+    auto inferred = annotated("arst : Reset");
+    require(inferred.success(), diagnostics(inferred));
+    const auto top = std::find_if(inferred.modules.begin(), inferred.modules.end(),
+        [](const auto& signature) { return signature.name == "top"; });
+    require(top != inferred.modules.end() && top->ports.at(1).sourceType == "AsyncReset",
+            "FullResetAnnotation did not constrain the parent reset");
+    auto conflict = annotated("arst : UInt<1>");
+    require(!conflict.success() && diagnostics(conflict).find("both synchronous and asynchronous") != std::string::npos,
+            "FullResetAnnotation masked a synchronous parent reset");
+    std::ofstream(path) << original;
 }
 void externalReset() {
     const auto output = artifact("ingest-mixed");
@@ -990,6 +1012,32 @@ circuit top :
 )FIR";
     auto result = read(path); require(result.success(), diagnostics(result));
     require(result.design->graphs().size()==2, "hierarchy dependency was not lowered");
+    {
+        const auto& top = *result.design->findGraph("top");
+        const auto& leaf = *result.design->findGraph("leaf");
+        const auto common = top.metadataSegments().back();
+        require(common.size() == 3 && common.data() == leaf.metadataSegments().back().data(),
+                "transaction metadata was copied per graph");
+        const auto dependencies = top.metadata("ingest.dependencies");
+        require(dependencies && dependencies == leaf.metadata("ingest.dependencies"),
+                "missing common metadata on child graph");
+        auto copy = result.design->clone();
+        auto& child = *copy.findGraph("leaf");
+        require(child.metadataSegments().back().data() == common.data(), "clone copied immutable metadata");
+        {
+            auto checkpoint = child.checkpointMutation();
+            require(child.eraseMetadata(child.metadata().back().key), "cannot erase common entry");
+            child.setMetadata("ingest.dependencies", false);
+            require(child.metadata("ingest.dependencies") != dependencies &&
+                    copy.findGraph("top")->metadata("ingest.dependencies") == dependencies &&
+                    leaf.metadata("ingest.dependencies") == dependencies, "graph mutation escaped into shared metadata");
+        }
+        require(child.metadataSegments().back().data() == common.data() &&
+                child.metadata("ingest.dependencies") == dependencies, "rollback lost common metadata");
+        auto restored = roundTrip(copy);
+        require(restored.findGraph("leaf")->metadata("ingest.dependencies") == dependencies,
+                "child metadata lost in serialization");
+    }
     ::wolvrix::lib::core::SessionStore session; pass(*result.design, session, "hier-flatten");
     const auto& flattened = *result.design->findGraph("top");
     require(flattened.semanticTree(), "hierarchy lost its SemanticTree");

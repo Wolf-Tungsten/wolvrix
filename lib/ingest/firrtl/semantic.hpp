@@ -2,6 +2,9 @@
 #define WOLVRIX_FIRRTL_SEMANTIC_HPP
 
 #include "internal.hpp"
+#include "slang/util/FlatMap.h"
+
+#include <deque>
 
 #include <functional>
 #include <map>
@@ -234,21 +237,23 @@ struct SemanticNameEqual {
 
 class Semantics {
 public:
+    using InterfaceIndex = slang::flat_hash_map<std::string_view, const ModuleSignature*>;
     Semantics(const Source& source, const ModuleBody& body, const FirrtlOptions& options,
-              const std::map<std::string, ModuleSignature>* interfaces = nullptr);
+              const std::map<std::string, ModuleSignature>* interfaces = nullptr,
+              const InterfaceIndex* index = nullptr);
     void analyze(bool allowUnknownWidths = false);
     InterfaceSummary interfaceSummary();
     std::vector<bool> reachableExpressions(std::span<const std::string_view> roots) const;
     bool analyzed() const noexcept { return analyzed_; }
-    TypePtr expression(ExprId id);
-    std::vector<Leaf> leaves(TypePtr type, int flow = 1) const;
-    const std::vector<Leaf>& leavesCached(TypePtr type, int flow = 1) const;
-    int64_t width(TypePtr type) const;
+    const TypePtr& expression(ExprId id);
+    std::vector<Leaf> leaves(const TypePtr& type, int flow = 1) const;
+    const std::vector<Leaf>& leavesCached(const TypePtr& type, int flow = 1) const;
+    int64_t width(const TypePtr& type) const;
     int64_t total(const Leaf& leaf) const;
-    TypeKind resolvedKind(TypePtr type) const;
-    uint32_t resetGroup(TypePtr type) const;
-    unsigned resetConstraint(TypePtr type) const;
-    TypePtr projected(TypePtr type, const std::vector<std::string>& fields) const;
+    TypeKind resolvedKind(const TypePtr& type) const;
+    uint32_t resetGroup(const TypePtr& type) const;
+    unsigned resetConstraint(const TypePtr& type) const;
+    TypePtr projected(const TypePtr& type, const std::vector<std::string>& fields) const;
     std::optional<int64_t> staticIndex(ExprId id) const;
     std::string expressionKey(ExprId id) const;
     bool constantValue(ExprId id) const;
@@ -286,10 +291,24 @@ private:
     mutable bool constantDriversReady_ = false;
     mutable std::map<ConstantLeaf, std::vector<ConstantDriver>> constantDrivers_;
     mutable std::map<ConstantSelection, bool> constantValues_;
-    mutable std::map<std::pair<TypePtr, int>, std::vector<Leaf>> leavesCache_;
+    // Keep references stable across insertions and retain each cached type.
+    struct CachedLeaves {
+        TypePtr owner;
+        std::vector<Leaf> leaves;
+    };
+    mutable std::deque<CachedLeaves> leafStorage_;
+    mutable slang::flat_hash_map<std::pair<const SemanticType*, int>, const CachedLeaves*> leavesCache_;
+    struct FieldIndex {
+        TypePtr owner;
+        slang::flat_hash_map<std::string_view, const SemanticField*> fields;
+    };
+    mutable slang::flat_hash_map<const SemanticType*, FieldIndex> fieldIndices_;
+    const SemanticField* findField(const TypePtr& type, std::string_view name) const;
+    const InterfaceIndex* interfaceIndex_;
+    const ModuleSignature* findInterface(std::string_view name) const;
     // Map nodes own both names and declarations and are never erased during
     // this analysis. Cache only hits so later declarations remain visible.
-    mutable std::unordered_map<std::string_view, const Declaration*> declarationCache_;
+    mutable slang::flat_hash_map<std::string_view, const Declaration*> declarationCache_;
     const Declaration* findDeclaration(std::string_view name) const;
     std::vector<Width> widths_;
     std::vector<WidthConstraint> constraints_;
@@ -302,9 +321,9 @@ private:
         StmtId statement;
         std::string layer;
     };
-    std::unordered_map<std::string_view, NodeSite> nodeDeclarations_;
-    std::unordered_set<std::string> activeNodes_;
-    std::unordered_set<std::string> knownLayers_;
+    slang::flat_hash_map<std::string_view, NodeSite> nodeDeclarations_;
+    slang::flat_hash_set<std::string> activeNodes_;
+    slang::flat_hash_set<std::string> knownLayers_;
     std::vector<std::string> enabledLayers_;
     std::string activeLayer_;
     bool analyzed_ = false;
@@ -313,12 +332,12 @@ private:
     bool captureSummaryConnections_ = false;
     std::vector<InterfaceCheck> summaryChecks_;
     const std::map<std::string, ModuleSignature>* interfaces_;
-    std::vector<Leaf> computeLeaves(TypePtr type, int flow) const;
+    std::vector<Leaf> computeLeaves(const TypePtr& type, int flow) const;
     // The interface map is owned by Transaction and may be replaced between
     // Semantics objects. Keep only borrowed first-match pointers for this
     // analysis, indexing only interfaces used by this module. Never retain
     // this cache past the current Semantics object.
-    mutable std::unordered_map<std::string_view,
+    mutable slang::flat_hash_map<std::string_view,
         std::map<std::vector<std::string>, const PortLeafSignature*>> interfacePorts_;
     const PortLeafSignature* resolvedPort(std::string_view module,
                                           const std::vector<std::string>& fields) const;
@@ -327,20 +346,20 @@ private:
     uint32_t newReset(unsigned flags);
     uint32_t resetRoot(uint32_t id);
     unsigned resetFlags(uint32_t id) const;
-    void unifyReset(TypePtr left, TypePtr right, Range range);
-    void resolvePortReset(TypePtr type, const PortLeafSignature& port, Range range);
+    void unifyReset(const TypePtr& left, const TypePtr& right, Range range);
+    void resolvePortReset(const TypePtr& type, const PortLeafSignature& port, Range range);
     void constrain(uint32_t result, std::vector<uint32_t> args,
                    std::function<int64_t(const std::vector<int64_t>&)> calculate, Range range);
     TypePtr ground(TypeKind kind, int64_t width, Range range, bool constant = false);
     TypePtr declaredType(const Arena& arena, TypeId id, Range range, bool constant = false);
     void collect(std::span<const StmtId> statements);
     void statements(std::span<const StmtId> statements, int guard);
-    void connect(Projection left, TypePtr leftType, Projection right, TypePtr rightType,
+    void connect(Projection left, const TypePtr& leftType, Projection right, const TypePtr& rightType,
                  int guard, Range range, bool invalid = false);
-    void requireEqualWidth(TypePtr left, TypePtr right, Range range, std::string_view message);
-    void equivalent(TypePtr left, TypePtr right, Range range);
-    TypePtr merge(TypePtr left, TypePtr right, Range range);
-    bool passive(TypePtr type) const;
+    void requireEqualWidth(const TypePtr& left, const TypePtr& right, Range range, std::string_view message);
+    void equivalent(const TypePtr& left, const TypePtr& right, Range range);
+    TypePtr merge(const TypePtr& left, const TypePtr& right, Range range);
+    bool passive(const TypePtr& type) const;
     int flow(ExprId id) const;
     void solve(bool allowUnknownWidths);
     void prepare();

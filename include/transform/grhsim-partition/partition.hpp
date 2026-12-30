@@ -60,6 +60,7 @@ struct Node {
     std::uint32_t splitGroup = 0; // Wave 13 Pillar 1 anti-contraction split group ID (0 = unsplit).
 };
 
+struct ConeAnalysisCache;
 struct Cones {
     std::unordered_map<core::OperationId, Cone, core::OperationIdHash> operations;
     std::vector<core::OperationId> event;
@@ -69,6 +70,8 @@ struct Cones {
     std::vector<uint8_t> outputRecomputable;
     bool outputPhaseLocal = false;
     bool activityDrivenOutputs = false;
+    // Derived data for in-memory plans only. Reloaded schedules rebuild it.
+    std::shared_ptr<ConeAnalysisCache> analysisCache;
 };
 
 bool isOutputPhaseRecomputable(const Cones& cones, core::OperationId operation) noexcept;
@@ -472,6 +475,8 @@ bool isInputSample(const core::Graph& graph, core::OperationId operation);
 Gate eventGate(const core::Graph& graph, core::OperationId operation);
 core::OperationId stateDeclaration(const core::Graph& graph, core::OperationId operation);
 std::vector<core::OperationId> topologicalOperations(const core::Graph& graph);
+std::shared_ptr<ConeAnalysisCache> makeConeAnalysisCache(const core::Graph& graph,
+                                                         std::vector<core::OperationId> order);
 std::vector<core::OperationId> effectTopologicalOperations(const core::Graph& graph);
 std::vector<core::OperationId> orderedEffects(const core::Graph& graph);
 Cones classifyCones(const core::Graph& graph, std::size_t threads, bool activityDrivenOutputs = false,
@@ -518,7 +523,8 @@ struct EventVerification {
 };
 
 EventVerification verifyScheduleEvents(const core::Graph& graph, const Schedule& schedule,
-                                       std::size_t diagnosticLimit = std::numeric_limits<std::size_t>::max());
+                                       std::size_t diagnosticLimit = std::numeric_limits<std::size_t>::max(),
+                                       std::size_t threads = 1);
 Stats collectStats(const core::Graph& graph, const Schedule& schedule);
 
 Schedule readSchedule(const core::Graph& graph);

@@ -796,6 +796,25 @@ namespace
         if (!check()) return fail("equal shape/source-location payloads were not interned");
         graph.compact();
         if (!check()) return fail("compact changed pooled shape/source-location payloads");
+
+        // Same-position notes exercise bounded probes and the overflow table.
+        graph.reserveSrcLocCapacity(8192);
+        for (int pass = 0; pass != 2; ++pass) {
+            graph.setValueSrcLoc(graph.values().front(), location);
+            for (const auto op : graph.operations()) {
+                auto distinct = location;
+                distinct.note = "note" + std::to_string(op.index);
+                graph.setOpSrcLoc(op, distinct);
+                if (!sameSrcLoc(graph.opSrcLoc(op), distinct))
+                    return fail("source-location index conflated different notes");
+            }
+            if (graph.srcLocCount() != graph.operations().size() + 1)
+                return fail("source-location index duplicated an existing record");
+            graph.reserveSrcLocCapacity(16384);
+        }
+        graph.compact();
+        if (graph.srcLocCount() != graph.operations().size() + 1)
+            return fail("compact lost colliding source locations");
         return 0;
     }
 

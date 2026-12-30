@@ -159,18 +159,18 @@ private:
     mutable uint64_t locationLine_ = 0;
     mutable std::string locationSourceInfo_;
     std::map<LeafKey, Driver, LeafKeyLess> drivers_;
-    std::unordered_map<const Driver*, std::vector<MemoryWrite>> memoryWrites_;
+    slang::flat_hash_map<const Driver*, std::vector<MemoryWrite>> memoryWrites_;
     // Empty field paths (including arrays) use one hash lookup. Both the key
     // storage and Driver addresses belong to stable, never-erased map nodes.
-    std::unordered_map<std::string_view, Driver*> rootDrivers_;
+    slang::flat_hash_map<std::string_view, Driver*> rootDrivers_;
     bool privateModel_ = false;
     ValueId lastTemporary_;
-    std::unordered_map<std::string, ValueId> constants_;
+    slang::flat_hash_map<std::string, ValueId> constants_;
     std::vector<Driver*> pendingUpdates_;
     std::map<LeafKey, core::SemanticId, LeafKeyLess> semanticLeaves_;
     std::map<std::pair<core::SemanticPathId, std::string>, core::SemanticPathId> semanticPaths_;
     std::set<std::pair<core::SemanticPathId, std::string>> semanticNames_;
-    std::unordered_map<core::SemanticId, uint32_t> semanticPipelineIndices_;
+    slang::flat_hash_map<core::SemanticId, uint32_t> semanticPipelineIndices_;
     std::vector<int64_t> semanticReadAddressNodes_;
     struct GuardValue {
         ValueId value;
@@ -1251,11 +1251,11 @@ ValueId Lowerer::pipeline(ValueId data, ValueId clock, int64_t stages, Range ran
 void Lowerer::memories() {
     const LogicalType bit{core::ValueType::Logic, 1, false};
     const auto both = [&](ValueId a, ValueId b, Range r) { return op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {a, b}, r); };
-    std::unordered_map<ValueId, ValueId, core::ValueIdHash> aliases;
+    slang::flat_hash_map<ValueId, ValueId, core::ValueIdHash> aliases;
     for (const auto& [key, driver] : drivers_)
         if (driver.value && driver.current) aliases.emplace(driver.value, driver.current);
     const auto clockSource = [&](ValueId clock) {
-        std::unordered_set<ValueId, core::ValueIdHash> visited;
+        slang::flat_hash_set<ValueId, core::ValueIdHash> visited;
         while (visited.insert(clock).second) {
             if (const auto found = aliases.find(clock); found != aliases.end()) { clock = found->second; continue; }
             const auto definition = graph_.valueDef(clock);
@@ -1271,7 +1271,7 @@ void Lowerer::memories() {
         AccessPath path;
         if (!access(id, path) || !path.indices.empty()) return false;
         auto value = findDriver(path.name, path.fields.span()).value;
-        std::unordered_set<ValueId, core::ValueIdHash> visited;
+        slang::flat_hash_set<ValueId, core::ValueIdHash> visited;
         while (value && visited.insert(value).second) {
             if (const auto found = aliases.find(value); found != aliases.end()) {
                 value = found->second;
@@ -1771,19 +1771,26 @@ void Lowerer::effects() {
     }
 }
 void Lowerer::checkCycles() const {
-    std::unordered_map<ValueId, unsigned, core::ValueIdHash> colors;
+    // All edges are local to this graph. Allow gaps in its live value IDs.
+    const auto values = graph_.values();
+    if (values.empty()) return;
+    const auto last = std::ranges::max(values, {}, &ValueId::index).index;
+    std::vector<uint8_t> colors(static_cast<std::size_t>(last) + 1);
     // Iterative DFS avoids host-stack growth on long chains of named nodes.
     struct Frame { ValueId value; std::size_t next = 0; };
-    for (const auto value : graph_.values()) {
-        if (colors[value] == 2) continue;
-        std::vector<Frame> stack{{value}}; colors[value] = 1;
+    std::vector<Frame> stack;
+    for (const auto value : values) {
+        if (colors[value.index] == 2) continue;
+        stack.push_back({value});
+        colors[value.index] = 1;
         while (!stack.empty()) {
             auto& frame = stack.back(); const auto definition = graph_.valueDef(frame.value);
             if (!definition || graph_.opKind(definition) == ::wolvrix::lib::dialect::grh::op::instance || frame.next == graph_.opOperands(definition).size()) {
-                colors[frame.value] = 2; stack.pop_back(); continue;
+                colors[frame.value.index] = 2; stack.pop_back(); continue;
             }
             const auto dependency = graph_.opOperands(definition)[frame.next++];
-            if (colors[dependency] == 1) {
+            auto& color = colors.at(dependency.index);
+            if (color == 1) {
                 const auto begin = std::find_if(stack.begin(), stack.end(), [&](const auto& entry) { return entry.value == dependency; });
                 const bool arrayCycle = std::any_of(begin, stack.end(), [&](const auto& entry) {
                     return !graph_.valueShape(entry.value).empty();
@@ -1804,7 +1811,7 @@ void Lowerer::checkCycles() const {
                 }
                 throw Error(range, "combinational cycle in FIRRTL connections");
             }
-            if (colors[dependency] != 2) { colors[dependency] = 1; stack.push_back({dependency}); }
+            if (color != 2) { color = 1; stack.push_back({dependency}); }
         }
     }
 }
@@ -1868,7 +1875,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     if (options_.nodeAnnotations)
         semanticTree = &graph_.getOrCreateSemanticTree(std::string(semantics_.source.unit()),
             std::string(semantics_.source.circuit()), std::string(module.name));
-    std::unordered_set<std::string> names; std::vector<std::string> elided;
+    slang::flat_hash_set<std::string> names; std::vector<std::string> elided;
     names.reserve(semantics_.declarationOrder.size());
     const bool traceNets = core::generationOption("nets") != nullptr;
     std::vector<bool> live;
@@ -2019,7 +2026,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     // The ordinary coverage check below still requires every lane to be
     // driven. Any potentially valid connect disqualifies the whole leaf.
     if (firtoolRules()) {
-        std::unordered_map<const Driver*, bool> invalidOnly;
+        slang::flat_hash_map<const Driver*, bool> invalidOnly;
         for (const auto& connection : semantics_.connections) {
             if (!connection.guard) continue;
             AccessPath path;

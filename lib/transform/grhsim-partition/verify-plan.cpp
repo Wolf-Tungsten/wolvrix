@@ -34,15 +34,27 @@ using emit::Shape;
 using emit::Statement;
 namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
-bool validDemand(const Graph& graph, const Schedule& schedule, const Shape& shape) {
+
+// Node, boundary and state checks have very different costs. Distribute
+// small contiguous blocks of each kind, retaining row-indexed diagnostics.
+template<class Body>
+void checkRows(std::size_t count, std::size_t threads, Body body)
+{
+    constexpr std::size_t block = 32;
+    const auto workers = std::min((count + block - 1) / block, std::max<std::size_t>(1, threads));
+    simplify::parallelFor(workers, workers, [&](std::size_t worker) {
+        for (auto first = worker * block; first < count; first += workers * block)
+            for (auto i = first; i < std::min(first + block, count); ++i)
+                body(i);
+    });
+}
+
+bool validDemand(const Graph& graph, const Schedule& schedule, const Shape& shape, const Boundaries& boundaries) {
     if (shape.activity.demand != schedule.demand) return false;
     if (!schedule.demand) return shape.bank.empty();
     const auto& demand = *schedule.demand;
     if (shape.bank.size() != demand.writers.size() || demand.resetValues.size() != shape.bank.size() ||
         shape.boundarySlots.size() != schedule.boundaries.size()) return false;
-    Boundaries boundaries;
-    for (size_t i = 0; i < schedule.boundaries.size(); ++i)
-        boundaries.emplace(schedule.boundaries[i].value, i);
     std::unordered_map<OperationId, std::string_view, OperationIdHash> fires;
     for (const auto& [detector, name] : shape.eventDetectorSlots) fires.emplace(detector,name);
     std::unordered_set<OperationId, OperationIdHash> banked;
@@ -179,6 +191,7 @@ void checkBoundaryStorage(const Shape& shape, const partition::Schedule& schedul
         return cell && cell->first < poolSizes.size() && cell->second < poolSizes[cell->first];
     };
     std::unordered_set<std::string_view> slots;
+    slots.reserve(shape.boundarySlots.size());
     for (std::size_t i = 0; i < shape.boundarySlots.size(); ++i) {
         if (shape.boundaryValues[i] != schedule.boundaries[i].value)
             issues.emplace_back("Event-two-layer boundary value order differs from the stage-two checkpoint");
@@ -224,9 +237,12 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
         import(port.out);
         import(port.oe);
     }
-    for (const auto operation : graph.operations())
-        if (partition::isDelayedDisplay(graph, operation))
-            for (const auto value : graph.opOperands(operation).subspan(2)) import(value);
+    std::vector<OperationId> displays;
+    for (const auto operation : graph.operations()) {
+        if (!partition::isDelayedDisplay(graph, operation)) continue;
+        displays.push_back(operation);
+        for (const auto value : graph.opOperands(operation).subspan(2)) import(value);
+    }
     for (const auto operation : schedule.cones.output) {
         for (const auto result : graph.opResults(operation)) expectedValues.insert(result);
         for (const auto operand : graph.opOperands(operation)) import(operand);
@@ -308,16 +324,17 @@ void checkOutputStorage(const Graph& graph, const partition::Schedule& schedule,
             }
         }
     }
-    for (const auto operation : graph.operations()) {
-        if (!partition::isDelayedDisplay(graph, operation))
-            continue;
-        const auto statement = [&]() -> const Statement* {
-            for (const auto& node : shape.nodes)
-                if (const auto found = std::ranges::find(node, operation, &Statement::operation);
-                    found != node.end())
-                    return &*found;
-            return nullptr;
-        }();
+    if (displays.empty()) return;
+    std::unordered_map<OperationId, const Statement*, OperationIdHash> sites;
+    for (const auto operation : displays) sites.emplace(operation, nullptr);
+    for (const auto& node : shape.nodes) {
+        for (const auto& statement : node) {
+            const auto found = sites.find(statement.operation);
+            if (found != sites.end() && !found->second) found->second = &statement;
+        }
+    }
+    for (const auto operation : displays) {
+        const auto* statement = sites.at(operation);
         if (!statement) {
             issues.emplace_back("Event-two-layer delayed display has no Compute statement");
             continue;
@@ -502,7 +519,7 @@ bool validByteInitialization(const Shape& shape)
 // Independently propagate known zeros in execution order. The planner instead
 // walks backwards and chooses one of several possible controlling factors.
 bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shape& shape,
-                        std::span<const std::size_t> owner)
+                        std::span<const std::size_t> owner, const Boundaries& boundaries)
 {
     using shape_detail::StickyLimits;
     const auto& activity = shape.activity;
@@ -515,12 +532,8 @@ bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shap
     for (const auto& family : schedule.decodeFamilies)
         if (family.rows.size() >= minDecodeRows)
             for (const auto& row : family.rows) decoded.insert(row.result);
-    std::unordered_map<ValueId, std::size_t, ValueIdHash> fanout;
-    fanout.reserve(schedule.boundaries.size());
-    for (const auto& row : schedule.boundaries) {
+    for (const auto& row : schedule.boundaries)
         if (activity.stickyEnable.contains(row.producer)) return false;
-        fanout.emplace(row.value, row.consumers.size());
-    }
     for (const auto& port : graph.outputPorts()) outputs.insert(port.value);
     for (const auto& port : graph.inoutPorts()) {
         outputs.insert(port.out);
@@ -591,7 +604,7 @@ bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shap
             if ((isWrite(kind) || kind == sim::op::systemTask) && args.empty()) return false;
             const bool skipFire = isEvent(kind) && kind != sim::op::latchWritePort;
             for (const auto value : args.subspan(skipFire ? 1 : 0))
-                if (fanout.contains(value) && !zero.contains(value) && !simplify::logicConstant(graph, value))
+                if (boundaries.contains(value) && !zero.contains(value) && !simplify::logicConstant(graph, value))
                     suppressed.insert(value);
             if (isRead(kind)) {
                 const auto state = stateDeclaration(graph, op);
@@ -633,7 +646,7 @@ bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shap
                 return false;
             const auto results = graph.opResults(op);
             for (const auto result : results) {
-                if (fanout.contains(result) || outputs.contains(result)) return false;
+                if (boundaries.contains(result) || outputs.contains(result)) return false;
                 if (hasImmediateTask && graph.valueUsers(result).empty()) return false;
                 for (const auto use : graph.valueUsers(result))
                     if (owner[use.operation.index] != id) return false;
@@ -675,7 +688,9 @@ bool validStickyEnables(const Graph& graph, const Schedule& schedule, const Shap
             return false;
         const auto small = [](std::size_t n) { return n != 1 && n < StickyLimits::broadcast; };
         if (!allDecoded && sources < StickyLimits::largeBundle &&
-            std::ranges::all_of(suppressed, [&](ValueId value) { return small(fanout.at(value)); }) &&
+            std::ranges::all_of(suppressed, [&](ValueId value) {
+                return small(schedule.boundaries[boundaries.at(value)].consumers.size());
+            }) &&
             std::ranges::all_of(reads, [&](OperationId state) { return small(states.at(state)->readers.size()); }))
             return false;
     }
@@ -751,7 +766,7 @@ bool validTaskBytes(const Schedule& schedule, const ActivityPlan& activity)
 }
 
 void checkActivity(const Graph& graph, const partition::Schedule& schedule, const Shape& shape,
-                   std::size_t threads, std::vector<std::string>& issues)
+                   const Boundaries& boundaries, std::size_t threads, std::vector<std::string>& issues)
 {
     const auto& activity = shape.activity;
     const bool eventTwoLayer = schedule.partitionMode == partition::PartitionMode::EventTwoLayer;
@@ -782,7 +797,7 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
         issues.emplace_back("Invalid task activity storage, byte ownership or notification chain");
         return;
     }
-    if (!validStickyEnables(graph, schedule, shape, owner)) {
+    if (!validStickyEnables(graph, schedule, shape, owner, boundaries)) {
         issues.emplace_back("Invalid sticky enable, sink, or leaf-reader activity");
         return;
     }
@@ -822,7 +837,7 @@ void checkActivity(const Graph& graph, const partition::Schedule& schedule, cons
     constexpr std::uint8_t wrongActivity = 1;
     constexpr std::uint8_t wrongNeedEvent = 2;
     std::vector<std::uint8_t> invalid(boundaryCount + schedule.states.size());
-    simplify::parallelFor(invalid.size(), threads, [&](std::size_t i) {
+    checkRows(invalid.size(), threads, [&](std::size_t i) {
         if (i < boundaryCount) {
             const auto& boundary = schedule.boundaries[i];
             const auto& row = activity.values[i];
@@ -1087,7 +1102,7 @@ bool stickyTailGuard(std::span<const Statement> body, std::size_t flush, std::st
 }
 
 void checkEventActivityPublications(const Graph& graph, const Schedule& schedule, const Shape& shape,
-                                    std::size_t threads, std::vector<std::string>& issues)
+                                    const Boundaries& boundaries, std::size_t threads, std::vector<std::string>& issues)
 {
     const auto nodeCount = schedule.nodes.size();
     const auto& activity = shape.activity;
@@ -1105,10 +1120,6 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
     checkInactivePhase(shape.output, "p_output");
     checkInactivePhase(shape.afterOutput, "after Output");
 
-    std::unordered_map<ValueId, std::size_t, ValueIdHash> boundaries;
-    boundaries.reserve(schedule.boundaries.size());
-    for (std::size_t boundary = 0; boundary < schedule.boundaries.size(); ++boundary)
-        boundaries.emplace(schedule.boundaries[boundary].value, boundary);
     std::unordered_map<OperationId, std::size_t, OperationIdHash> states;
     states.reserve(schedule.states.size());
     std::vector<std::string> members(schedule.states.size());
@@ -1124,7 +1135,13 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
 
     const auto elements = planElements(graph);
     ValueSet initializedConstants;
+    std::unordered_set<std::string_view> clearedPools;
     for (const auto& statement : shape.initialize) {
+        const std::string_view code = statement.code;
+        constexpr std::string_view clear = ".fill({});\n";
+        if (code.starts_with("grh_storage_") && code.ends_with(clear) &&
+            !clearedPools.insert(code.substr(0, code.size() - clear.size())).second)
+            issues.emplace_back("Repeated Compute storage initialization");
         const auto value = statement.servedValue;
         if (!value) continue;
         const auto found = boundaries.find(value);
@@ -1136,6 +1153,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
         const auto& cell = shape.boundarySlots[found->second];
         const auto bits = simplify::logicConstant(graph, value);
         if (boundary.event || boundary.output || boundary.nba || boundary.producer == noNode || !storageCell(cell) ||
+            !clearedPools.contains(std::string_view(cell).substr(0, cell.find('['))) ||
             graph.valueDef(value) != statement.operation || !bits || bits->getBitWidth() > 64 ||
             statement.code != emit::shape_detail::assignment(cell, emit::shape_detail::hexWord(bits->getRawPtr()[0])) ||
             !initializedConstants.insert(value).second)
@@ -1172,7 +1190,7 @@ void checkEventActivityPublications(const Graph& graph, const Schedule& schedule
     constexpr std::uint8_t wrongNeedEvent = 2;
     constexpr std::uint8_t wrongControls = 4;
     std::vector<std::uint8_t> invalid(nodeCount + schedule.states.size());
-    simplify::parallelFor(invalid.size(), threads, [&](std::size_t node) {
+    checkRows(invalid.size(), threads, [&](std::size_t node) {
         if (node >= nodeCount) {
             const auto state = node - nodeCount;
             if (!schedule.states[state].nba.empty()) {
@@ -2223,7 +2241,18 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
         shape.stringLiterals != emit::shape_detail::planStringLiterals(graph))
         issues.emplace_back("Event-two-layer string literals differ from graph constants and aliases");
     checkBoundaryStorage(shape, schedule, issues);
-    if (!validDemand(graph, schedule, shape))
+    Boundaries boundaries;
+    std::vector<std::uint8_t> producesBoundary(schedule.nodes.size());
+    if (schedule.demand || schedule.partitionMode == PartitionMode::EventTwoLayer ||
+        std::ranges::any_of(shape.nodeSegments, [](const auto& row) { return row.taskEnableBoundary.has_value(); })) {
+        boundaries.reserve(schedule.boundaries.size());
+        for (std::size_t i = 0; i < schedule.boundaries.size(); ++i) {
+            const auto& row = schedule.boundaries[i];
+            boundaries.emplace(row.value, i);
+            if (row.producer < producesBoundary.size()) producesBoundary[row.producer] = 1;
+        }
+    }
+    if (!validDemand(graph, schedule, shape, boundaries))
         issues.emplace_back("Invalid task data program or accumulator layout");
     std::unordered_map<OperationId, std::string_view, OperationIdHash> detectorSlots;
     if (schedule.partitionMode == partition::PartitionMode::EventTwoLayer) {
@@ -2255,11 +2284,11 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
             if (!detectorSlots.contains(detector))
                 issues.emplace_back("Event detector has no persistent Event slot");
         const auto priorIssues = issues.size();
-        checkActivity(graph, schedule, shape, threads, issues);
+        checkActivity(graph, schedule, shape, boundaries, threads, issues);
         if (issues.size() == priorIssues)
-            checkEventActivityPublications(graph, schedule, shape, threads, issues);
+            checkEventActivityPublications(graph, schedule, shape, boundaries, threads, issues);
     } else if (shape.activity.preciseRoundContinuation) {
-        checkActivity(graph, schedule, shape, threads, issues);
+        checkActivity(graph, schedule, shape, boundaries, threads, issues);
     } else if (!shape.activity.stickyEnable.empty()) {
         issues.emplace_back("Sticky enable requires Event-two-layer byte dispatch");
     }
@@ -2270,7 +2299,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
     const auto boundaryEnd = stateEnd + boundaryCount;
     const auto& slotsByDetector = detectorSlots;
     std::vector<std::vector<std::string>> sections(boundaryEnd + shape.fixedPoints.size());
-    simplify::parallelFor(sections.size(), threads, [&](std::size_t i) {
+    checkRows(sections.size(), threads, [&](std::size_t i) {
         if (i < nodeCount) {
             const auto label = "Compute node " + std::to_string(i);
             const auto& gate = shape.nodeGates[i];
@@ -2318,8 +2347,7 @@ std::vector<std::string> verifyShape(const Graph& graph, const partition::Schedu
                         shape.activity.dynamicCounts || shape.activity.perfCounters ||
                         boundary >= schedule.boundaries.size() || boundary >= shape.boundarySlots.size() ||
                         shape.boundarySlots[boundary].empty()) return false;
-                    if (std::ranges::any_of(schedule.boundaries, [i](const auto& row) { return row.producer == i; }))
-                        return false;
+                    if (producesBoundary[i]) return false;
                     bool found = false;
                     for (const auto operation : members) {
                         const auto kind = graph.opKind(operation);

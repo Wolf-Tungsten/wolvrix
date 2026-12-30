@@ -234,13 +234,11 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
     for (uint32_t i = 0; i < operations.size(); ++i)
         position[operations[i].index] = i;
     std::vector<std::size_t> count(operations.size());
-    std::vector<std::size_t> offsets(operations.size() + 1);
     ReadyOperations ready(operations.size());
     bool ordered = true;
     for (uint32_t i = 0; i < operations.size(); ++i) {
         for (const auto value : graph.opOperands(operations[i]))
             if (const auto producer = graph.valueDef(value)) {
-                ++offsets[position[producer.index]];
                 ordered &= position[producer.index] < i;
                 ++count[i];
             }
@@ -248,26 +246,19 @@ std::vector<OperationId> topologicalOperations(const Graph& graph)
             ready.push(i);
     }
     if (ordered) return {operations.begin(), operations.end()};
-    std::size_t total = 0;
-    for (auto& offset : offsets) {
-        total += offset;
-        offset = total;
-    }
-    std::vector<uint32_t> successors(total);
-    for (std::size_t i = operations.size(); i > 0; --i) {
-        for (const auto value : graph.opOperands(operations[i - 1]))
-            if (const auto producer = graph.valueDef(value))
-                successors[--offsets[position[producer.index]]] = static_cast<uint32_t>(i - 1);
-    }
+    // Existing use lists already contain every operand edge, including
+    // repeated operands. The ready set orders by graph position, independent
+    // of the order in which an operation releases its successors.
     std::vector<OperationId> result;
     result.reserve(operations.size());
     while (!ready.empty()) {
         const auto op = ready.pop();
         result.push_back(operations[op]);
-        for (std::size_t edge = offsets[op]; edge < offsets[op + 1]; ++edge) {
-            const auto consumer = successors[edge];
-            if (--count[consumer] == 0)
-                ready.push(consumer);
+        for (const auto resultValue : graph.opResults(operations[op])) {
+            for (const auto& user : graph.valueUsers(resultValue)) {
+                const auto consumer = position[user.operation.index];
+                if (--count[consumer] == 0) ready.push(consumer);
+            }
         }
     }
     if (result.size() != operations.size())
@@ -329,7 +320,7 @@ Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool act
         region[i] = walk(graph, std::move(roots[i]), gateOperations, phases[i]);
     });
 
-    const auto topological = topologicalOperations(graph);
+    auto topological = topologicalOperations(graph);
     // Declared but otherwise unobserved values can survive stage-one elimination.
     // Their ordinary dependencies must still be available in Compute.
     for (auto it = topological.rbegin(); it != topological.rend(); ++it) {
@@ -404,6 +395,7 @@ Cones classifyConesForAnalysis(const Graph& graph, std::size_t threads, bool act
                 result.outputPublications.push_back(value);
         }
     }
+    result.analysisCache = makeConeAnalysisCache(graph, std::move(topological));
     return result;
 }
 

@@ -5,6 +5,9 @@
 
 namespace wolvrix::lib::ingest {
 namespace detail {
+struct InterfaceCache;
+InterfaceScanResult scanFirrtlForLink(const IngestRequest& request, InterfaceCache* cache,
+                                      std::vector<std::string>* identities);
 bool equivalentInlineSources(const IngestRequest& request, const std::filesystem::path& path,
                              std::string_view first, std::string_view second);
 inline constexpr std::string_view skippedAssertionTag = "ingest-sv-skipped-assertion";

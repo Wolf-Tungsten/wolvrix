@@ -1,5 +1,6 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/pass_factory.hpp"
 
@@ -153,6 +154,41 @@ void expect(const EventVerification& report, std::string_view prefix, NodeId nod
     throw std::runtime_error("Expected " + std::string(prefix) + " at " + location);
 }
 
+void testEventAnalysisReuse()
+{
+    Fixture f;
+    const auto a = f.edge("edge_a", f.input("clk_a"));
+    const auto b = f.edge("edge_b", f.input("clk_b"));
+    f.state("x");
+    f.state("y");
+    const auto x = f.write("write_x", "x", a.value, f.data);
+    const auto y = f.write("write_y", "y", b.value, f.data);
+    const auto identities = collectDetectorIdentities(f.graph);
+    auto cones = classifyConesForAnalysis(f.graph, 2, false);
+    auto first = analyzeEvents(f.graph, cones, &identities);
+    const auto original = first.eventCount();
+    if (!first.find(x) || !first.find(y)) throw std::runtime_error("missing compute writers");
+    std::vector<EventId> demand{first.find(x)->selfEvent};
+    const std::vector<std::pair<std::size_t, EventId>> extra{{0, first.find(y)->selfEvent}};
+    first.joinEvents(extra, demand);
+    const auto second = analyzeEvents(f.graph, cones, &identities);
+    if (first.eventCount() <= original || second.eventCount() != original)
+        throw std::runtime_error("event joins leaked across analysis instances");
+
+    auto copy = cones;
+    copy.operations.erase(x);
+    auto stale = x;
+    ++stale.generation;
+    copy.operations.emplace(stale, Cone::Compute);
+    if (analyzeEvents(f.graph, copy, &identities).find(x) ||
+        !analyzeEvents(f.graph, cones, &identities).find(x))
+        throw std::runtime_error("stale generation or changed ownership reused");
+    const auto priorSize = first.operationOrder().size();
+    f.produce(grh::op::bitNot, "later", {f.data});
+    if (analyzeEvents(f.graph, cones, &identities).operationOrder().size() != priorSize + 1)
+        throw std::runtime_error("topological order survived graph mutation");
+}
+
 void testFiniteFanout()
 {
     Fixture fixture;
@@ -258,7 +294,14 @@ void testRule2Top()
     const auto ungated = fixture.latchWrite("latch_write", "held", computed.value);
     auto schedule = fixture.schedule({writer({computed.operation, clocked}, {clock.operation}), writer({ungated})},
                                      {{reg, {}, {0}, {}}, {latch, {}, {1}, {}}});
-    expect(verifyScheduleEvents(fixture.graph, schedule), "rule 2:", 0, {"sn=1", "computed"});
+    const auto serial = verifyScheduleEvents(fixture.graph, schedule, 1);
+    const auto parallel = verifyScheduleEvents(fixture.graph, schedule, 1, 4);
+    expect(parallel, "rule 2:", 0, {"sn=1", "computed"});
+    if (serial.diagnostics != parallel.diagnostics || serial.counts != parallel.counts ||
+        serial.reasons != parallel.reasons || serial.topToGate != parallel.topToGate ||
+        serial.legacyTopToGate != parallel.legacyTopToGate ||
+        serial.legacyTopToGateViolations != parallel.legacyTopToGateViolations)
+        throw std::runtime_error("Parallel event verification changed diagnostics or coverage");
 
     fixture.graph.replaceOperand(clocked, 2, computed.value);
     schedule = fixture.schedule({writer({computed.operation, ungated}), writer({clocked}, {clock.operation})},
@@ -506,6 +549,7 @@ int main()
 {
     try {
         testSameEvent();
+        testEventAnalysisReuse();
         testFiniteFanout();
         testOrderedSuffixCone();
         testRule2Subset();

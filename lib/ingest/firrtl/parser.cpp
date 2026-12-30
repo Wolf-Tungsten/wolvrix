@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <functional>
@@ -42,6 +43,11 @@ struct ModuleBytes {
 // Recognize only indentation and lexical boundaries. No body token, identifier,
 // literal, or syntax node is constructed during the circuit index pass.
 ModuleBytes moduleBytes(std::string_view text, Range start) {
+    static constexpr auto special = [] {
+        std::array<bool, 256> table{};
+        for (const unsigned char c : std::string_view("\n;\"'@([{<)]}>")) table[c] = true;
+        return table;
+    }();
     const uint64_t indentation = start.column - 1;
     uint64_t cursor = start.begin - indentation, line = start.line;
     uint64_t interfaceEnd = text.size();
@@ -67,19 +73,28 @@ ModuleBytes moduleBytes(std::string_view text, Range start) {
                 }
             }
         }
+        cursor = content;
         char quote = 0;
-        bool info = false, comment = false;
+        bool info = false;
         while (cursor < text.size()) {
+            if (!quote && !info) {
+                while (cursor < text.size() && !special[static_cast<unsigned char>(text[cursor])]) ++cursor;
+                if (cursor == text.size()) break;
+            }
             const auto c = text[cursor++];
             if (c == '\n') { ++line; break; }
-            if (comment) continue;
             if (quote || info) {
                 if (c == '\\' && cursor < text.size() && text[cursor] != '\n') { ++cursor; continue; }
                 if (quote && c == quote) quote = 0;
                 else if (info && c == ']') info = false;
                 continue;
             }
-            if (c == ';') { comment = true; continue; }
+            if (c == ';') {
+                const auto newline = text.find('\n', cursor);
+                cursor = newline == text.npos ? text.size() : newline + 1;
+                if (newline != text.npos) ++line;
+                break;
+            }
             if (c == '\"' || c == '\'') { quote = c; continue; }
             if (c == '@' && cursor < text.size() && text[cursor] == '[') { ++cursor; info = true; continue; }
             if (c == '(' || c == '[' || c == '{' || c == '<') ++groups;

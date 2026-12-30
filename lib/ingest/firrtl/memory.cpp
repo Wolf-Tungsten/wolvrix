@@ -5,13 +5,13 @@
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 namespace {
-bool memoryData(TypePtr type) {
+bool memoryData(const TypePtr& type) {
     if (type->kind == TypeKind::Vector) return memoryData(type->element);
     if (type->kind == TypeKind::Bundle)
         return std::all_of(type->fields.begin(), type->fields.end(), [](const auto& field) { return !field.flip && memoryData(field.type); });
     return type->kind == TypeKind::UInt || type->kind == TypeKind::SInt;
 }
-bool constData(TypePtr type) {
+bool constData(const TypePtr& type) {
     if (type->constant) return true;
     if (type->element && constData(type->element)) return true;
     return std::any_of(type->fields.begin(), type->fields.end(), [](const auto& field) { return constData(field.type); });
@@ -94,7 +94,7 @@ void Semantics::inferMemoryPorts(std::span<const StmtId> statements) {
     const auto use = [&](auto&& self, ExprId id, bool write) -> void {
         const auto& expr = body.arena.expressions[id];
         if (expr.kind == ExprKind::Reference) {
-            if (const auto found = memoryPorts.find(std::string(expr.name)); found != memoryPorts.end()) {
+            if (const auto found = memoryPorts.find(expr.name); found != memoryPorts.end()) {
                 auto& port = memories.at(found->second.first).ports[found->second.second];
                 if (port.inferred) { if (write) port.write = true; else port.read = true; }
             }
@@ -103,7 +103,7 @@ void Semantics::inferMemoryPorts(std::span<const StmtId> statements) {
                 self(self, expr.operands[i], write && i == 0 && (expr.kind == ExprKind::Index || expr.kind == ExprKind::Field));
         }
     };
-    for (const auto id : statements) {
+    if (!memoryPorts.empty()) for (const auto id : statements) {
         if (!activeStatements.contains(id)) continue;
         const auto& statement = body.arena.statements[id];
         for (std::size_t i = 0; i < statement.operands.size(); ++i)

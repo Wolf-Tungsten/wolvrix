@@ -4,7 +4,12 @@
 #include "../logic_eval.hpp"
 #include "../scalar-logic.hpp"
 #include "local-rules.hpp"
+#include "share-checkpoint.hpp"
+#include "state-index.hpp"
+#include "sweep-analysis.hpp"
 #include "core/attributes.hpp"
+#include "core/generation_options.hpp"
+#include "core/detail/block_executor.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "core/op_definition.hpp"
 #include "dialect/grh/builders.hpp"
@@ -14,7 +19,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <initializer_list>
+#include <iostream>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -378,11 +385,6 @@ std::vector<uint8_t> protectedValues(const Graph& graph, std::size_t threads, bo
 
 // Planning traverses read-only graph snapshots. Deterministic frontier order
 // follows the ordered operation list and each current use-list.
-struct Levels {
-    std::vector<OperationId> operations;
-    std::vector<std::size_t> ends;
-};
-
 Levels topologicalLevels(const Graph& graph, std::size_t threads)
 {
     const auto operations = graph.operations();
@@ -663,10 +665,48 @@ ReadAxes readAxes(const Graph& graph, OperationId operation)
     return {};
 }
 
-bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
+// One executor per sweep. Ordered commits still wait for every level, but
+// deep graphs no longer create a fresh set of threads at every barrier.
+class LevelWorkers {
+public:
+    explicit LevelWorkers(std::size_t threads) : threads_(threads) {}
+
+    template<class Body>
+    void run(std::size_t count, std::size_t levelSize, Body&& body) {
+        if (threads_ <= 1 || levelSize < 1024) {
+            for (std::size_t i = 0; i < count; ++i) body(i);
+            return;
+        }
+        if (!pool_) pool_.emplace(threads_);
+        const auto blocks = std::min(count, threads_ * 2);
+        const auto* options = GenerationScope::current();
+        try {
+            for (std::size_t b = 0; b < blocks; ++b) {
+                const auto begin = b * count / blocks;
+                const auto end = (b + 1) * count / blocks;
+                pool_->submit([&body, begin, end, options] {
+                    const GenerationScope scope(options);
+                    for (auto i = begin; i < end; ++i) body(i);
+                });
+            }
+        } catch (...) {
+            pool_->wait();
+            throw;
+        }
+        pool_->wait();
+    }
+
+private:
+    std::size_t threads_;
+    std::optional<core::detail::BlockExecutor> pool_;
+};
+
+bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared, SweepAnalysis& analysis)
 {
-    const auto levels = topologicalLevels(graph, threads);
-    const auto protectedValue = protectedValues(graph, threads, keepDeclared);
+    auto& levels = analysis.levels;
+    auto& protectedValue = analysis.protectedValues;
+    if (levels.operations.empty()) levels = topologicalLevels(graph, threads);
+    if (protectedValue.empty()) protectedValue = protectedValues(graph, threads, keepDeclared);
     const auto values = graph.values();
     const auto capacity = idCapacity(values);
     const bool sparse = values.size() < capacity / 2;
@@ -681,10 +721,12 @@ bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
     const auto constant = [&](ValueId value) -> std::optional<Constant>& {
         return constants[sparse ? slots[value.index] : value.index];
     };
+    const bool sharedLiterals = generationFlag("ingest-incremental-local");
     std::vector<uint8_t> folded(idCapacity(graph.operations()));
+    LevelWorkers workers(threads);
     std::size_t begin = 0;
     for (const auto end : levels.ends) {
-        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
+        workers.run(end - begin, end - begin, [&](std::size_t i) {
             const auto operation = levels.operations[begin + i];
             const auto results = graph.opResults(operation);
             if (results.size() != 1) return;
@@ -709,18 +751,20 @@ bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
                 folded[operation.index] = true;
                 return;
             }
-            bool removesOperand = false;
+            bool profitable = false;
             for (const auto operand : operands) {
                 if (!constant(operand)) return;
                 const auto producer = graph.valueDef(operand);
-                removesOperand |= !protectedValue[operand.index] && graph.valueUsers(operand).size() == 1 &&
-                    producer && !(keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(producer)));
+                profitable |= !protectedValue[operand.index] && producer &&
+                    (graph.valueUsers(operand).size() == 1 ||
+                     (sharedLiterals && graph.opKind(producer) == op::constant && !constant(operand)->hasUnknown())) &&
+                    !(keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(producer)));
             }
-            // Folding replaces one operation with a constant. Require at least
-            // one producer that the replacement makes dead.
+            // Normally one input must die. Module CSE can share that literal
+            // before folding. Its users still lose their incoming edges.
             // A packed literal can also discharge downstream selectors and
             // plane conversions even when its zero mask is shared.
-            if (!removesOperand && kind != sim::op::packedLogic) return;
+            if (!profitable && kind != sim::op::packedLogic) return;
             // Keep evaluation consistent with operand-sized GRH arithmetic
             // and the staged emitter's native expressions.
             if (kind == op::add || kind == op::sub || kind == op::mul || kind == op::div || kind == op::mod ||
@@ -733,7 +777,7 @@ bool foldConstants(Graph& graph, std::size_t threads, bool keepDeclared)
             }
             if (kind == op::mux && (graph.valueWidth(result) != graph.valueWidth(operands[1]) ||
                                    graph.valueWidth(result) != graph.valueWidth(operands[2]))) return;
-            std::vector<Constant> arguments;
+            slang::SmallVector<Constant, 4> arguments;
             arguments.reserve(operands.size());
             for (const auto operand : operands) arguments.push_back(*constant(operand));
             std::optional<Constant> bits = detail::evaluateLogicOperation(graph, operation, arguments, kind);
@@ -933,23 +977,21 @@ bool allOnes(const std::optional<Constant>& bits)
     return bits && !bits->hasUnknown() && static_cast<bool>(bits->reductionAnd());
 }
 
-bool simplifyBooleanMux(Graph& graph, OperationId operation, const std::vector<uint8_t>& protectedValue)
+std::optional<OperationKind> booleanMuxKind(const Graph& graph, OperationId operation,
+                                            const std::vector<uint8_t>& protectedValue)
 {
     const auto args = graph.opOperands(operation);
-    if (args.size() != 3 || graph.opResults(operation).size() != 1) return false;
+    if (args.size() != 3 || graph.opResults(operation).size() != 1) return {};
     const auto result = graph.opResults(operation).front();
     if (result.index >= protectedValue.size() || protectedValue[result.index] ||
         !binaryBit(graph, result) || graph.valueSigned(result) ||
-        !std::ranges::all_of(args, [&](ValueId input) { return graph.sameValueType(input, result); })) return false;
+        !std::ranges::all_of(args, [&](ValueId input) { return graph.sameValueType(input, result); })) return {};
     for (const auto attribute : graph.opAttrRange(operation))
-        if (semanticAttribute(attribute.key())) return false;
+        if (semanticAttribute(attribute.key())) return {};
     const auto select = args[0];
     const bool conjunction = args[2] == select || zero(literal(graph, args[2]));
-    if (!conjunction && args[1] != select && !allOnes(literal(graph, args[1]))) return false;
-    const std::array inputs{select, args[conjunction ? 1 : 2]};
-    graph.replaceOperands(operation, inputs);
-    graph.setOpKind(operation, conjunction ? op::bitAnd : op::bitOr);
-    return true;
+    if (!conjunction && args[1] != select && !allOnes(literal(graph, args[1]))) return {};
+    return conjunction ? op::bitAnd : op::bitOr;
 }
 
 enum class AssemblyRewriteKind : uint8_t { ConcatSlice, ArrayElement, MuxSlice, FieldCompare, DeadAssembly };
@@ -1164,17 +1206,22 @@ bool collectArrayMux(const Graph& graph, OperationId operation, ArrayMuxPlan& pl
 }
 
 int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
-                          const std::vector<uint8_t>& protectedValue)
+                          const std::vector<uint8_t>& protectedValue, std::size_t threads)
 {
     const auto operations = graph.operations();
     std::vector<uint8_t> alive(idCapacity(operations));
-    for (const auto operation : operations) alive[operation.index] = true;
+    // New selector muxes are not members of the input levels. Existing muxes
+    // may be erased by a later consumer in reverse topological order.
+    parallelFor(operations.size(), threads, [&](std::size_t i) {
+        const auto opId = operations[i];
+        alive[opId.index] = graph.opKind(opId) == op::mux;
+    });
     RemovedValues removedValues;
     const bool hasMetadata = hasValueMetadata(graph);
     int64_t matches = 0;
     for (auto it = levels.operations.rbegin(); it != levels.operations.rend(); ++it) {
         const auto operation = *it;
-        if (operation.index >= alive.size() || !alive[operation.index] || graph.opKind(operation) != op::mux)
+        if (operation.index >= alive.size() || !alive[operation.index])
             continue;
         const auto arms = graph.opOperands(operation);
         const auto possible = [&](ValueId value) {
@@ -1227,13 +1274,32 @@ int64_t rewriteArrayMuxes(Graph& graph, const Levels& levels,
     return matches;
 }
 
+// Read-only screening in contiguous chunks. Replay the plans in graph order.
+template<class Row, class Inspect>
+std::vector<Row> collectRows(const Graph& graph, std::size_t threads, Inspect inspect)
+{
+    const auto operations = graph.operations();
+    constexpr std::size_t chunk = 16384;
+    std::vector<std::vector<Row>> shards((operations.size() + chunk - 1) / chunk);
+    parallelFor(shards.size(), threads, [&](std::size_t i) {
+        const auto begin = i * chunk;
+        for (const auto operation : operations.subspan(begin, std::min(chunk, operations.size() - begin)))
+            inspect(operation, shards[i]);
+    });
+    std::size_t count = 0;
+    for (const auto& shard : shards) count += shard.size();
+    std::vector<Row> rows;
+    rows.reserve(count);
+    for (auto& shard : shards) std::ranges::move(shard, std::back_inserter(rows));
+    return rows;
+}
+
 bool annotateReadAccesses(Graph& graph, std::size_t threads, int64_t muxes)
 {
-    std::vector<OperationId> reads;
-    for (const auto operation : graph.operations()) {
+    const auto reads = collectRows<OperationId>(graph, threads, [&](OperationId operation, auto& rows) {
         const auto kind = graph.opKind(operation);
-        if (kind == op::sliceArray || kind == op::registerReadArrayPort) reads.push_back(operation);
-    }
+        if (kind == op::sliceArray || kind == op::registerReadArrayPort) rows.push_back(operation);
+    });
     struct Facts {
         std::vector<int64_t> indexes;
         std::vector<int64_t> inBounds;
@@ -1343,20 +1409,22 @@ bool prefixCompatible(const Graph& graph, OperationId operation, int32_t width)
     return true;
 }
 
-bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue, const Levels& levels)
+bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue, const Levels& levels,
+                    std::size_t threads)
 {
-    std::vector<int32_t> required(idCapacity(graph.values()));
-    std::vector<std::pair<OperationId, int32_t>> plans;
-    // Push each user's demand once. Walking concat operands from the low end
-    // avoids rescanning the suffix for every use of a wide assembly.
-    for (auto it = levels.operations.rbegin(); it != levels.operations.rend(); ++it) {
-        const auto operation = *it;
+    // Peers only contribute a maximum to earlier levels. The level barrier
+    // makes each result's complete demand visible before its producer runs.
+    std::vector<std::atomic<int32_t>> required(idCapacity(graph.values()));
+    std::vector<int32_t> widths(levels.operations.size());
+    const auto propagate = [&](std::size_t index) {
+        const auto operation = levels.operations[index];
         const auto kind = graph.opKind(operation);
         const auto args = graph.opOperands(operation);
         const auto results = graph.opResults(operation);
         const auto demand = [&](ValueId arg, int32_t width) {
             auto& need = required[arg.index];
-            need = std::max(need, width);
+            auto old = need.load(std::memory_order_relaxed);
+            while (old < width && !need.compare_exchange_weak(old, width, std::memory_order_relaxed)) {}
         };
         if (kind == op::sliceStatic && args.size() == 1 && results.size() == 1) {
             const auto low = readAttribute<int64_t>(graph, operation, "sliceStart").value_or(-1);
@@ -1364,29 +1432,37 @@ bool narrowPrefixes(Graph& graph, const std::vector<uint8_t>& protectedValue, co
             if (size > 0 && low >= 0 && low <= graph.valueWidth(args.front()) - size &&
                 readAttribute<int64_t>(graph, operation, "sliceEnd") == low + size - 1) {
                 demand(args.front(), static_cast<int32_t>(low + size));
-                continue;
+                return;
             }
         }
         if (results.size() == 1) {
             const auto result = results.front();
-            const auto width = required[result.index];
+            const auto width = required[result.index].load(std::memory_order_relaxed);
             if (width > 0 && width < graph.valueWidth(result) && !protectedValue[result.index] &&
                 detail::scalarIndex(graph, result) && prefixCompatible(graph, operation, width)) {
-                plans.emplace_back(operation, width);
+                widths[index] = width;
                 auto remaining = width;
                 for (auto arg = args.rbegin(); arg != args.rend(); ++arg) {
                     demand(*arg, kind == op::shl && arg == args.rbegin() ? graph.valueWidth(*arg) : remaining);
                     if (kind == op::concat) remaining = std::max(0, remaining - graph.valueWidth(*arg));
                 }
-                continue;
+                return;
             }
         }
-        for (const auto arg : args) required[arg.index] = std::numeric_limits<int32_t>::max();
+        for (const auto arg : args) demand(arg, std::numeric_limits<int32_t>::max());
+    };
+    LevelWorkers workers(threads);
+    for (auto level = levels.ends.size(); level > 0; --level) {
+        const auto end = levels.ends[level - 1];
+        const auto begin = level == 1 ? 0 : levels.ends[level - 2];
+        workers.run(end - begin, end - begin, [&](std::size_t i) { propagate(end - 1 - i); });
     }
     bool changed = false;
     // Rewrite producers first so that equal-width consumers reuse them.
-    for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
-        const auto [operation, width] = *it;
+    for (std::size_t index = 0; index < widths.size(); ++index) {
+        const auto width = widths[index];
+        if (!width) continue;
+        const auto operation = levels.operations[index];
         const auto result = graph.opResults(operation).front();
         const auto args = graph.opOperands(operation);
         const auto kind = graph.opKind(operation);
@@ -1912,9 +1988,10 @@ bool redirectIdentities(Graph& graph, const Levels& levels, const std::vector<ui
                         std::size_t threads, bool keepDeclared)
 {
     Aliases aliases(idCapacity(graph.values()));
+    LevelWorkers workers(threads);
     std::size_t begin = 0;
     for (const auto end : levels.ends) {
-        parallelFor(end - begin, end - begin < 1024 ? 1 : threads, [&](std::size_t i) {
+        workers.run(end - begin, end - begin, [&](std::size_t i) {
             const auto operation = levels.operations[begin + i];
             const auto kind = graph.opKind(operation);
             if (kind == fixedPoint || operationEffect(graph, operation) != OpEffect::Pure ||
@@ -1930,6 +2007,42 @@ bool redirectIdentities(Graph& graph, const Levels& levels, const std::vector<ui
 }
 
 } // namespace
+
+std::size_t shareModuleTemporaries(Graph& graph)
+{
+    if (graph.semanticTree() || !graph.inoutPorts().empty() || !graph.generateGroups().empty()) return 0;
+    const auto operations = graph.operations();
+    const auto count = operations.size();
+    Aliases aliases(idCapacity(graph.values()));
+    std::vector<uint32_t> heads(count), links(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto operation = operations[index];
+        if (graph.operationSymbol(operation).valid() || !cseCandidate(graph, operation, false) ||
+            operationEffect(graph, operation) != OpEffect::Pure) continue;
+        const auto result = graph.opResults(operation).front();
+        if (graph.valueSymbol(result).valid() || graph.valueIsInput(result) || graph.valueIsOutput(result)) continue;
+        if (graph.opKind(operation) == op::constant) {
+            if (graph.valueWidth(result) > 16) continue;
+            const auto bits = literal(graph, result);
+            if (!bits || bits->hasUnknown()) continue;
+        }
+        auto& head = heads[expressionHash(graph, operation, aliases) % count];
+        for (auto link = head; link; link = links[link - 1]) {
+            const auto candidate = operations[link - 1];
+            if (equivalent(graph, operation, candidate, aliases)) {
+                aliases[result.index] = graph.opResults(candidate).front();
+                break;
+            }
+        }
+        if (!aliases[result.index]) {
+            links[index] = head;
+            head = index + 1;
+        }
+    }
+    if (!commitAliases(graph, aliases, true)) return 0;
+    graph.compactForRewrite();
+    return count - graph.operations().size();
+}
 
 bool simplifyCombinationalLeaf(Graph& graph)
 {
@@ -2045,32 +2158,42 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
     });
     for (const auto value : externalPortValues(graph)) liveValues[value.index] = true;
 
-    // Usually definitions precede their users. Propagate liveness down the
-    // dense columns in reverse order, queuing only newly live rows behind
-    // the cursor. Forward references and cycles use the same worklist.
+    // Roots keep mark 1. A worker that claims a previously unseen producer
+    // (0 -> 2) owns its traversal, including forward references and cycles.
+    // Only the final live sets matter. Erasure below stays in graph order.
     for (const auto value : values)
         if (liveValues[value.index])
             if (const auto def = graph.valueDef(value)) liveOps[def.index] = true;
-    std::vector<OperationId> pending;
-    const auto visit = [&](OperationId operation, uint32_t cursor) {
-        for (const auto operand : graph.opOperands(operation)) {
-            if (liveValues[operand.index]) continue;
-            liveValues[operand.index] = true;
-            const auto def = graph.valueDef(operand);
-            if (def && !liveOps[def.index]) {
-                liveOps[def.index] = true;
-                if (def.index > cursor) pending.push_back(def);
+    constexpr std::size_t chunk = 8192;
+    parallelFor((operations.size() + chunk - 1) / chunk, threads, [&](std::size_t block) {
+        std::vector<OperationId> pending;
+        const auto visit = [&](OperationId operation) {
+            for (const auto operand : graph.opOperands(operation)) {
+                std::atomic_ref live(liveValues[operand.index]);
+                if (live.load(std::memory_order_relaxed)) continue;
+                live.store(1, std::memory_order_relaxed);
+                const auto def = graph.valueDef(operand);
+                if (!def) continue;
+                std::atomic_ref mark(liveOps[def.index]);
+                uint8_t unseen = 0;
+                if (mark.compare_exchange_strong(unseen, 2, std::memory_order_relaxed))
+                    pending.push_back(def);
+            }
+            for (const auto result : graph.opResults(operation))
+                std::atomic_ref(liveValues[result.index]).store(1, std::memory_order_relaxed);
+        };
+        const auto begin = block * chunk;
+        for (auto i = std::min(operations.size(), begin + chunk); i > begin; --i) {
+            const auto root = operations[i - 1];
+            if (std::atomic_ref(liveOps[root.index]).load(std::memory_order_relaxed) != 1) continue;
+            visit(root);
+            while (!pending.empty()) {
+                const auto operation = pending.back();
+                pending.pop_back();
+                visit(operation);
             }
         }
-        for (const auto result : graph.opResults(operation)) liveValues[result.index] = true;
-    };
-    for (auto it = operations.rbegin(); it != operations.rend(); ++it)
-        if (liveOps[it->index]) visit(*it, it->index);
-    while (!pending.empty()) {
-        const auto operation = pending.back();
-        pending.pop_back();
-        visit(operation, 0);
-    }
+    });
 
     std::vector<OperationId> deadOps;
     for (const auto operation : operations) {
@@ -2098,8 +2221,16 @@ bool eliminateDeadCode(Graph& graph, std::size_t threads, bool requireDeadOperat
 
 bool eliminateGraph(Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared)
 {
+    SweepAnalysis analysis(graph, keepDeclared);
+    return eliminateGraph(graph, threads, requireDeadOperation, keepDeclared, analysis);
+}
+
+bool eliminateGraph(Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared,
+                    SweepAnalysis& analysis)
+{
     bool changed = eliminateDeadCode(graph, threads, requireDeadOperation, keepDeclared);
-    if (foldConstants(graph, threads, keepDeclared)) {
+    if (changed) analysis = SweepAnalysis(graph, keepDeclared);
+    if (foldConstants(graph, threads, keepDeclared, analysis)) {
         eliminateDeadCode(graph, threads, requireDeadOperation, keepDeclared);
         changed = true;
     }
@@ -2108,28 +2239,56 @@ bool eliminateGraph(Graph& graph, std::size_t threads, bool requireDeadOperation
 
 bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
-    const auto levels = topologicalLevels(graph, threads);
-    const auto protectedValue = protectedValues(graph, threads, keepDeclared);
+    SweepAnalysis analysis(graph, keepDeclared);
+    return shareGraph(graph, threads, keepDeclared, analysis);
+}
+
+bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared, SweepAnalysis& analysis)
+{
+    auto& levels = analysis.levels;
+    if (levels.operations.empty()) levels = topologicalLevels(graph, threads);
+    ShareCheckpoint checkpoint(graph, generationOption("share-incremental-dir"), threads);
+    auto hints = checkpoint.restore(levels.operations);
+    auto& protectedValue = analysis.protectedValues;
+    if (protectedValue.empty()) protectedValue = protectedValues(graph, threads, keepDeclared);
     const auto fireOps = collectFireTreeOps(graph);
     Aliases aliases(idCapacity(graph.values()));
     struct Candidate { OperationId operation; std::size_t hash; };
     const std::size_t bucketCount = std::max<std::size_t>(1, 4 * threads);
     std::vector<std::vector<Candidate>> buckets(bucketCount);
+    std::vector<Candidate> candidates;
+    LevelWorkers workers(threads);
     std::size_t begin = 0;
     for (const auto end : levels.ends) {
-        std::vector<Candidate> candidates(end - begin);
-        parallelFor(candidates.size(), candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
+        candidates.assign(end - begin, {});
+        for (auto& bucket : buckets) bucket.reserve(candidates.size() / bucketCount);
+        workers.run(candidates.size(), candidates.size(), [&](std::size_t i) {
             const auto operation = levels.operations[begin + i];
-            if (cseCandidate(graph, operation, keepDeclared))
-                candidates[i] = {operation, expressionHash(graph, operation, aliases, &fireOps)};
+            const bool eligible = cseCandidate(graph, operation, keepDeclared);
+            if (!hints.empty()) {
+                const auto target = hints[begin + i];
+                hints[begin + i] = 0;
+                if (eligible && target >= begin && target < begin + i) {
+                    const auto prior = levels.operations[target];
+                    const auto result = graph.opResults(operation).front();
+                    if (!protectedValue[result.index] && cseCandidate(graph, prior, keepDeclared) &&
+                        equivalent(graph, operation, prior, aliases, &fireOps)) {
+                        aliases[result.index] = graph.opResults(prior).front();
+                        hints[begin + i] = 1;
+                        return;
+                    }
+                }
+            }
+            if (eligible) candidates[i] = {operation, expressionHash(graph, operation, aliases, &fireOps)};
         });
         for (const auto& candidate : candidates)
             if (candidate.operation) buckets[candidate.hash % bucketCount].push_back(candidate);
-        parallelFor(bucketCount, candidates.size() < 1024 ? 1 : threads, [&](std::size_t i) {
+        workers.run(bucketCount, candidates.size(), [&](std::size_t i) {
             auto& bucket = buckets[i];
             if (bucket.empty()) return;
-            std::vector<std::size_t> heads(bucket.size());
-            std::vector<std::size_t> links(bucket.size());
+            // At most one entry per one-based, 32-bit OperationId.
+            std::vector<uint32_t> heads(bucket.size());
+            std::vector<uint32_t> links(bucket.size());
             for (std::size_t index = 0; index < bucket.size(); ++index) {
                 const auto [operation, hash] = bucket[index];
                 const auto result = graph.opResults(operation).front();
@@ -2153,6 +2312,9 @@ bool shareGraph(Graph& graph, std::size_t threads, bool keepDeclared)
         });
         begin = end;
     }
+    checkpoint.save(aliases);
+    if (!hints.empty())
+        std::cerr << "grhsim: revalidated " << std::ranges::count(hints, 1u) << " flat CSE aliases\n";
     const bool shared = commitAliases(graph, aliases, keepDeclared);
     return canonicalizeEdgeDetectors(graph, keepDeclared) || shared;
 }
@@ -2290,13 +2452,14 @@ std::optional<ShiftNetwork> shiftNetwork(const Graph& graph, OperationId read,
     return plan;
 }
 
-bool packShiftNetworks(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared)
+bool packShiftNetworks(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared,
+                       std::size_t threads)
 {
-    std::vector<std::pair<OperationId, ShiftNetwork>> plans;
-    for (const auto read : graph.operations()) {
-        if (graph.opKind(read) != op::sliceArray) continue;
-        if (auto plan = shiftNetwork(graph, read, protectedValue)) plans.emplace_back(read, *plan);
-    }
+    const auto plans = collectRows<std::pair<OperationId, ShiftNetwork>>(graph, threads,
+        [&](OperationId read, auto& rows) {
+            if (graph.opKind(read) != op::sliceArray) return;
+            if (auto plan = shiftNetwork(graph, read, protectedValue)) rows.emplace_back(read, *plan);
+        });
     std::vector<ValueId> dead;
     for (const auto& [read, plan] : plans) {
         const auto inputs = graph.opOperands(read);
@@ -2454,14 +2617,13 @@ bool matchPatternBit(const Graph& graph, ValueId value, bool expected, std::vect
     return false;
 }
 
-bool packReductions(Graph& graph, bool keepDeclared)
+bool packReductions(Graph& graph, bool keepDeclared, std::size_t threads)
 {
-    std::vector<OperationId> reductions;
-    for (const auto operation : graph.operations()) {
+    const auto reductions = collectRows<OperationId>(graph, threads, [&](OperationId operation, auto& rows) {
         const auto kind = graph.opKind(operation);
         if (kind == op::reduceAnd || kind == op::reduceNand || kind == op::reduceOr || kind == op::reduceNor)
-            reductions.push_back(operation);
-    }
+            rows.push_back(operation);
+    });
     std::vector<ValueId> dead;
     std::map<std::pair<int32_t, uint64_t>, ValueId> constants;
     std::vector<BitPattern> terms;
@@ -2522,18 +2684,18 @@ bool packReductions(Graph& graph, bool keepDeclared)
     return true;
 }
 
-bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared)
+bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, bool keepDeclared,
+                     std::size_t threads)
 {
-    std::vector<OperationId> concats;
-    for (const auto operation : graph.operations()) {
-        if (graph.opKind(operation) != op::concat || graph.opResults(operation).size() != 1) continue;
+    const auto concats = collectRows<OperationId>(graph, threads, [&](OperationId operation, auto& rows) {
+        if (graph.opKind(operation) != op::concat || graph.opResults(operation).size() != 1) return;
         const auto result = graph.opResults(operation).front();
         const auto args = graph.opOperands(operation);
         if (args.size() < 4 || args.size() > 64 || graph.valueWidth(result) != int32_t(args.size()) ||
-            !nativeScalar(graph, result) || graph.valueSigned(result) || protectedValue[result.index]) continue;
+            !nativeScalar(graph, result) || graph.valueSigned(result) || protectedValue[result.index]) return;
         const auto first = graph.valueDef(args.front());
-        if (first && graph.opKind(first) == op::bitOr) concats.push_back(operation);
-    }
+        if (first && graph.opKind(first) == op::bitOr) rows.push_back(operation);
+    });
     std::vector<ValueId> dead;
     std::map<int32_t, ValueId> zeros;
     for (const auto operation : concats) {
@@ -2577,34 +2739,58 @@ bool packMaskedWords(Graph& graph, const std::vector<uint8_t>& protectedValue, b
 
 bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
 {
-    const bool reductions = packReductions(graph, keepDeclared);
-    auto protectedValue = protectedValues(graph, threads, keepDeclared);
-    const bool shifted = packShiftNetworks(graph, protectedValue, keepDeclared);
+    SweepAnalysis analysis(graph, keepDeclared);
+    return cheapenGraph(graph, threads, keepDeclared, analysis);
+}
+
+bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared, SweepAnalysis& analysis)
+{
+    const bool reductions = packReductions(graph, keepDeclared, threads);
+    auto& protectedValue = analysis.protectedValues;
+    if (reductions || protectedValue.empty()) protectedValue = protectedValues(graph, threads, keepDeclared);
+    const bool shifted = packShiftNetworks(graph, protectedValue, keepDeclared, threads);
     if (shifted) protectedValue = protectedValues(graph, threads, keepDeclared);
-    const bool packed = packMaskedWords(graph, protectedValue, keepDeclared);
+    const bool packed = packMaskedWords(graph, protectedValue, keepDeclared, threads);
     if (packed) protectedValue = protectedValues(graph, threads, keepDeclared);
-    auto levels = topologicalLevels(graph, threads);
-    const bool narrowed = narrowPrefixes(graph, protectedValue, levels);
+    auto& levels = analysis.levels;
+    if (reductions || shifted || packed || levels.operations.empty() || !analysis.matches(graph, keepDeclared))
+        levels = topologicalLevels(graph, threads);
+    const bool narrowed = narrowPrefixes(graph, protectedValue, levels, threads);
     if (narrowed) protectedValue = protectedValues(graph, threads, keepDeclared);
     const bool assembled = rewriteAssemblies(graph, protectedValue, threads, keepDeclared);
     // Preserve concat field boundaries until low-prefix users have been rewritten.
     bool extended = false;
     bool simplified = false;
-    for (const auto op : graph.operations()) {
-        const auto kind = graph.opKind(op);
-        if (kind != dialect::grh::op::concat && kind != dialect::grh::op::mux) continue;
-        if (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(op))) continue;
-        if (kind == dialect::grh::op::mux) {
-            simplified |= simplifyBooleanMux(graph, op, protectedValue);
+    // The mux rule only inspects direct literals. The concat rule follows
+    // assignments, so its zero test must see all preceding rewrites.
+    const auto plans = collectRows<std::pair<OperationId, OperationKind>>(graph, threads,
+        [&](OperationId operation, auto& rows) {
+            const auto kind = graph.opKind(operation);
+            if (kind != op::concat && kind != op::mux) return;
+            if (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation))) return;
+            if (kind == op::mux) {
+                if (auto replacement = booleanMuxKind(graph, operation, protectedValue))
+                    rows.emplace_back(operation, *replacement);
+                return;
+            }
+            const auto args = graph.opOperands(operation);
+            const auto result = graph.opResults(operation).front();
+            if (args.size() >= 2 && scalarLogic(graph, result) && !graph.valueSigned(result) &&
+                scalarLogic(graph, args.back()) && !graph.valueSigned(args.back()))
+                rows.emplace_back(operation, kind);
+        });
+    for (const auto& [operation, kind] : plans) {
+        const auto args = graph.opOperands(operation);
+        if (kind != op::concat) {
+            const std::array inputs{args[0], args[kind == op::bitAnd ? 1 : 2]};
+            graph.replaceOperands(operation, inputs);
+            graph.setOpKind(operation, kind);
+            simplified = true;
             continue;
         }
-        const auto args = graph.opOperands(op);
-        const auto result = graph.opResults(op).front();
-        if (args.size() < 2 || !scalarLogic(graph, result) || graph.valueSigned(result) ||
-            !scalarLogic(graph, args.back()) || graph.valueSigned(args.back())) continue;
         if (std::ranges::all_of(args.first(args.size() - 1), [&](ValueId id) { return constantZero(graph, id); })) {
-            setCopy(graph, op, args.back());
-            graph.setAttr(op, "grhsim.zeroExtend", true);
+            setCopy(graph, operation, args.back());
+            graph.setAttr(operation, "grhsim.zeroExtend", true);
             extended = true;
         }
     }
@@ -2612,7 +2798,7 @@ bool cheapenGraph(Graph& graph, std::size_t threads, bool keepDeclared)
     if (narrowed || assembled || extended) levels = topologicalLevels(graph, threads);
     const bool aliased = redirectIdentities(graph, levels, protectedValue, threads, keepDeclared);
     const bool named = keepDeclared && removeNamedCopies(graph, protectedValue, threads);
-    const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue);
+    const auto muxes = rewriteArrayMuxes(graph, levels, protectedValue, threads);
     const bool reads = annotateReadAccesses(graph, threads, muxes);
     return canonicalizeEdgeDetectors(graph, keepDeclared) || reads || named || aliased || assembled || narrowed ||
            extended || simplified || packed || shifted || reductions;
@@ -3176,6 +3362,12 @@ bool extractFireDetectors(const Graph& graph, ValueId fire, std::vector<Operatio
 
 bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats)
 {
+    return foldClockGates(graph, options, stats, graph.operations());
+}
+
+bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats,
+                    std::span<const OperationId> operations)
+{
     if (!options.unread) return false;
 
     struct LatchEntry {
@@ -3185,10 +3377,10 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
     };
     std::unordered_map<std::string, LatchEntry> latches;
     std::vector<std::string> latchOrder;
-    std::unordered_map<OperationId, std::vector<OperationId>, OperationIdHash> regWrites;
+    slang::flat_hash_map<OperationId, slang::SmallVector<OperationId, 2>, OperationIdHash> regWrites;
     std::unordered_map<ValueId, OperationId, ValueIdHash> posedgeByRoot;
 
-    for (const auto operation : graph.operations()) {
+    for (const auto operation : operations) {
         const auto kind = graph.opKind(operation);
         if (kind == op::latch) {
             std::string sym(graph.symbolText(graph.operationSymbol(operation)));
@@ -3674,11 +3866,18 @@ bool foldClockGates(Graph& graph, const StateOptions& options, StateStats& stats
 bool optimizeStateWrites(Graph& graph, std::size_t threads, const StateOptions& options,
                          bool preserveRounds, StateStats& stats)
 {
+    StateIndex index;
+    return optimizeStateWrites(graph, threads, options, preserveRounds, stats, index.scan(graph, threads).writers);
+}
+
+bool optimizeStateWrites(Graph& graph, std::size_t threads, const StateOptions& options,
+                         bool preserveRounds, StateStats& stats, std::span<const OperationId> operations)
+{
     if (!options.selfHold && !options.identity && !options.coalesce) return false;
+    if (operations.empty()) return false;
     std::vector<Writer> writers;
-    for (const auto operation : graph.operations())
-        if (sim::isWriter(graph.opKind(operation))) writers.push_back({operation});
-    if (writers.empty()) return false;
+    writers.reserve(operations.size());
+    for (const auto operation : operations) writers.push_back({operation});
     parallelFor(writers.size(), threads, [&](std::size_t i) {
         auto& writer = writers[i];
         const auto kind = graph.opKind(writer.operation);

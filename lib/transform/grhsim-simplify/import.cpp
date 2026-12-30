@@ -132,7 +132,7 @@ std::string serializeLiteral(slang::SVInt bits)
 class InitialValue {
 public:
     InitialValue(const Graph& graph, const std::unordered_set<ValueId, ValueIdHash>& inputValues,
-                 const std::unordered_map<OperationId, const Declaration*, OperationIdHash>& declarations)
+                 const slang::flat_hash_map<OperationId, const Declaration*, OperationIdHash>& declarations)
         : graph_(graph), inputValues_(inputValues), declarations_(declarations) {}
 
     std::optional<slang::SVInt> get(ValueId value)
@@ -186,7 +186,7 @@ private:
 
     const Graph& graph_;
     const std::unordered_set<ValueId, ValueIdHash>& inputValues_;
-    const std::unordered_map<OperationId, const Declaration*, OperationIdHash>& declarations_;
+    const slang::flat_hash_map<OperationId, const Declaration*, OperationIdHash>& declarations_;
     std::unordered_map<ValueId, std::optional<slang::SVInt>, ValueIdHash> cached_;
     std::unordered_set<ValueId, ValueIdHash> active_;
 };
@@ -376,10 +376,11 @@ bool importGraph(core::Graph& graph, std::size_t threads)
     if (graph.metadata(importMetadata) == std::optional<AttributeValue>(true)) return false;
     if (graph.metadata("grhsim.model"))
         throw std::invalid_argument("Stage one requires an ordinary flattened GRH graph");
-    if (const auto problem = graph.validateUseLists(); !problem.empty()) throw std::invalid_argument(problem);
+    if (const auto problem = graph.validateUseLists(threads); !problem.empty()) throw std::invalid_argument(problem);
 
     const std::vector<OperationId> operations(graph.operations().begin(), graph.operations().end());
-    const std::vector<ValueId> values(graph.values().begin(), graph.values().end());
+    // The undriven-value loop adds only operations. New helper values follow it.
+    const auto values = graph.values();
     const auto* tree = graph.semanticTree();
     const auto members = tree ? tree->nodeIds() : std::vector<SemanticId>{};
     std::vector<std::string> names(tree ? tree->nodeCapacity() : 0);
@@ -401,10 +402,14 @@ bool importGraph(core::Graph& graph, std::size_t threads)
 
     std::vector<std::unique_ptr<Conversion>> conversions(operations.size());
     std::vector<uint8_t> undriven(values.size());
+    std::vector<uint8_t> portMetadata(operations.size());
     parallelFor(operations.size(), threads, [&](std::size_t index) {
         const auto operation = operations[index];
         try {
             auto plan = planConversion(graph, operation);
+            const auto attrs = graph.opAttrRange(operation);
+            portMetadata[index] = attrs.find("semanticPortNames").has_value() ||
+                                  attrs.find("semanticPortNodes").has_value();
             if (plan.kind != graph.opKind(operation))
                 conversions[index] = std::make_unique<Conversion>(std::move(plan));
             for (const auto owner : graph.opSemanticIds(operation))
@@ -427,7 +432,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
             throw std::invalid_argument(graph.valueDisplayName(value) + ": undriven non-Logic value");
     });
 
-    std::unordered_map<OperationId, ValueType, OperationIdHash> inferredStateKinds;
+    slang::flat_hash_map<OperationId, ValueType, OperationIdHash> inferredStateKinds;
     std::map<std::string, std::set<int64_t>, std::less<>> orders;
     std::vector<Declaration> declarations;
     for (std::size_t i = 0; i < operations.size(); ++i) {
@@ -439,7 +444,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
         const auto kind = graph.opKind(operation);
         if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort) {
             const auto key = kind == grh::op::latchReadPort ? "latchSymbol" : "regSymbol";
-            const auto target = graph.findOperation(readAttribute<std::string>(graph, operation, key).value());
+            const auto target = graph.referencedOperation(operation, key);
             const auto readKind = graph.valueType(graph.opResults(operation).front());
             const auto [it, inserted] = inferredStateKinds.emplace(target, readKind);
             if (!inserted && it->second != readKind)
@@ -460,7 +465,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
         grh::validateInitSpec(type, init);
         declarations.push_back({operation, std::move(type), std::move(init)});
     }
-    std::unordered_map<OperationId, const Declaration*, OperationIdHash> stateByOperation;
+    slang::flat_hash_map<OperationId, const Declaration*, OperationIdHash> stateByOperation;
     for (const auto& state : declarations) stateByOperation.emplace(state.operation, &state);
     for (const auto& conversion : conversions) {
         if (!conversion || !conversion->writerOrder) continue;
@@ -498,6 +503,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
     const bool provenance = core::detail::firrtlProvenanceEnabled();
     for (std::size_t index = 0; index < values.size(); ++index) {
         const auto value = values[index];
+        if (names.empty() && !undriven[index]) continue;
         const auto sources = sourceNames(graph.valueSemanticIds(value), names);
         storeValueSources(graph, value, sources, valueSources);
         if (!undriven[index]) continue;
@@ -529,6 +535,7 @@ bool importGraph(core::Graph& graph, std::size_t threads)
     Helper always;
     for (std::size_t index = 0; index < operations.size(); ++index) {
         const auto operation = operations[index];
+        if (names.empty() && !conversions[index]) continue;
         const auto sources = sourceNames(graph.opSemanticIds(operation), names);
         storeSources(graph, operation, sources);
         if (!conversions[index]) continue;
@@ -614,7 +621,9 @@ bool importGraph(core::Graph& graph, std::size_t threads)
     for (auto& entry : joins) publishHelper(graph, entry.second, valueSources);
     if (always.value) publishHelper(graph, always, valueSources);
     if (!members.empty()) graph.replaceSemanticNodes(members, {});
-    for (const auto operation : operations) {
+    for (std::size_t i = 0; i < operations.size(); ++i) {
+        if (!portMetadata[i]) continue;
+        const auto operation = operations[i];
         graph.eraseAttr(operation, "semanticPortNames");
         graph.eraseAttr(operation, "semanticPortNodes");
     }

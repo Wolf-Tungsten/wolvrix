@@ -1117,9 +1117,34 @@ detail::SharedModuleResult detail::parseSharedModule(std::shared_ptr<const Sourc
     return result;
 }
 
+detail::SharedModuleResult detail::parseUncachedModule(std::shared_ptr<const Source> source, std::size_t module) {
+    SharedModuleResult result; result.source = std::move(source);
+    if (!result.source || module >= result.source->modules().size()) {
+        result.diagnostics.push_back({IngestSeverity::Error, "invalid FIRRTL module index", {}, "ingest-firrtl"}); return result;
+    }
+    const auto& declaration = result.source->modules()[module];
+    ModuleBody contents;
+    try {
+        detail::Parser parser(*result.source, contents.arena, result.diagnostics,
+            declaration.range.begin - declaration.indentation, declaration.range.end,
+            declaration.range.line, declaration.indentation);
+        auto syntax = parser.module(declaration);
+        contents.interface = std::move(syntax.interface);
+        contents.statements = std::move(syntax.statements);
+        applyWiring(*result.source, module, contents);
+        applyFullReset(*result.source, module, contents);
+        result.sharedBody = std::make_shared<const ModuleBody>(std::move(contents));
+    } catch (const detail::Error& error) {
+        if (result.diagnostics.size() < detail::kMaxErrors)
+            result.diagnostics.push_back(detail::diagnostic(*result.source, error, declaration.name));
+    }
+    return result;
+}
+
 void detail::ParsedModuleCache::parseLocked(const Source& source, std::size_t module) {
     if (parsed) return;
     diagnostics.clear();
+    fullResetApplied = false;
     const auto& declaration = source.modules()[module];
     ModuleBody contents;
     try {
@@ -1130,7 +1155,9 @@ void detail::ParsedModuleCache::parseLocked(const Source& source, std::size_t mo
         contents.interface = std::move(syntax.interface);
         contents.statements = std::move(syntax.statements);
         applyWiring(source, module, contents);
-        body = std::make_shared<const ModuleBody>(std::move(contents));
+        applyFullReset(source, module, contents);
+        fullResetApplied = (findFullReset(source, module) != nullptr);
+        body = std::make_shared<ModuleBody>(std::move(contents));
     } catch (const detail::Error& error) {
         if (diagnostics.size() < detail::kMaxErrors)
             diagnostics.push_back(detail::diagnostic(source, error, declaration.name));

@@ -271,6 +271,7 @@ private:
     void error(std::string message, const ModuleSignature* signature = nullptr);
     std::filesystem::path write(std::string_view contents, std::string_view extension);
     void collectAnnotations();
+    void planFirrtlFullReset(const std::vector<std::string>& tops);
     void collectBlackboxes(const std::string& module);
     void resolveFirrtlInterfaces(const std::vector<std::string>& tops);
     void prepareFirrtlLowering(const std::vector<std::string>& roots);
@@ -325,6 +326,11 @@ void Transaction::collectAnnotations() {
                 if (!selected) throw std::invalid_argument("unknown sidecar annotation target in " + path.string() + ": " + record.target);
                 firrtl::detail::AnnotationIndex one; one.records.push_back(record);
                 firrtl::detail::validateAnnotations(*selected, one);
+                const auto offset = std::min<std::size_t>(record.range.begin, text.size());
+                const auto previous = offset ? text.rfind('\n', offset - 1) : std::string::npos;
+                const auto begin = previous == std::string::npos ? 0 : previous + 1;
+                const auto end = text.find('\n', offset);
+                record.sidecarPosition = SourcePosition{{}, path, record.range.line, record.range.column, text.substr(begin, end - begin), {}};
                 auto& destination = annotations_.at(selected);
                 ++destination.counts[record.kind];
                 destination.byModule[record.module].push_back(destination.records.size());
@@ -454,14 +460,6 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
         const auto& entry = found->second;
 
         try {
-            if (firstRound) {
-                const auto& annotations = annotations_.at(entry.source.get());
-                if (const auto port = firrtl::detail::fullResetPort(*entry.source, name, annotations)) {
-                    const auto body = parseFirrtlModule(entry, name);
-                    firrtl::detail::validateFullReset(*body, *port);
-                    resets[endpoint({name, {*port}})].flags = 2;
-                }
-            }
             bool childChanged = false;
             const ParsedModuleKey parsedKey{entry.source.get(), entry.index};
             auto summary = summaries.find(parsedKey);
@@ -1166,6 +1164,30 @@ void Transaction::canonicalizeGeneratedLocations() {
         }
     }
 }
+void Transaction::planFirrtlFullReset(const std::vector<std::string>& tops) {
+    if (firrtl_.empty()) return;
+    bool hasFullReset = false;
+    for (const auto& [source, index] : annotations_) {
+        for (const auto& [kind, count] : index.counts) {
+            if (count && (firrtl::detail::isFullResetAnnotation(kind) || firrtl::detail::isExcludeFullResetAnnotation(kind))) {
+                hasFullReset = true;
+                break;
+            }
+        }
+        if (hasFullReset) break;
+    }
+    if (!hasFullReset) return;
+    StageTimer stageTimer("firrtl_full_reset_plan");
+    std::map<std::string, firrtl::detail::FullResetModuleEntry> entries;
+    for (const auto& [name, entry] : firrtl_) entries.emplace(name, firrtl::detail::FullResetModuleEntry{entry.source, entry.index});
+    firrtl::detail::planFullReset(entries, annotations_, tops, request_.firrtl, [&](const std::string& name) {
+        auto& entry = firrtl_.at(name);
+        auto signature = describeFirrtlModule(*entry.source, entry.source->modules()[entry.index]);
+        entry.signature = signature;
+        interfaces_[name] = std::move(signature);
+    }, result_.diagnostics);
+}
+
 IngestResult Transaction::run(const ModuleSpecialization* specialization) {
     auto firrtlRequest = request_; firrtlRequest.sources.clear();
     for (const auto& input : request_.sources) {
@@ -1206,6 +1228,7 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         }
         if (specialization) {
             if (specialization->language == SourceLanguage::Firrtl) {
+                planFirrtlFullReset({specialization->implementationName});
                 resolveFirrtlInterfaces({specialization->implementationName});
                 prepareFirrtlLowering({specialization->implementationName});
             }
@@ -1215,6 +1238,7 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         if (tops.empty() && !specialization) for (const auto& owner : result_.sourceOwners)
             if (const auto source = std::dynamic_pointer_cast<const firrtl::Source>(owner)) tops.emplace_back(source->circuit());
         if (!specialization) {
+            planFirrtlFullReset(tops);
             resolveFirrtlInterfaces(tops);
             prepareFirrtlLowering(tops);
         }

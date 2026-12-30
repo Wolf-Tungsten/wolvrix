@@ -94,7 +94,10 @@ fields, and wrong field types fail.
 | firrtl.passes.wiring.SourceAnnotation | pin | Supply one local source per embedded wiring group. |
 | firrtl.passes.wiring.SinkAnnotation | pin | Route the named source to each matching local sink. |
 | firrtl.passes.InlineAnnotation | none | Preserve optimization provenance; flattening uses the ordinary pass. |
-| circt.FullResetAnnotation | resetType | For `async`, constrain a local `Reset` or `AsyncReset` input in hierarchical reset inference. Only leaf modules whose registers all explicitly reset from that port are supported; no implicit reset insertion. |
+| circt.FullResetAnnotation | resetType | For `async` or `sync`, target a module-level port, wire or node, constrain abstract `Reset` in hierarchical reset inference, inject zero resets on reset-less registers, fold synchronous `regreset` under async full reset, and propagate the reset port into non-excluded child hierarchies. |
+| sifive.enterprise.firrtl.FullAsyncResetAnnotation | none | Deprecated alias of `circt.FullResetAnnotation` with `resetType="async"`. |
+| circt.ExcludeFromFullResetAnnotation | none | Exclude a target module or instance path from inheriting a parent full-reset domain. |
+| sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation | none | Deprecated alias of `circt.ExcludeFromFullResetAnnotation`. |
 | chisel3.util.experimental.decode.DecodeTableAnnotation | truthTable,minimizedTable | Preserve decoder provenance; do not resynthesize the existing logic. |
 | firrtl.transforms.BlackBoxInlineAnno | name,text | Require extmodule; feed reachable inline SV implementations to slang. |
 | firrtl.transforms.BlackBoxPathAnno | path | Resolve a reachable SV source path. |

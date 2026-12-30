@@ -305,7 +305,6 @@ circuit top :
         "hierarchical reset did not fire independently of the clock");
 
     const auto sidecar = artifact("ingest-mixed") / "full-reset.json";
-    std::ofstream(sidecar) << R"([{"class":"circt.FullResetAnnotation","target":"~|leaf>rst","resetType":"async"}])";
     hierarchical.firrtl.annotationFiles.push_back(sidecar.string());
     std::ifstream input(path);
     const std::string original(std::istreambuf_iterator<char>{input}, {});
@@ -315,15 +314,21 @@ circuit top :
         std::ofstream(path) << text;
         return ingest::readSources(hierarchical);
     };
-    auto inferred = annotated("arst : Reset");
-    require(inferred.success(), diagnostics(inferred));
-    const auto top = std::find_if(inferred.modules.begin(), inferred.modules.end(),
-        [](const auto& signature) { return signature.name == "top"; });
-    require(top != inferred.modules.end() && top->ports.at(1).sourceType == "AsyncReset",
-            "FullResetAnnotation did not constrain the parent reset");
-    auto conflict = annotated("arst : UInt<1>");
-    require(!conflict.success() && diagnostics(conflict).find("both synchronous and asynchronous") != std::string::npos,
-            "FullResetAnnotation masked a synchronous parent reset");
+    const auto checkSidecar = [&](std::string_view json, std::string_view expectedType, std::string_view conflictPort) {
+        std::ofstream(sidecar) << json;
+        auto inferred = annotated("arst : Reset");
+        require(inferred.success(), diagnostics(inferred));
+        const auto top = std::find_if(inferred.modules.begin(), inferred.modules.end(),
+            [](const auto& signature) { return signature.name == "top"; });
+        require(top != inferred.modules.end() && top->ports.at(1).sourceType == expectedType,
+                "sidecar full-reset annotation did not constrain the parent reset");
+        auto conflict = annotated(conflictPort);
+        require(!conflict.success() && diagnostics(conflict).find("both synchronous and asynchronous") != std::string::npos,
+                "sidecar full-reset annotation masked a conflicting parent reset");
+    };
+    checkSidecar(R"([{"class":"circt.FullResetAnnotation","target":"~|leaf>rst","resetType":"async"}])", "AsyncReset", "arst : UInt<1>");
+    checkSidecar(R"([{"class":"sifive.enterprise.firrtl.FullAsyncResetAnnotation","target":"~|leaf>rst"}])", "AsyncReset", "arst : UInt<1>");
+    checkSidecar(R"([{"class":"circt.FullResetAnnotation","target":"~|leaf>rst","resetType":"sync"}])", "UInt", "arst : AsyncReset");
     std::ofstream(path) << original;
 }
 void externalReset() {

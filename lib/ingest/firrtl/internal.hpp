@@ -16,7 +16,8 @@ struct ParsedModuleCache {
     void parseLocked(const Source& source, std::size_t module);
     std::mutex mutex;
     bool parsed = false;
-    std::shared_ptr<const ModuleBody> body;
+    bool fullResetApplied = false;
+    std::shared_ptr<ModuleBody> body;
     std::vector<IngestDiagnostic> diagnostics;
     bool summarized = false;
     std::vector<std::string> summaryLayers;
@@ -32,6 +33,7 @@ struct SharedModuleResult {
 // Production callers borrow the cached AST; the public parseModule API keeps
 // returning an owning compatibility copy.
 SharedModuleResult parseSharedModule(std::shared_ptr<const Source> source, std::size_t module);
+SharedModuleResult parseUncachedModule(std::shared_ptr<const Source> source, std::size_t module);
 std::shared_ptr<ParsedModuleCache> moduleCache(const Source& source, std::size_t module);
 std::shared_ptr<const ModuleBody> releaseParsedModule(const Source& source, std::size_t module);
 
@@ -47,6 +49,25 @@ struct ModuleWiring {
 };
 void planWiring(const std::shared_ptr<Source>& source);
 void applyWiring(const Source& source, std::size_t module, ModuleBody& body);
+
+enum class FullResetKind { None, Sync, Async };
+struct FullResetConnect {
+    std::string instance;
+    std::string port;
+    std::string driver; // Empty connects a constant zero of driverKind.
+    FullResetKind driverKind = FullResetKind::None;
+    Range range;
+};
+struct ModuleFullReset {
+    FullResetKind kind = FullResetKind::None;
+    std::string signal;
+    Range range;
+    bool addedPort = false;
+    bool root = false;
+    std::vector<FullResetConnect> childConnects;
+};
+const ModuleFullReset* findFullReset(const Source& source, std::size_t module);
+void applyFullReset(const Source& source, std::size_t module, ModuleBody& body);
 
 struct ChoiceDomain {
     unsigned width;
@@ -87,6 +108,7 @@ struct Source::Impl {
     std::unordered_map<std::string_view, detail::ChoiceTargets> choiceTargets;
     std::map<std::string, std::string_view, std::less<>> choiceOrigins;
     std::unordered_map<std::size_t, detail::ModuleWiring> wiring;
+    mutable std::unordered_map<std::size_t, detail::ModuleFullReset> fullResets;
     std::vector<Layer> layers;
     std::vector<TypeAlias> aliases;
     std::vector<Formal> formals;

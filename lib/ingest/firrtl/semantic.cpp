@@ -3,6 +3,7 @@
 #include "../coverage.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <deque>
 #include <limits>
 #include <set>
@@ -307,6 +308,10 @@ void Semantics::collect(std::span<const StmtId> statements) {
                 if (statement.kind == StmtKind::RegReset) {
                     declaration.state->reset = statement.operands[1];
                     declaration.state->initial = statement.operands[2];
+                    if (statement.operands.size() > 3) declaration.state->asyncFullReset = statement.operands[3];
+                } else if (statement.operands.size() > 1) {
+                    declaration.state->reset = statement.operands[1];
+                    declaration.state->fullResetZero = true;
                 }
             }
             declarations.emplace(declaration.name, declaration); declarationOrder.push_back(declaration.name);
@@ -324,6 +329,10 @@ void Semantics::collect(std::span<const StmtId> statements) {
             for (const auto& port : signature.ports)
                 type->fields.push_back({std::string(port.name), port.direction == LeafDirection::Input,
                     declaredType(source.arena(), port.type, port.range)});
+            if (const auto* fullReset = findFullReset(source, *target); fullReset && fullReset->addedPort) {
+                type->fields.push_back({fullReset->signal, true,
+                    ground(fullReset->kind == FullResetKind::Async ? TypeKind::AsyncReset : TypeKind::UInt, 1, statement.range)});
+            }
             if (interfaces_ && interfaces_->contains(std::string(statement.target))) {
                 for (const auto& leaf : leavesCached(type)) {
                     const auto* port = resolvedPort(statement.target, leaf.fields);
@@ -360,28 +369,31 @@ const Declaration& Semantics::declaration(std::string_view name) const {
     if (!found) throw std::out_of_range("map::at");
     return *found;
 }
+const Declaration* Semantics::resolveReference(std::string_view name, Range range) {
+    const auto* found = findDeclaration(name);
+    if (!found) {
+        const std::string key(name);
+        const auto node = nodeDeclarations_.find(key);
+        if (node == nodeDeclarations_.end()) throw Error(range, "unknown FIRRTL component");
+        if (!activeNodes_.insert(key).second) throw Error(range, "cyclic node definition");
+        const auto& definition = body.arena.statements[node->second.statement];
+        auto previous = activeLayer_; activeLayer_ = node->second.layer;
+        auto type = expression(definition.operands[0]);
+        activeLayer_ = std::move(previous);
+        if (!passive(type)) throw Error(definition.range, "a node expression must have a passive type");
+        const auto entry = declarations.emplace(key, Declaration{key, type, definition.range, 1, definition.operands[0]}).first;
+        entry->second.layer = node->second.layer;
+        activeNodes_.erase(key);
+        found = &entry->second;
+    }
+    return found;
+}
 TypePtr Semantics::expression(ExprId id) {
     if (expressions.at(id)) return expressions[id];
     const auto& expr = body.arena.expressions[id];
     TypePtr result;
     if (expr.kind == ExprKind::Reference) {
-        const auto* found = findDeclaration(expr.name);
-        if (!found) {
-            const std::string name(expr.name);
-            const auto node = nodeDeclarations_.find(name);
-            if (node == nodeDeclarations_.end()) throw Error(expr.range, "unknown FIRRTL component");
-            if (!activeNodes_.insert(name).second) throw Error(expr.range, "cyclic node definition");
-            const auto& definition = body.arena.statements[node->second.statement];
-            auto previous = activeLayer_; activeLayer_ = node->second.layer;
-            auto type = expression(definition.operands[0]);
-            activeLayer_ = std::move(previous);
-            if (!passive(type)) throw Error(definition.range, "a node expression must have a passive type");
-            const auto entry = declarations.emplace(name, Declaration{name, type, definition.range, 1, definition.operands[0]}).first;
-            entry->second.layer = node->second.layer;
-            activeNodes_.erase(name);
-            found = &entry->second;
-        }
-        result = found->type;
+        result = resolveReference(expr.name, expr.range)->type;
     } else if (expr.kind == ExprKind::Field) {
         const auto base = expression(expr.operands[0]);
         if (base->kind != TypeKind::Bundle) throw Error(expr.range, "field selection requires a Bundle");
@@ -656,29 +668,42 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
                     if (reset->kind != TypeKind::UInt && reset->kind != TypeKind::Reset && reset->kind != TypeKind::AsyncReset)
                         throw Error(statement.range, "register reset must have Reset, AsyncReset or one-bit UInt type");
                     constrain(reset->width, {}, [](const auto&) { return 1; }, statement.range);
-                    const auto initial = expression(*declaration.state->initial);
-                    equivalent(declaration.type, initial, statement.range);
-                    const auto& data = leavesCached(declaration.type), values = leavesCached(initial);
-                    for (std::size_t i = 0; i < data.size(); ++i)
-                        constrain(data[i].type->width, {values[i].type->width}, [](const auto& args) { return args[0]; }, statement.range);
-                    defer([this, reset, initial, expression = *declaration.state->initial, range = statement.range] {
-                        if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
-                        if (resolvedKind(reset) == TypeKind::AsyncReset) {
+                    if (declaration.state->initial) {
+                        const auto initial = expression(*declaration.state->initial);
+                        equivalent(declaration.type, initial, statement.range);
+                        const auto& data = leavesCached(declaration.type), values = leavesCached(initial);
+                        for (std::size_t i = 0; i < data.size(); ++i)
+                            constrain(data[i].type->width, {values[i].type->width}, [](const auto& args) { return args[0]; }, statement.range);
+                        defer([this, reset, initial, expression = *declaration.state->initial, range = statement.range] {
+                            if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
+                            if (resolvedKind(reset) == TypeKind::AsyncReset) {
+                                const auto& values = leavesCached(initial);
+                                if (std::any_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; }) &&
+                                    !constantValue(expression))
+                                    throw Error(range, "asynchronous reset value must have const type or provably constant drivers");
+                            }
+                        });
+                        if (summarizing_) {
+                            summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
                             const auto& values = leavesCached(initial);
-                            if (std::any_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; }) &&
-                                !constantValue(expression))
-                                throw Error(range, "asynchronous reset value must have const type or provably constant drivers");
+                            InterfaceCheck check{InterfaceCheck::Kind::ResetConstant, reset->width, reset->reset, statement.range,
+                                "asynchronous reset value must have const type or provably constant drivers"};
+                            check.resetKind = reset->kind; check.expression = *declaration.state->initial;
+                            check.provenConstant = std::none_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; });
+                            summaryChecks_.push_back(check);
                         }
-                    });
-                    if (summarizing_) {
-                        summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
-                        const auto& values = leavesCached(initial);
-                        InterfaceCheck check{InterfaceCheck::Kind::ResetConstant, reset->width, reset->reset, statement.range,
-                            "asynchronous reset value must have const type or provably constant drivers"};
-                        check.resetKind = reset->kind; check.expression = *declaration.state->initial;
-                        check.provenConstant = std::none_of(values.begin(), values.end(), [](const auto& leaf) { return !leaf.type->constant; });
-                        summaryChecks_.push_back(check);
+                    } else {
+                        defer([this, reset, range = statement.range] {
+                            if (width(reset) != 1) throw Error(range, "register reset requires a one-bit UInt");
+                        });
+                        if (summarizing_)
+                            summaryChecks_.push_back({InterfaceCheck::Kind::ExactlyOne, reset->width, 0, statement.range, "register reset requires a one-bit UInt"});
                     }
+                }
+                if (declaration.state->asyncFullReset) {
+                    const auto asyncReset = expression(*declaration.state->asyncFullReset);
+                    if (asyncReset->kind != TypeKind::Reset && asyncReset->kind != TypeKind::AsyncReset)
+                        throw Error(statement.range, "FullResetAnnotation with resetType 'async' requires Reset or AsyncReset");
                 }
             }
         } else if (statement.kind == StmtKind::Node) {
@@ -957,9 +982,26 @@ void Semantics::prepare() {
         declarations.at(name).flow = (port.read ? 1 : 0) | (port.write ? 2 : 0);
     }
 }
+void Semantics::constrainFullReset() {
+    const auto module = source.findModule(body.interface.name);
+    if (!module) return;
+    const auto* fullReset = findFullReset(source, *module);
+    if (!fullReset || fullReset->kind == FullResetKind::None) return;
+    const auto* target = resolveReference(fullReset->signal, fullReset->range);
+    const auto sigType = target->type;
+    if (fullReset->kind == FullResetKind::Async) {
+        if (sigType->kind != TypeKind::Reset && sigType->kind != TypeKind::AsyncReset)
+            throw Error(fullReset->range, "FullResetAnnotation with resetType 'async' requires Reset or AsyncReset");
+        unifyReset(sigType, ground(TypeKind::AsyncReset, 1, fullReset->range), fullReset->range);
+    } else {
+        if (sigType->kind != TypeKind::Reset && sigType->kind != TypeKind::UInt)
+            throw Error(fullReset->range, "FullResetAnnotation with resetType 'sync' requires Reset or one-bit UInt");
+        unifyReset(sigType, ground(TypeKind::UInt, 1, fullReset->range), fullReset->range);
+    }
+}
 void Semantics::analyze(bool allowUnknownWidths) {
     prepare();
-    statements(body.statements, 1); solve(allowUnknownWidths); normalizeGuards();
+    statements(body.statements, 1); constrainFullReset(); solve(allowUnknownWidths); normalizeGuards();
     for (const auto& [name, declaration] : declarations) {
         if (integerKind(declaration.type->kind)) continue;
         for (const auto& leaf : leavesCached(declaration.type, declaration.flow))
@@ -1007,8 +1049,14 @@ std::vector<bool> Semantics::reachableExpressions(std::span<const std::string_vi
 InterfaceSummary Semantics::interfaceSummary() {
     summarizing_ = true;
     prepare();
-    if (core::generationFlag("ingest-prune-nodes") && !nodeDeclarations_.empty())
-        summaryLive_ = reachableExpressions({});
+    if (core::generationFlag("ingest-prune-nodes") && !nodeDeclarations_.empty()) {
+        std::vector<std::string_view> roots;
+        if (const auto module = source.findModule(body.interface.name)) {
+            if (const auto* fullReset = findFullReset(source, *module); fullReset && fullReset->kind != FullResetKind::None)
+                roots.push_back(fullReset->signal);
+        }
+        summaryLive_ = reachableExpressions(roots);
+    }
     // Only a non-literal register initialization can require a driver/guard
     // constant proof. Build those temporary records once for such modules,
     // then retain the proof bit rather than the connections or guard DAG.
@@ -1026,7 +1074,20 @@ InterfaceSummary Semantics::interfaceSummary() {
         }
     }
     statements(body.statements, 1);
+    constrainFullReset();
     InterfaceSummary result;
+    for (const auto& name : declarationOrder) {
+        const auto& decl = declarations.at(name);
+        if (!decl.state) continue;
+        if (!decl.state->reset) {
+            result.hasReg = true;
+        } else {
+            const auto resetType = expressions.at(*decl.state->reset);
+            if (!resetType || resetType->kind != TypeKind::AsyncReset ||
+                !decl.state->initial || !literalExpression(literalExpression, *decl.state->initial))
+                result.hasNonAsyncRegReset = true;
+        }
+    }
     result.module_ = body.interface.name;
     std::map<std::string, std::string> targets;
     for (const auto& instance : instances) targets.emplace(instance.name, instance.target);
@@ -1086,6 +1147,9 @@ InterfaceSummary Semantics::interfaceSummary() {
 InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body,
                                      const FirrtlOptions& options) {
     std::vector<std::string> dependencies;
+    std::vector<InterfaceInstance> instances;
+    bool scanHasReg = false;
+    bool scanHasRegReset = false;
     const auto collectDependencies = [&](auto&& self, std::span<const StmtId> statements,
                                          const std::string& layer) -> void {
         for (const auto id : statements) {
@@ -1096,11 +1160,32 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
                     self(self, statement.body, path);
                 continue;
             }
-            if (statement.kind == StmtKind::Instance) dependencies.emplace_back(statement.target);
+            if (statement.kind == StmtKind::Instance) {
+                dependencies.emplace_back(statement.target);
+                instances.push_back({std::string(statement.name), std::string(statement.target), statement.range});
+            } else if (statement.kind == StmtKind::Reg) {
+                scanHasReg = true;
+            } else if (statement.kind == StmtKind::RegReset) {
+                scanHasRegReset = true;
+            }
             self(self, statement.body, layer); self(self, statement.otherwise, layer);
         }
     };
     collectDependencies(collectDependencies, body.statements, {});
+    uint32_t nextFullResetSuffix = 0;
+    const auto recordFullResetSuffix = [&](std::string_view name) {
+        constexpr std::string_view kPrefix = "_full_reset_";
+        if (!name.starts_with(kPrefix)) return;
+        const auto tail = name.substr(kPrefix.size());
+        if (tail.empty()) return;
+        uint32_t value = 0;
+        const auto [end, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), value);
+        if (ec == std::errc{} && end == tail.data() + tail.size() && value < std::numeric_limits<uint32_t>::max())
+            nextFullResetSuffix = std::max(nextFullResetSuffix, value + 1);
+    };
+    for (const auto& port : body.interface.ports) recordFullResetSuffix(port.name);
+    for (const auto& stmt : body.arena.statements)
+        if (!stmt.name.empty()) recordFullResetSuffix(stmt.name);
     InterfaceSummary result;
     try {
         Semantics semantics(source, body, options);
@@ -1109,9 +1194,36 @@ InterfaceSummary summarizeInterface(const Source& source, const ModuleBody& body
         // Keep dependency order available even when this module has an error.
         // The coordinator reports it after visiting children, as before.
         result.failure_ = std::current_exception();
+        result.hasReg = scanHasReg;
+        result.hasNonAsyncRegReset = scanHasRegReset;
     }
     result.dependencies = std::move(dependencies);
+    result.instances = std::move(instances);
+    result.nextFullResetSuffix = nextFullResetSuffix;
     return result;
+}
+
+InterfaceSummary InterfaceSummary::withAddedFullResetPort(const std::string& name, FullResetKind kind, Range range) const {
+    InterfaceSummary copy = *this;
+    const auto widthId = static_cast<uint32_t>(copy.widths_.size());
+    copy.widths_.push_back({1, true, range, {}});
+    InterfaceLeaf endpoint;
+    endpoint.declaration = name;
+    endpoint.width = widthId;
+    endpoint.resetGroup = 0;
+    endpoint.kind = kind == FullResetKind::Async ? TypeKind::AsyncReset : TypeKind::UInt;
+    endpoint.range = range;
+    auto& port = endpoint.port;
+    port.name = name;
+    port.fieldPath = {name};
+    port.direction = LeafDirection::Input;
+    port.elementWidth = 1;
+    port.isSigned = false;
+    port.isConst = false;
+    port.requiresTypeResolution = false;
+    port.sourceType = kind == FullResetKind::Async ? "AsyncReset" : "UInt";
+    copy.leaves.push_back(std::move(endpoint));
+    return copy;
 }
 
 std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<const Source> source,
@@ -1139,6 +1251,7 @@ std::shared_ptr<const InterfaceSummary> sharedInterfaceSummary(std::shared_ptr<c
     if (discardBody) {
         cached->body.reset();
         cached->parsed = false;
+        cached->fullResetApplied = false;
     }
     return cached->summary;
 }

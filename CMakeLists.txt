@@ -122,6 +122,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/firrtl/semantic.cpp
     lib/ingest/firrtl/memory.cpp
     lib/ingest/firrtl/annotations.cpp
+    lib/ingest/firrtl/full_reset.cpp
     lib/ingest/firrtl/wiring.cpp
     lib/ingest/firrtl/lower.cpp
     lib/transform/pass_factory.cpp

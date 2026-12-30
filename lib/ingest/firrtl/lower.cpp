@@ -230,6 +230,7 @@ private:
     ValueId inBounds(ValueId index, int64_t extent, Range range);
     ValueId read(ValueId base, std::span<const ExprId> indices, Range range);
     ValueId stateRead(const Driver& driver, std::span<const ExprId> indices, Range range);
+    std::optional<ExprId> effectiveAsyncReset(const Driver& driver, const Declaration::Register& state) const;
     void stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                     const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter = false);
     ValueId expression(ExprId id, const std::vector<std::string>& fields = {},
@@ -668,6 +669,13 @@ ValueId Lowerer::stateRead(const Driver& driver, std::span<const ExprId> indices
     graph_.setAttr(graph_.valueDef(result), "regSymbol", driver.regSymbol);
     return valid ? op(::wolvrix::lib::dialect::grh::op::mux, type, {valid, result, invalid(type, range)}, range) : result;
 }
+std::optional<ExprId> Lowerer::effectiveAsyncReset(const Driver& driver, const Declaration::Register& state) const {
+    if (state.reset && !driver.omitInvalidReset &&
+        semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset)
+        return state.reset;
+    if (state.asyncFullReset) return state.asyncFullReset;
+    return std::nullopt;
+}
 void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& state, ValueId enable,
                          const std::vector<ValueId>& indices, ValueId data, Range range, bool resetWriter) {
     const auto owner = resetWriter ? driver.semantic : driver.nextSemantic;
@@ -681,13 +689,12 @@ void Lowerer::stateWrite(const Driver& driver, const Declaration::Register& stat
     graph_.addOperand(writer, clock);
     graph_.setAttr(writer, "firrtl.clockOperand", static_cast<int64_t>(clockOperand));
     std::vector<std::string> edges{"posedge"};
-    const bool asynchronous = state.reset && !driver.omitInvalidReset &&
-        semantics_.resolvedKind(semantics_.expressions[*state.reset]) == TypeKind::AsyncReset;
-    if (asynchronous) {
+    const auto asyncReset = effectiveAsyncReset(driver, state);
+    if (asyncReset) {
         graph_.setAttr(writer, "firrtl.asyncResetOperand", int64_t(clockOperand + 1));
-        graph_.addOperand(writer, expression(*state.reset)); edges.push_back("posedge");
+        graph_.addOperand(writer, expression(*asyncReset)); edges.push_back("posedge");
     }
-    if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asynchronous ? "async" : "sync"));
+    if (resetWriter) graph_.setAttr(writer, "firrtl.resetWriter", std::string(asyncReset ? "async" : "sync"));
     graph_.setAttr(writer, "regSymbol", driver.regSymbol); graph_.setAttr(writer, "eventEdge", edges);
     writerOrder_.assign(graph_, writer, driver.regSymbol);
     graph_.setOpSrcLocView(writer, location(range));
@@ -949,8 +956,14 @@ void Lowerer::connect(const Connection& connection) {
         const auto& state = *semantics_.declaration(path.name).state;
         auto enable = guard(connection.guard, connection.range);
         const LogicalType bit{core::ValueType::Logic, 1, false};
+        const auto asyncReset = effectiveAsyncReset(driver, state);
         if (state.reset && !driver.omitInvalidReset) {
             const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*state.reset)}, connection.range);
+            if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
+            enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
+        }
+        if (asyncReset && (!state.reset || driver.omitInvalidReset || *asyncReset != *state.reset)) {
+            const auto reset = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*asyncReset)}, connection.range);
             if (currentSemantic_) graph_.setAttr(graph_.valueDef(reset), "firrtl.resetInhibit", true);
             enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, reset}, connection.range);
         }
@@ -1800,6 +1813,10 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
             const auto target = std::string_view(record.target).substr(separator + 1);
             roots.push_back(target.substr(0, target.find_first_of(".[")));
         }
+        if (const auto modIdx = semantics_.source.findModule(module.name)) {
+            if (const auto* fullReset = findFullReset(semantics_.source, *modIdx); fullReset && fullReset->kind != FullResetKind::None)
+                roots.push_back(fullReset->signal);
+        }
         live = semantics_.reachableExpressions(roots);
     }
     const auto unused = [&](const Declaration& declaration) {
@@ -1853,7 +1870,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
                 initializeState(state, type, declaration.range);
                 if (options_.invalidPolicy == FirrtlInvalidPolicy::FirtoolSv &&
                     options_.initPolicy == FirrtlInitPolicy::Random &&
-                    !declaration.state->reset && type.shape.empty())
+                    !declaration.state->reset && !declaration.state->asyncFullReset && type.shape.empty())
                     graph_.setAttr(state, "firrtl.foldUnwritten", std::string(module.name) + "/" + symbol);
                 const auto read = graph_.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::registerReadPort);
                 graph_.addResult(read, value); graph_.setAttr(read, "regSymbol", symbol); graph_.setOpSrcLocView(read, location(declaration.range));
@@ -1942,7 +1959,7 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
         }
         for (const auto& name : semantics_.declarationOrder) {
             const auto& declaration = semantics_.declaration(name);
-            if (!declaration.state || !declaration.state->reset) continue;
+            if (!declaration.state || !declaration.state->reset || !declaration.state->initial) continue;
             for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
                 AccessPath path;
                 if (!access(*declaration.state->initial, path) || !path.indices.empty()) continue;
@@ -1989,13 +2006,35 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     // placement and ordinary connect priority. Every operand still reads old state.
     for (const auto& name : semantics_.declarationOrder) {
         const auto& declaration = semantics_.declaration(name);
-        if (!declaration.state || !declaration.state->reset) continue;
+        if (!declaration.state) continue;
+        const auto& state = *declaration.state;
+        if (!state.reset && !state.asyncFullReset) continue;
         for (const auto& leaf : semantics_.leavesCached(declaration.type)) {
             const auto& driver = findDriver(name, leaf.fields);
-            if (!driver.value || driver.omitInvalidReset) continue;
-            SemanticScope scope(currentSemantic_, driver.semantic);
-            const auto data = adapt(expression(*declaration.state->initial, leaf.fields), logical(leaf), declaration.range);
-            stateWrite(driver, *declaration.state, expression(*declaration.state->reset), {}, data, declaration.range, true);
+            if (!driver.value) continue;
+            const auto asyncReset = effectiveAsyncReset(driver, state);
+            const bool hasOrigReset = state.reset && !driver.omitInvalidReset;
+            const bool foldedSyncUnderAsync = hasOrigReset && asyncReset && *asyncReset != *state.reset;
+            if (foldedSyncUnderAsync) {
+                SemanticScope scope(currentSemantic_, driver.nextSemantic);
+                const LogicalType bit{core::ValueType::Logic, 1, false};
+                const auto notAsync = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {expression(*asyncReset)}, declaration.range);
+                if (currentSemantic_) graph_.setAttr(graph_.valueDef(notAsync), "firrtl.resetInhibit", true);
+                const auto syncEnable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {expression(*state.reset), notAsync}, declaration.range);
+                const auto syncData = adapt(expression(*state.initial, leaf.fields), logical(leaf), declaration.range);
+                stateWrite(driver, state, syncEnable, {}, syncData, declaration.range, false);
+            }
+            if (foldedSyncUnderAsync || (asyncReset && !hasOrigReset)) {
+                SemanticScope scope(currentSemantic_, driver.semantic);
+                const auto data = constant(logical(leaf), "0", declaration.range);
+                stateWrite(driver, state, expression(*asyncReset), {}, data, declaration.range, true);
+            } else if (hasOrigReset) {
+                SemanticScope scope(currentSemantic_, driver.semantic);
+                const auto data = state.fullResetZero
+                    ? constant(logical(leaf), "0", declaration.range)
+                    : adapt(expression(*state.initial, leaf.fields), logical(leaf), declaration.range);
+                stateWrite(driver, state, expression(*state.reset), {}, data, declaration.range, true);
+            }
         }
     }
     memories();

@@ -29,8 +29,11 @@ void annotations() {
         require(location && location->line == 3 && location->sourceLine.find("class") != std::string::npos,
                 "annotation error does not point to its JSON record");
     };
-    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>missing","resetType":"async"})JSON", "not an input port");
-    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>rst","resetType":"unknown"})JSON", "asynchronous reset input");
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>missing","resetType":"async"})JSON", "not a module-level port, wire or node");
+    reject(R"JSON({"class":"circt.FullResetAnnotation","target":"~|top>rst","resetType":"unknown"})JSON", "resetType 'sync' or 'async'");
+    reject(R"JSON({"class":"sifive.enterprise.firrtl.FullAsyncResetAnnotation","target":"~|top>rst","resetType":"async"})JSON", "annotation fields");
+    reject(R"JSON({"class":"circt.ExcludeFromFullResetAnnotation","target":"~|top>rst"})JSON", "module or instance target");
+    reject(R"JSON({"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"~|top>rst"})JSON", "module or instance target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top","extra":"x"})JSON", "annotation fields");
     reject(R"JSON({"class":"firrtl.transforms.NoDedupAnnotation","target":"~|top>field"})JSON", "module target");
     reject(R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"~|top|other"})JSON", "annotation target");
@@ -48,7 +51,8 @@ void annotations() {
         {"class":"chisel3.experimental.EnumAnnotations$EnumComponentAnnotation","target":"top.top.state","enumTypeName":"State"},
         {"class":"chisel3.experimental.EnumAnnotations$EnumVecAnnotation","target":"top.top.state","typeName":"State","fields":[["a","b"],["c"]]},
         {"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation","target":"~top|top","prefix":"chip_","inclusive":true},
-        {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"}
+        {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"},
+        {"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"top.top"}
     )JSON");
     require(legacy.success(), diagnostics(legacy));
     auto chiselDesign = roundTrip(*legacy.design);
@@ -56,7 +60,7 @@ void annotations() {
     const auto raw = chiselGraph.metadata("firrtl.annotations");
     require(raw && chiselGraph.declaredSymbols().size() == 1, "dotted DontTouch did not anchor its target");
     const auto& json = std::get<std::vector<std::string>>(*raw);
-    require(json.size() == 5 && json[0].find("\"Busy\":1") != std::string::npos &&
+    require(json.size() == 6 && json[0].find("\"Busy\":1") != std::string::npos &&
             json[1].find("top.top.state") != std::string::npos && json[3].find("\"inclusive\":true") != std::string::npos,
             "Chisel annotations lost raw payload or order");
     for (const auto malformed : {
@@ -432,11 +436,78 @@ int main(){GrhSIM_top m;m.init();m.clk=0;m.en=0;m.data=9;m.eval();m.clk=1;m.eval
     std::ofstream(path / "check.mk") << ".PHONY: check\ncheck:\n\t@set -eu; status=0; ./driver > actual.out 2> actual.err || status=$$?; test $$status -eq " << code
         << "; test ! -s actual.out; cmp expected.err actual.err\n";
 }
+void fullReset(const std::filesystem::path& output) {
+    const auto path = std::filesystem::path(WOLVRIX_FIRRTL_TEST_DATA_DIR) / "effects/full_reset.fir";
+    auto result = read(path, false);
+    require(result.success(), diagnostics(result));
+    run(*result.design, std::make_unique<tx::GrhVerifyPass>()); valid(*result.design);
+    ingest::IngestRequest request;
+    request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+    request.firrtl.lowerThreads = 4;
+    std::string parseError;
+    require(request.generation.parse("-gen-ingest-prune-nodes=1", parseError), parseError);
+    auto pruned = ingest::readSources(request);
+    require(pruned.success(), diagnostics(pruned));
+    run(*pruned.design, std::make_unique<tx::GrhVerifyPass>());
+    ::wolvrix::lib::core::SessionStore session;
+    pass(*result.design, session, "hier-flatten");
+    generate(*result.design, output / "full-reset", R"CPP(#include "model/grhsim_top.hpp"
+#include <stdexcept>
+int main() {
+    auto ok = [](bool c, const char* m) { if (!c) throw std::runtime_error(m); };
+    GrhSIM_top m; m.init();
+    m.clk = 0; m.arst1 = 0; m.arst2 = 0; m.srst = 0; m.srst2 = 0; m.d = 0xab; m.eval();
+    m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.arb1 == 3 && m.arb2 == 2 && m.agg == 0xab && m.fold == 0xab && m.keep_a == 0xab &&
+       m.sh_in == 0xab && m.sh_skip == 0xab && m.sh_out == 0xab && m.excl == 0xab &&
+       m.ign == 0xab && m.sync_c == 0xab && m.keep_s == 0xab, "load");
+    m.arst1 = 1; m.eval();
+    ok(m.arb1 == 0 && m.arb2 == 2 && m.agg == 0 && m.fold == 0 && m.keep_a == 0xab &&
+       m.sh_in == 0 && m.sh_skip == 0xab && m.sh_out == 0xab && m.excl == 0xab && m.ign == 0xab, "arst1");
+    m.arst1 = 0; m.arst2 = 1; m.eval();
+    ok(m.arb2 == 0 && m.keep_a == 9, "arst2");
+    m.arst2 = 0; m.srst = 1; m.eval();
+    ok(m.sync_c == 0xab && m.keep_s == 0xab, "sync async-edge");
+    m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.sync_c == 0 && m.keep_s == 0xab && m.fold == 5, "srst");
+    m.srst = 0; m.srst2 = 1; m.eval(); m.clk = 1; m.eval(); m.clk = 0; m.eval();
+    ok(m.keep_s == 11, "srst2");
+}
+)CPP");
+    const auto fail = [&](std::string_view name, std::string_view annos, std::string_view body, std::string_view expected) {
+        const auto bad = artifact("firrtl-fixtures") / ("full-reset-" + std::string(name) + ".fir");
+        std::ofstream(bad) << "FIRRTL version 6.0.0\ncircuit top :%[[\n" << annos << "\n]]\n" << body;
+        auto res = read(bad, false);
+        require(!res.success() && !res.design && diagnostics(res).find(expected) != std::string::npos,
+                std::string(name) + ": " + diagnostics(res));
+    };
+    fail("conflict-exclude",
+         R"({"class":"circt.FullResetAnnotation","target":"~|top>r","resetType":"async"},{"class":"circt.ExcludeFromFullResetAnnotation","target":"~|top"})",
+         "  public module top :\n    input clk : Clock\n    input r : AsyncReset\n    reg x : UInt<4>, clk\n",
+         "conflicting FullResetAnnotation and ExcludeFromFullResetAnnotation");
+    fail("conflict-domains",
+         R"({"class":"circt.FullResetAnnotation","target":"~|A>r","resetType":"async"},{"class":"circt.FullResetAnnotation","target":"~|S>r","resetType":"sync"})",
+         "  module Sh :\n    input clk : Clock\n    reg x : UInt<4>, clk\n"
+         "  module A :\n    input clk : Clock\n    input r : AsyncReset\n    inst s of Sh\n    connect s.clk, clk\n"
+         "  module S :\n    input clk : Clock\n    input r : UInt<1>\n    inst s of Sh\n    connect s.clk, clk\n"
+         "  public module top :\n    input clk : Clock\n    input ar : AsyncReset\n    input sr : UInt<1>\n"
+         "    inst a of A\n    connect a.clk, clk\n    connect a.r, ar\n"
+         "    inst s of S\n    connect s.clk, clk\n    connect s.r, sr\n",
+         "both synchronous and asynchronous full-reset domains");
+    fail("reg-target", R"({"class":"circt.FullResetAnnotation","target":"~|top>x","resetType":"sync"})",
+         "  public module top :\n    input clk : Clock\n    reg x : UInt<1>, clk\n",
+         "module-level port, wire or node");
+    fail("wide-sync", R"({"class":"circt.FullResetAnnotation","target":"~|top>w","resetType":"sync"})",
+         "  public module top :\n    input w : UInt<2>\n    skip\n",
+         "one-bit UInt");
+}
+
 void test() {
     const auto output = artifact("firrtl-effects");
     ordered(output);
     sourceLines();
     annotations();
+    fullReset(output);
     nodePruning();
     probes(output); layers(output);
     terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
@@ -459,7 +530,7 @@ void test() {
             "missing external implementation did not produce a binding request");
     require(external.modules.size() == 2 && external.modules.front().external && external.modules.front().implementationName == "Impl",
             "external signature was lost with the binding diagnostic");
-    std::ofstream(output / "run.mk") << ".PHONY: run ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered probes layers stop stop-negative assert assume intrinsic intrinsic-args\nordered probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nstop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run ordered full-reset probes layers stop stop-negative assert assume intrinsic intrinsic-args\nrun: ordered full-reset probes layers stop stop-negative assert assume intrinsic intrinsic-args\nordered full-reset probes layers:\n\t$(MAKE) -C $@ -f run.mk run\nstop stop-negative assert assume intrinsic intrinsic-args:\n\t$(MAKE) -C $@ -f run.mk driver\n\t$(MAKE) -C $@ -f check.mk check\n";
 }
 }
 int main() { try { test(); return 0; } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; } }

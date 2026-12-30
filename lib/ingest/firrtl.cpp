@@ -160,6 +160,17 @@ ModuleSignature describeFirrtlModule(const firrtl::Source& source, const firrtl:
         PortLeafSignature leaf; leaf.name = port.name; leaf.fieldPath.emplace_back(port.name); leaf.direction = port.direction;
         flattenPort(source, port.type, std::move(leaf), result.ports, aliases);
     }
+    if (const auto index = source.findModule(module.name)) {
+        if (const auto* fullReset = firrtl::detail::findFullReset(source, *index); fullReset && fullReset->addedPort) {
+            PortLeafSignature leaf;
+            leaf.name = fullReset->signal;
+            leaf.fieldPath.push_back(fullReset->signal);
+            leaf.direction = LeafDirection::Input;
+            leaf.elementWidth = 1;
+            leaf.sourceType = fullReset->kind == firrtl::detail::FullResetKind::Async ? "AsyncReset" : "UInt";
+            result.ports.push_back(std::move(leaf));
+        }
+    }
     for (const auto& leaf : result.ports)
         if (!names.insert(leaf.name).second) throw std::invalid_argument("flattened FIRRTL port name collision '" + leaf.name + "'");
     return result;

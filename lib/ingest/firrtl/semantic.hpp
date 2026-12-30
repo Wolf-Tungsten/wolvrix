@@ -91,6 +91,12 @@ struct InterfaceWidthLimit {
     Range range;
 };
 
+struct InterfaceInstance {
+    std::string name;
+    std::string target;
+    Range range;
+};
+
 // Immutable inference network. Unlike Semantics, this retains no declaration
 // trees, expression types, guards, connections, effects, or deferred checks.
 // Width transfer functions are the very same functions used by strict analysis.
@@ -98,7 +104,12 @@ class InterfaceSummary {
 public:
     std::vector<InterfaceLeaf> leaves;
     std::vector<std::string> dependencies; // Enabled instance targets, in source order.
+    std::vector<InterfaceInstance> instances; // Enabled instances, in source order.
+    bool hasReg = false;
+    bool hasNonAsyncRegReset = false;
+    uint32_t nextFullResetSuffix = 0;
     InterfaceEvaluation evaluate(const std::map<std::string, ModuleSignature>& interfaces) const;
+    InterfaceSummary withAddedFullResetPort(const std::string& name, FullResetKind kind, Range range) const;
 private:
     std::string module_;
     std::vector<Width> widths_;
@@ -151,6 +162,8 @@ struct Declaration {
         ExprId clock = 0;
         std::optional<ExprId> reset;
         std::optional<ExprId> initial;
+        bool fullResetZero = false;
+        std::optional<ExprId> asyncFullReset;
     };
     std::string name;
     TypePtr type;
@@ -331,6 +344,8 @@ private:
     int flow(ExprId id) const;
     void solve(bool allowUnknownWidths);
     void prepare();
+    void constrainFullReset();
+    const Declaration* resolveReference(std::string_view name, Range range);
     template <typename Check> void defer(Check&& check) {
         if (!summarizing_) checks_.emplace_back(std::forward<Check>(check));
     }

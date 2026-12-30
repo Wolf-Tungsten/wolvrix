@@ -742,15 +742,23 @@ void testBoolDiffCoreAndMultiWorkload()
     graph.bindOutputPort("o4", res(andNotSelf));
     graph.bindOutputPort("o5", res(eqZero));
 
+    const auto plane = graph.createOperation(grh::op::registerDecl, graph.internSymbol("lane0"));
+    grh::setStateLogicalType(graph, plane, idx2);
+    graph.setAttr(plane, "grhsim.bitplane.names", std::vector<std::string>{"lane0", "lane1"});
+
     // Build two synthetic traces with distinct activity rates + a validation block (ignored by default).
     const SrcTraceFixture fx;
     const std::vector<SrcTraceFixture::FieldSpec> fields1{
         {"regA", 8, 1, 1, 0, 400, 2048},
         {"arrR", 32, 4, 1, 1, 100, 4096},
+        {"lane0", 1, 1, 1, 0, 2048, 2048},
+        {"lane1", 1, 1, 1, 0, 2048, 2048},
     };
     const std::vector<SrcTraceFixture::FieldSpec> fields2{
         {"regA", 8, 1, 1, 0, 2000, 3000},
         {"arrR", 32, 4, 1, 1, 0, 4096},
+        {"lane0", 1, 1, 1, 0, 2048, 2048},
+        {"lane1", 1, 1, 1, 0, 2048, 2048},
     };
 
     auto makeBlock = [](std::uint64_t start, std::uint8_t isVal, bool fastData, bool toggleRegEvery8) {
@@ -770,6 +778,11 @@ void testBoolDiffCoreAndMultiWorkload()
             // rare_guard: asserted only at phase k == 1 (trueProb = 1/64 = 0.015625 <= 0.05)
             p.pi[3] = (k == 1) ? 1u : 0u;
             p.pi[4] = (k >= 32) ? 2u : 0u; // arr_idx toggles once at k=32
+            if (k % 8 == 1) {
+                const auto value = static_cast<std::uint8_t>(1 - ((k / 8) & 1));
+                p.deltas.push_back({2, 0, {value}});
+                p.deltas.push_back({3, 0, {value}});
+            }
             if (toggleRegEvery8 && (k % 8 == 1)) {
                 p.deltas.push_back({0, 0, {static_cast<std::uint8_t>(k + 2)}});
             }
@@ -832,6 +845,11 @@ void testBoolDiffCoreAndMultiWorkload()
     const auto fanDataW = static_cast<std::uint64_t>(std::llround(static_cast<double>(baseDataW) * fFactor));
     require(model.calibratedBoundaryWeight(data, 15, true) == fanDataW,
             "Boundary weight with fanout factor mismatch");
+
+    require(approx(model.stateChangeProb(plane), 8.0 / 64.0),
+            "Synchronous packed lanes must count once per phase, regardless of scalar marginals");
+    require(approx(model.stateToggleRatePerCycle(plane), 0.25),
+            "Packed per-cycle toggle rate must use the same empirical union");
 
     // State change prob: 0.7 * marginal + 0.3 * sketch, blended across workloads.
     const double regWl1 = 0.7 * (400.0 / 4096.0) + 0.3 * (8.0 / 64.0);

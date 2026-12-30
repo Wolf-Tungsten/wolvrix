@@ -6,6 +6,7 @@
 #include "transform/grhsim-partition/commit-plan.hpp"
 #include "transform/grhsim-partition/events.hpp"
 #include "transform/grhsim-partition/mode-order.hpp"
+#include "transform/grhsim-partition/mtask.hpp"
 #include "transform/grhsim-partition/partition.hpp"
 #include "transform/grhsim-partition/scenario-balance.hpp"
 #include "transform/grhsim-partition/shape.hpp"
@@ -14,6 +15,8 @@
 #include "../../lib/transform/grhsim-partition/shape-decisions.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1737,10 +1740,199 @@ void checkPhase8HierGeometryAndArrayGuard() {
     }
 }
 
+void checkWave15StaticTreeSplitAndNativeKm1() {
+    // 1. Direct public partitionHypergraphKm1 + improvePartitionHypergraphKm1 smoke test.
+    {
+        constexpr std::size_t nv = 32;
+        constexpr std::size_t k = 4;
+        std::vector<std::size_t> offsets{0};
+        std::vector<uint32_t> pins;
+        std::vector<int32_t> edgeWeights;
+        std::vector<int32_t> vertexWeights(nv, 10);
+        // 4 dense 8-vertex cliques with light bridge edges between cliques.
+        for (std::size_t c = 0; c < k; ++c) {
+            const uint32_t base = static_cast<uint32_t>(c * 8);
+            for (uint32_t i = 0; i < 8; ++i) {
+                for (uint32_t j = i + 1; j < 8; ++j) {
+                    pins.push_back(base + i);
+                    pins.push_back(base + j);
+                    offsets.push_back(pins.size());
+                    edgeWeights.push_back(50);
+                }
+            }
+            pins.push_back(base + 7);
+            pins.push_back(static_cast<uint32_t>(((c + 1) % k) * 8));
+            offsets.push_back(pins.size());
+            edgeWeights.push_back(1);
+        }
+        auto evalKm1 = [&](const std::vector<uint32_t>& part) {
+            int64_t cut = 0;
+            for (std::size_t e = 0; e < edgeWeights.size(); ++e) {
+                uint32_t mask = 0;
+                for (std::size_t p = offsets[e]; p < offsets[e + 1]; ++p)
+                    mask |= (1u << part.at(pins[p]));
+                const int blocks = std::popcount(mask);
+                if (blocks > 1) cut += int64_t(blocks - 1) * edgeWeights[e];
+            }
+            return cut;
+        };
+        std::string err;
+        const auto partOpt = partitionHypergraphKm1(
+            nv, offsets, pins, edgeWeights, vertexWeights, k, 0.05, 0, 4, err);
+        require(partOpt && partOpt->size() == nv && err.empty(), "partitionHypergraphKm1 failed: " + err);
+        require(evalKm1(*partOpt) == 4, "native KM1 missed minimum 4-bridge cut");
+
+        // Scramble initial partition and verify warm-start V-cycle improver recovers a lower cut.
+        std::vector<uint32_t> scrambled(nv);
+        for (std::size_t i = 0; i < nv; ++i) scrambled[i] = static_cast<uint32_t>(i % k);
+        const auto beforeCut = evalKm1(scrambled);
+        const auto impOpt = improvePartitionHypergraphKm1(
+            nv, offsets, pins, edgeWeights, vertexWeights, scrambled, k, 0.06, 2, 0, 4, err);
+        require(impOpt && impOpt->size() == nv && evalKm1(*impOpt) < beforeCut,
+                "improvePartitionHypergraphKm1 did not improve scrambled partition");
+    }
+
+    // 2. Static Wave 15A sink-cone fan-in split + intra-island native-KM1 + branchGroup lane separation
+    //    + stochastic augmented-DAG refiner + earlyTicket verification via TestGeneration.
+    auto runSinkSplitCase = [&](bool enableSinkSplit) {
+        const TestGeneration opts{
+            "-gen-hier-repcut=1",
+            "-gen-hier-islands=2",
+            "-gen-repcut-shadow-cost=1",
+            "-gen-early-tickets=1",
+            "-gen-island-scenario-sched=1",
+            "-gen-early-release-split=1",
+            "-gen-w13-tree-split=4",
+            "-gen-w13-tree-min-ticks=24",
+            enableSinkSplit ? "-gen-w15-sink-split=1" : "-gen-w15-sink-split=0",
+        };
+        Fixture f(/*populate=*/false);
+        auto clk = f.edge("clk");
+        auto din = f.input("din");
+        const LogicalType word{ValueType::Logic, 64, false, LogicDomain::TwoState, {}};
+        auto in64 = f.graph.createValue(f.graph.internSymbol("in64"), word);
+        f.graph.bindInputPort("in64", in64);
+
+        auto addWordOp = [&](OperationKind kind, std::string name, std::initializer_list<ValueId> args) {
+            auto op = f.add(kind, name, args);
+            auto res = f.graph.createTemporaryValue(word);
+            f.graph.addResult(op, res);
+            return res;
+        };
+
+        // 48 independent registers so each of the 2 islands has >= 24..36 supernodes (exercising intra-island KM1),
+        // plus one heavy 4-branch 64-bit combinational sink cone feeding a single sink register.
+        std::vector<ValueId> regBits;
+        std::vector<ValueId> regWords;
+        for (int r = 0; r < 48; ++r) {
+            const std::string rname = "w15_reg_" + std::to_string(r);
+            auto decl = f.add(grh::op::registerDecl, rname);
+            grh::setStateLogicalType(f.graph, decl, word);
+            auto rd = f.add(grh::op::registerReadPort, rname + "_r");
+            f.graph.setAttr(rd, "regSymbol", rname);
+            auto rv = f.graph.createTemporaryValue(word);
+            f.graph.addResult(rd, rv);
+            auto nxt = addWordOp(grh::op::bitXor, rname + "_x", {rv, in64});
+            auto wr = f.add(sim::op::registerWritePort, rname + "_w", {clk, din, nxt});
+            f.graph.setAttr(wr, "regSymbol", rname);
+            f.graph.setAttr(wr, "writerOrder", int64_t{0});
+            regWords.push_back(rv);
+            auto sl = f.add(grh::op::sliceStatic, rname + "_b0", {rv});
+            f.graph.setAttr(sl, "sliceStart", int64_t{0});
+            f.graph.setAttr(sl, "sliceEnd", int64_t{0});
+            regBits.push_back(f.result(sl));
+        }
+
+        // Build 4 balanced heavy pure-combinational branches feeding a single sink register write (0 internal reads!).
+        std::array<ValueId, 4> branches{};
+        for (int b = 0; b < 4; ++b) {
+            const auto inName = "in_br_" + std::to_string(b);
+            auto brIn = f.graph.createValue(f.graph.internSymbol(inName), word);
+            f.graph.bindInputPort(inName, brIn);
+            ValueId acc = brIn;
+            for (int step = 0; step < 160; ++step) {
+                const auto prefix = "sink_br" + std::to_string(b) + "_" + std::to_string(step);
+                acc = addWordOp(grh::op::add, prefix + "_a", {acc, brIn});
+                acc = addWordOp(grh::op::bitXor, prefix + "_x", {acc, in64});
+            }
+            branches[static_cast<std::size_t>(b)] = acc;
+        }
+        const auto join01 = addWordOp(grh::op::add, "sink_join01", {branches[0], branches[1]});
+        const auto join23 = addWordOp(grh::op::add, "sink_join23", {branches[2], branches[3]});
+        const auto sinkData = addWordOp(grh::op::bitXor, "sink_root", {join01, join23});
+        auto sinkDecl = f.add(grh::op::registerDecl, "w15_sink_reg");
+        grh::setStateLogicalType(f.graph, sinkDecl, word);
+        auto sinkWr = f.add(sim::op::registerWritePort, "w15_sink_w", {clk, din, sinkData});
+        f.graph.setAttr(sinkWr, "regSymbol", std::string("w15_sink_reg"));
+        f.graph.setAttr(sinkWr, "writerOrder", int64_t{0});
+        auto sinkRd = f.add(grh::op::registerReadPort, "w15_sink_r");
+        f.graph.setAttr(sinkRd, "regSymbol", std::string("w15_sink_reg"));
+        auto sinkRv = f.graph.createTemporaryValue(word);
+        f.graph.addResult(sinkRd, sinkRv);
+        auto sinkBitOp = f.add(grh::op::sliceStatic, "w15_sink_b0", {sinkRv});
+        f.graph.setAttr(sinkBitOp, "sliceStart", int64_t{0});
+        f.graph.setAttr(sinkBitOp, "sliceEnd", int64_t{0});
+        regBits.push_back(f.result(sinkBitOp));
+
+        ValueId outV = regBits.front();
+        for (std::size_t i = 1; i < regBits.size(); ++i)
+            outV = f.result(f.add(grh::op::bitXor, "w15_out_" + std::to_string(i), {outV, regBits[i]}));
+        auto outOp = f.add(grh::op::assign, "w15_dout_drv", {outV});
+        auto dout = f.graph.createValue(f.graph.internSymbol("dout"), f.bit);
+        f.graph.addResult(outOp, dout);
+        f.graph.bindOutputPort("dout", dout);
+
+        f.run("grhsim-partition-cones",
+              {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1"});
+        f.run("grhsim-partition-coarsen", {"-in-memory"});
+        f.run("grhsim-partition-merge",
+              {"-in-memory", "-partition-mode=event-two-layer", "-sim-threads=8", "-cache-groups=1",
+               "-exact-wake-sources", "-same-activity"});
+        f.run("grhsim-partition-verify-events", {"-in-memory"});
+
+        const auto& sched = requireSessionValue<SessionSchedule>(&f.session, scheduleSessionKey(f.graph)).schedule;
+        require(sched.stateCut && sched.mtasks, "missing Wave 15 hierarchical schedule");
+        const auto shape = planShape(
+            f.design, f.graph, sched, /*threads=*/8, /*maxFunctionOps=*/64,
+            /*dynamicCounts=*/false, /*local=*/nullptr, /*preciseRoundContinuation=*/false,
+            /*activityWordRegisters=*/true, /*elidePerfCounters=*/true,
+            /*segmentLargeSupernodes=*/false, /*sampleState=*/false,
+            /*segmentMaxOps=*/std::nullopt, /*gsimByteDispatch=*/true);
+        const auto issues = verifyShape(f.graph, sched, shape, /*threads=*/8);
+        require(issues.empty(), "Wave 15 sink-split schedule failed verifyShape");
+
+        std::size_t splitNodes = 0;
+        std::unordered_map<uint32_t, std::set<uint32_t>> splitBranchThreads;
+        for (const auto& task : sched.mtasks->tasks) {
+            for (auto u : std::span(sched.compute).subspan(task.slotBegin, task.slotCount)) {
+                const uint32_t sg = sched.nodes[u].splitGroup;
+                if (sg != 0) {
+                    ++splitNodes;
+                    if (task.fixedWorker)
+                        splitBranchThreads[sg].insert(task.thread);
+                }
+            }
+        }
+        std::size_t maxDistinctLanes = 0;
+        for (const auto& [sg, thrs] : splitBranchThreads) {
+            (void)sg;
+            maxDistinctLanes = std::max(maxDistinctLanes, thrs.size());
+        }
+        return std::pair{splitNodes, maxDistinctLanes};
+    };
+
+    const auto [splitOff, lanesOff] = runSinkSplitCase(false);
+    const auto [splitOn, lanesOn] = runSinkSplitCase(true);
+    (void)lanesOff;
+    require(splitOn > splitOff, "w15-sink-split=1 must split sink-only register fan-in cone");
+    require(lanesOn >= 2, "fan-in split branches must be pinned to distinct island lanes");
+}
+
 } // namespace
 
 int main() {
     try {
+        checkWave15StaticTreeSplitAndNativeKm1();
         checkPhase8HierGeometryAndArrayGuard();
         Fixture f;
         f.run("grhsim-partition-cones", {"-sim-threads=2"}, false);

@@ -27,6 +27,7 @@ namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
 constexpr std::pair<std::string_view, bool StateOptions::*> stateFlags[] = {
+    {"-bitplanes", &StateOptions::bitplanes},
     {"-coalesce", &StateOptions::coalesce}, {"-self-hold", &StateOptions::selfHold},
     {"-identity", &StateOptions::identity},
     {"-invariant", &StateOptions::invariant}, {"-unread", &StateOptions::unread},
@@ -55,6 +56,8 @@ struct StateReport {
     StateCounts before;
     StateCounts after;
     StateStats stats;
+    int64_t planes = 0;
+    int64_t planeFields = 0;
     bool present = false;
 };
 
@@ -202,29 +205,41 @@ RoundProtection roundProtection(const Graph& graph)
 
 bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& options)
 {
-    if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return options.*flag.second; })) return false;
+    StateOptions effective = options;
+    if (graph.metadata("grhsim.bitplane.order").has_value()) {
+        // Logical dump order is frozen after bitplane transposition; disallow subsequent
+        // state-removing or state-splitting rewrites that would orphan recorded logical names.
+        for (const auto& [key, member] : stateFlags) {
+            (void)key;
+            if (member == &StateOptions::groups) continue;
+            effective.*member = false;
+        }
+    }
+    if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return effective.*flag.second; })) return false;
     const auto before = countState(graph, threads);
     StateStats stats;
     bool changed = false;
     for (unsigned round = 0; round < 16; ++round) {
-        const bool split = splitStateArrays(graph, options, stats, threads);
-        const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
+        const bool split = splitStateArrays(graph, effective, stats, threads);
+        const auto protect = (effective.coalesce || effective.unread) ? roundProtection(graph) : RoundProtection{};
         // None of the state rewrites can introduce a latch declaration.
-        const bool gates = before.hasLatch && foldClockGates(graph, options, stats);
-        const bool writes = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
-        const bool declarations = optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
+        const bool gates = before.hasLatch && foldClockGates(graph, effective, stats);
+        const bool writes = optimizeStateWrites(graph, threads, effective, protect.coalescing, stats);
+        const bool declarations = optimizeStateDeclarations(graph, threads, effective, protect.unread, stats);
         changed |= split || gates || writes || declarations;
         if (!split && !gates && !declarations) break;
         // A deep gate tree can outlive the general state iteration budget.
         // Each extra step removes at least one latch and creates none.
         if (round == 15 && gates) {
-            while (foldClockGates(graph, options, stats)) {}
+            while (foldClockGates(graph, effective, stats)) {}
         }
     }
-    if (options.packNarrow)
-        changed |= packNarrowStates(graph, threads, options.keepDeclared);
+    if (effective.bitplanes && !before.hasLatch && !roundProtection(graph).unread)
+        changed |= transposeBitPlanes(graph, threads, effective.keepDeclared);
+    if (effective.packNarrow)
+        changed |= packNarrowStates(graph, threads, effective.keepDeclared);
     const auto after = changed ? countState(graph, threads) : before;
-    changed |= annotateWriteGroups(graph, threads, options.groups, stats);
+    changed |= annotateWriteGroups(graph, threads, effective.groups, stats);
     publishStateCounts(graph, "before", before);
     publishStateCounts(graph, "after", after);
     for (const auto& [name, member] : stateCounters) {
@@ -351,7 +366,10 @@ void writeStats(const std::filesystem::path& path, std::size_t operationCount,
         writePoint("before", state.before);
         writePoint("after", state.after);
         output << "\n    \"matches\": {";
-        bool first = true;
+        if (state.planes)
+            output << "\n      \"bitplanes\": " << state.planes
+                   << ",\n      \"bitplane-fields\": " << state.planeFields;
+        bool first = !state.planes;
         for (const auto& [name, member] : stateCounters) {
             output << (first ? "\n" : ",\n") << "      \"" << name << "\": " << state.stats.*member;
             first = false;
@@ -487,6 +505,8 @@ public:
                                     "grhsim.simplify.read." + std::string(readRewriteNames[i])).value_or(int64_t{0}));
                             if (graph->metadata(stateCountKey("before", "states"))) {
                                 state.present = true;
+                                state.planes += std::get<int64_t>(graph->metadata("grhsim.bitplane.count").value_or(int64_t{}));
+                                state.planeFields += std::get<int64_t>(graph->metadata("grhsim.bitplane.fields").value_or(int64_t{}));
                                 accumulateStateCounts(*graph, "before", state.before);
                                 accumulateStateCounts(*graph, "after", state.after);
                                 for (const auto& [key, member] : stateCounters)
@@ -754,6 +774,18 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         error = "Invalid " + std::string(name) + " option: " + std::string(argument);
         return nullptr;
+    }
+    // Logical dump order must be captured before any state-removing rewrite.
+    // Keep explicit conflicts visible, and allow -bitplanes=1 on its own.
+    if (options.state.bitplanes) {
+        for (const auto& [key, member] : stateFlags) {
+            if (member == &StateOptions::bitplanes || member == &StateOptions::groups) continue;
+            if (seen.contains(key) && options.state.*member) {
+                error = "Cannot combine -bitplanes=1 with " + std::string(key) + "=1";
+                return nullptr;
+            }
+            options.state.*member = false;
+        }
     }
     if (options.allGraphs && !options.top.empty()) {
         error = "Cannot combine -all-graphs with -top";

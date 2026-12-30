@@ -71,6 +71,7 @@ struct BulkLane {
     Op op = Op::CopyMask;
     ByteOperand a, b, cond;
     std::uint8_t constMask = 0xFFU;
+    bool neZeroU32Cast = false; // true iff matched `static_cast<std::uint32_t>(a) != static_cast<std::uint32_t>(0)`
 };
 
 struct BulkOpPlan {
@@ -233,7 +234,8 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 if (rhs.starts_with("static_cast<std::uint8_t>(") && rhs.ends_with(")")) {
                     const auto inner = stripOuterParens(rhs.substr(26, rhs.size() - 27));
                     if (auto ref = parseAffineByteRef(inner)) {
-                        loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
+                        if (p9_detail::isByteRef(*ref, bytePools))
+                            loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
                     }
                 } else if (auto ref = parseAffineByteRef(rhs)) {
                     loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
@@ -251,12 +253,23 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
 
     auto parseOp = [&](std::string_view tok, std::size_t curStmt,
                        std::unordered_map<std::string, std::size_t>& blockUses) -> ByteOperand {
-        tok = unwrapStaticCast(tok);
+        tok = stripOuterParens(tok);
+        bool narrowedToU8 = false;
+        constexpr std::string_view kU8Cast = "static_cast<std::uint8_t>(";
+        if (tok.starts_with(kU8Cast) && tok.ends_with(')')) {
+            const auto inner = stripOuterParens(tok.substr(kU8Cast.size(), tok.size() - kU8Cast.size() - 1));
+            if (inner.starts_with("static_cast<")) return {};
+            narrowedToU8 = true;
+            tok = inner;
+        } else {
+            tok = unwrapStaticCast(tok);
+        }
         if (auto lit = parseUintLit(tok)) {
-            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit & 0xFFULL)};
+            if (*lit > 0xFFULL) return {};
+            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit), false};
         }
         if (auto ref = parseAffineByteRef(tok)) {
-            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0};
+            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0, narrowedToU8};
         }
         if (isValidIdentSv(tok)) {
             const std::string v(tok);
@@ -266,11 +279,11 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                     if (sameBlockScope(lit->second.stmtIdx, curStmt, depths[curStmt]) &&
                         !writeIdx.hasWriteInRange(lit->second.ref.arrayPrefix, lit->second.stmtIdx, curStmt)) {
                         ++blockUses[v];
-                        return ByteOperand{ByteOperand::Kind::Ref, lit->second.ref, v, 0};
+                        return ByteOperand{ByteOperand::Kind::Ref, lit->second.ref, v, 0, narrowedToU8};
                     }
                 }
             }
-            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, v, 0};
+            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, v, 0, narrowedToU8};
         }
         return {};
     };
@@ -329,6 +342,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                     if (opA.kind != ByteOperand::Kind::None) {
                         lane.op = BulkLane::Op::NeZero;
                         lane.a = std::move(opA);
+                        lane.neZeroU32Cast = true;
                         return lane;
                     }
                 }
@@ -431,7 +445,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
     // Parse fused publish tail statements after `grh_bulk_values[N-1]`:
     //   `chgVar |= static_cast<std::uint8_t>(std::memcmp(&dstRef, grh_bulk_values, sizeof(grh_bulk_values)) != 0);`
     //   `std::memcpy(&dstRef, grh_bulk_values, sizeof(grh_bulk_values));`
-    auto parseMemcmpLine = [](std::string_view s, std::size_t N, std::string& chgVar, AffineByteRef& dstRef) -> bool {
+    auto parseMemcmpLine = [&](std::string_view s, std::size_t N, std::string& chgVar, AffineByteRef& dstRef) -> bool {
         constexpr std::string_view kMid = " |= static_cast<std::uint8_t>(std::memcmp(&";
         const auto pos = s.find(kMid);
         if (pos == std::string_view::npos) return false;
@@ -447,14 +461,15 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         else if (rest.ends_with(suf3)) dstStr = rest.substr(0, rest.size() - suf3.size());
         else return false;
         auto dr = parseAffineByteRef(trimSv(dstStr));
-        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_"))
+        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_") ||
+            !p9_detail::isByteRef(*dr, bytePools))
             return false;
         chgVar = std::string(cv);
         dstRef = std::move(*dr);
         return true;
     };
 
-    auto parseMemcpyLine = [](std::string_view s, std::size_t N, AffineByteRef& dstRef) -> bool {
+    auto parseMemcpyLine = [&](std::string_view s, std::size_t N, AffineByteRef& dstRef) -> bool {
         constexpr std::string_view kPfx = "std::memcpy(&";
         if (!s.starts_with(kPfx)) return false;
         const auto rest = s.substr(kPfx.size());
@@ -467,7 +482,8 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         else if (rest.ends_with(suf3)) dstStr = rest.substr(0, rest.size() - suf3.size());
         else return false;
         auto dr = parseAffineByteRef(trimSv(dstStr));
-        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_"))
+        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_") ||
+            !p9_detail::isByteRef(*dr, bytePools))
             return false;
         dstRef = std::move(*dr);
         return true;
@@ -540,12 +556,16 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         }
         if (!loadsOwned) { ++i; continue; }
 
-        // Verify all lanes share the same `op` and `constMask`!
+        // Verify all lanes share the same `op`, `constMask`, and `neZeroU32Cast`!
         const auto op0 = lanes[0].op;
         const std::uint8_t mask0 = lanes[0].constMask;
+        const bool neZeroU32_0 = lanes[0].neZeroU32Cast;
         bool uniformOp = true;
         for (std::size_t k = 1; k < N; ++k) {
-            if (lanes[k].op != op0 || lanes[k].constMask != mask0) { uniformOp = false; break; }
+            if (lanes[k].op != op0 || lanes[k].constMask != mask0 || lanes[k].neZeroU32Cast != neZeroU32_0) {
+                uniformOp = false;
+                break;
+            }
         }
         if (!uniformOp) { ++i; continue; }
 
@@ -676,25 +696,28 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
             code += "auto* const " + pfx + "_d = " + dstRef.emitPtrAt(dstRef.offset) + ";\n";
         }
 
-        auto emitScalarExpr = [](const ByteOperand& op) -> std::string {
+        auto emitRawScalarExpr = [](const ByteOperand& op) -> std::string {
             if (op.kind == ByteOperand::Kind::ConstByte)
                 return "static_cast<std::uint8_t>(" + std::to_string(op.constVal) + "U)";
-            if (op.kind == ByteOperand::Kind::ScalarIdent)
-                return "static_cast<std::uint8_t>(" + op.ident + ")";
-            return "static_cast<std::uint8_t>(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
+            const std::string expr = (op.kind == ByteOperand::Kind::ScalarIdent)
+                ? op.ident : ("(*(" + op.ref.emitPtrAt(op.ref.offset) + "))");
+            return op.narrowedToU8 ? ("static_cast<std::uint8_t>(" + expr + ")") : expr;
         };
 
         auto emitPlanHoist = [&](const BulkOpPlan& pl, const std::string& tag) {
             switch (pl.mode) {
             case BulkOpPlan::Mode::None: break;
             case BulkOpPlan::Mode::ConstByte:
+                code += "const std::uint8_t " + pfx + "_" + tag + "s = " + emitRawScalarExpr(pl.s0) + ";\n";
+                break;
             case BulkOpPlan::Mode::ScalarIdent:
             case BulkOpPlan::Mode::ScalarRef:
-                code += "const std::uint8_t " + pfx + "_" + tag + "s = " + emitScalarExpr(pl.s0) + ";\n";
+                // Preserve EXACT element type (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`) — NEVER truncate before Eq/Ne/Mux.cond!
+                code += "const auto " + pfx + "_" + tag + "s = " + emitRawScalarExpr(pl.s0) + ";\n";
                 break;
             case BulkOpPlan::Mode::PairScalar:
-                code += "const std::uint8_t " + pfx + "_" + tag + "s0 = " + emitScalarExpr(pl.s0) + ";\n";
-                code += "const std::uint8_t " + pfx + "_" + tag + "s1 = " + emitScalarExpr(pl.s1) + ";\n";
+                code += "const auto " + pfx + "_" + tag + "s0 = " + emitRawScalarExpr(pl.s0) + ";\n";
+                code += "const auto " + pfx + "_" + tag + "s1 = " + emitRawScalarExpr(pl.s1) + ";\n";
                 break;
             case BulkOpPlan::Mode::VecFwd1:
             case BulkOpPlan::Mode::VecDup2Fwd:
@@ -725,10 +748,11 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
             case BulkOpPlan::Mode::ConstByte:
             case BulkOpPlan::Mode::ScalarIdent:
             case BulkOpPlan::Mode::ScalarRef:
-                code += "const " + vty + " " + vname + " = vz + " + pfx + "_" + tag + "s;\n";
+                code += "const " + vty + " " + vname + " = vz + static_cast<std::uint8_t>(" + pfx + "_" + tag + "s);\n";
                 break;
             case BulkOpPlan::Mode::PairScalar: {
-                const std::string s0n = pfx + "_" + tag + "s0", s1n = pfx + "_" + tag + "s1";
+                const std::string s0n = "static_cast<std::uint8_t>(" + pfx + "_" + tag + "s0)";
+                const std::string s1n = "static_cast<std::uint8_t>(" + pfx + "_" + tag + "s1)";
                 code += "const " + vty + " " + vname + " = {";
                 for (std::size_t q = 0; q < W; ++q) {
                     if (q) code += ",";
@@ -811,7 +835,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
             }
         };
 
-        auto emitPlanScalarLane = [&](const BulkOpPlan& pl, const std::string& tag, std::size_t k) -> std::string {
+        auto emitPlanRawScalarLane = [&](const BulkOpPlan& pl, const std::string& tag, std::size_t k) -> std::string {
             switch (pl.mode) {
             case BulkOpPlan::Mode::None: return "std::uint8_t{0}";
             case BulkOpPlan::Mode::ConstByte:
@@ -819,38 +843,80 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
             case BulkOpPlan::Mode::ScalarRef: return pfx + "_" + tag + "s";
             case BulkOpPlan::Mode::PairScalar: return pfx + "_" + tag + ((k & 1U) ? "s1" : "s0");
             case BulkOpPlan::Mode::VecFwd1:
-                return "static_cast<std::uint8_t>(" + pfx + "_" + tag + "[" + std::to_string(k) + "U])";
+                return pfx + "_" + tag + "[" + std::to_string(k) + "U]";
             case BulkOpPlan::Mode::VecRev1:
-                return "static_cast<std::uint8_t>(" + pfx + "_" + tag + "[" + std::to_string(N - 1U - k) + "U])";
+                return pfx + "_" + tag + "[" + std::to_string(N - 1U - k) + "U]";
             case BulkOpPlan::Mode::VecDup2Fwd:
-                return "static_cast<std::uint8_t>(" + pfx + "_" + tag + "[" + std::to_string(k >> 1U) + "U])";
+                return pfx + "_" + tag + "[" + std::to_string(k >> 1U) + "U]";
             case BulkOpPlan::Mode::VecDup2Rev:
-                return "static_cast<std::uint8_t>(" + pfx + "_" + tag + "[" + std::to_string((N >> 1U) - 1U - (k >> 1U)) + "U])";
+                return pfx + "_" + tag + "[" + std::to_string((N >> 1U) - 1U - (k >> 1U)) + "U]";
             }
             return "std::uint8_t{0}";
         };
 
         auto emitScalarRhs = [&](std::size_t k) -> std::string {
-            const std::string sa = emitPlanScalarLane(*planA, "a", k);
-            const std::string sb = emitPlanScalarLane(*planB, "b", k);
-            const std::string sc = emitPlanScalarLane(*planC, "c", k);
+            const std::string ra = emitPlanRawScalarLane(*planA, "a", k);
+            const std::string rb = emitPlanRawScalarLane(*planB, "b", k);
+            const std::string rc = emitPlanRawScalarLane(*planC, "c", k);
+            const std::string sa = "static_cast<std::uint8_t>(" + ra + ")";
+            const std::string sb = "static_cast<std::uint8_t>(" + rb + ")";
             switch (op0) {
             case BulkLane::Op::CopyMask:
                 return (mask0 == 0xFFU) ? sa : ("static_cast<std::uint8_t>(" + sa + " & " + std::to_string(mask0) + "U)");
             case BulkLane::Op::ConstFill: return "static_cast<std::uint8_t>(" + std::to_string(mask0) + "U)";
             case BulkLane::Op::NotMask:   return "static_cast<std::uint8_t>((~" + sa + ") & " + std::to_string(mask0) + "U)";
-            case BulkLane::Op::NeZero:    return "static_cast<std::uint8_t>(" + sa + " != 0U)";
-            case BulkLane::Op::EqZero:    return "static_cast<std::uint8_t>(" + sa + " == 0U)";
+            case BulkLane::Op::NeZero:
+                return neZeroU32_0
+                    ? ("static_cast<std::uint8_t>(static_cast<std::uint32_t>(" + ra + ") != 0U)")
+                    : ("static_cast<std::uint8_t>(" + ra + " != 0)");
+            case BulkLane::Op::EqZero:    return "static_cast<std::uint8_t>(" + ra + " == 0)";
             case BulkLane::Op::BitAnd:    return "static_cast<std::uint8_t>(" + sa + " & " + sb + ")";
             case BulkLane::Op::BitOr:     return "static_cast<std::uint8_t>(" + sa + " | " + sb + ")";
             case BulkLane::Op::BitXor:    return "static_cast<std::uint8_t>(" + sa + " ^ " + sb + ")";
-            case BulkLane::Op::EqByte:    return "static_cast<std::uint8_t>(" + sa + " == " + sb + ")";
-            case BulkLane::Op::Mux:       return "static_cast<std::uint8_t>((" + sc + " != 0U) ? " + sa + " : " + sb + ")";
+            case BulkLane::Op::EqByte:
+                return "static_cast<std::uint8_t>(static_cast<std::uint32_t>(" + ra + ") == static_cast<std::uint32_t>(" + rb + "))";
+            case BulkLane::Op::Mux:
+                return "static_cast<std::uint8_t>((" + rc + " != 0) ? " + sa + " : " + sb + ")";
             }
             return "std::uint8_t{0}";
         };
 
-        code += "if constexpr (sizeof(*" + pfx + "_d) == 1U) {\n";
+        // Compile-time guard: enter 8-bit `V8/V16/V32` fast path ONLY when dst AND ALL width-sensitive operands
+        // (`EqByte` a & b, `NeZero`/`EqZero` a, `Mux` cond) are 1-byte (`sizeof == 1U`)!
+        // Any wider (`uint16_t`/`uint32_t`/`uint64_t`) comparison falls cleanly into the exact un-truncated `else` path!
+        auto appendByteWidthGuard = [&](const BulkOpPlan& pl, const std::string& tag, std::string& cond) {
+            switch (pl.mode) {
+            case BulkOpPlan::Mode::None:
+            case BulkOpPlan::Mode::ConstByte:
+                break;
+            case BulkOpPlan::Mode::ScalarIdent:
+            case BulkOpPlan::Mode::ScalarRef:
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s)>, std::uint8_t>";
+                break;
+            case BulkOpPlan::Mode::PairScalar:
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s0)>, std::uint8_t>"
+                        " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s1)>, std::uint8_t>";
+                break;
+            case BulkOpPlan::Mode::VecFwd1:
+            case BulkOpPlan::Mode::VecRev1:
+            case BulkOpPlan::Mode::VecDup2Fwd:
+            case BulkOpPlan::Mode::VecDup2Rev:
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(*" + pfx + "_" + tag + ")>, std::uint8_t>";
+                break;
+            }
+        };
+
+        std::string fastCond = "std::is_same_v<std::remove_cvref_t<decltype(*" + pfx + "_d)>, std::uint8_t>";
+        if (op0 == BulkLane::Op::EqByte) {
+            appendByteWidthGuard(*planA, "a", fastCond);
+            appendByteWidthGuard(*planB, "b", fastCond);
+        } else if (op0 == BulkLane::Op::NeZero || op0 == BulkLane::Op::EqZero) {
+            appendByteWidthGuard(*planA, "a", fastCond);
+        } else if (op0 == BulkLane::Op::Mux) {
+            appendByteWidthGuard(*planC, "c", fastCond);
+        }
+
+        code += "if constexpr (" + fastCond + ") {\n";
         if (tailMode == TailMode::MemcmpMemcpy) code += "std::uint64_t " + pfx + "_chg = 0ULL;\n";
 
         auto emitChunk = [&](std::size_t W, std::size_t off) {
@@ -1337,7 +1403,7 @@ inline bool runP12Passes(std::vector<emit::ModelStatement>& stmts,
                          ArrayLoopOptStats& stats,
                          std::size_t& uid,
                          bool isSharedHelper,
-                         const std::unordered_set<std::string>& bytePools) {
+                         const std::unordered_set<std::string>& bytePools = {}) {
     bool hasBundled = false;
     if (!isSharedHelper) {
         for (const auto& st : stmts) {

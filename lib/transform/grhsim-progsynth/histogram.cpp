@@ -1292,11 +1292,12 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     const bool outerInvariant = allowUnswitch && isLoopInvariantSharedExpr(outerCond, helperCode);
 
     auto stripOuterIf = [&](std::string_view body) -> std::string {
-        const auto firstNl = body.find('\n');
-        const auto lastBrace = body.rfind('}');
+        const auto trimmed = trim(body);
+        const auto firstNl = trimmed.find('\n');
+        const auto lastBrace = trimmed.rfind('}');
         if (firstNl == std::string_view::npos || lastBrace == std::string_view::npos || lastBrace <= firstNl)
             return std::string(body);
-        return std::string(body.substr(firstNl + 1, lastBrace - firstNl - 1));
+        return std::string(trimmed.substr(firstNl + 1, lastBrace - firstNl - 1));
     };
 
     const bool canRearm = core::generationFlag("progsynth-p8-rearm-coalesce", true) && cert.isCertified();

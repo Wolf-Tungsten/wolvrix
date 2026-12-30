@@ -101,7 +101,13 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     const auto depths = computeBraceDepths(stmts);
     const bool allowMultiChg = core::generationFlag("progsynth-p11-multi-chg", true);
 
-    auto parseWideOp = [](std::string_view tok) -> WideOperand {
+    auto parseWideOp = [](std::string_view tok, bool allowCast = true) -> WideOperand {
+        const auto raw = stripOuterParens(tok);
+        if (raw.starts_with("static_cast<")) {
+            if (!allowCast) return {};
+            // Never strip semantically necessary narrowing or signed conversions.
+            if (!raw.starts_with("static_cast<std::uint64_t>(")) return {};
+        }
         tok = unwrapStaticCast(tok);
         if (auto lit = parseUintLit(tok)) {
             return WideOperand{WideOperand::Kind::ConstVal, {}, "", *lit};
@@ -189,7 +195,7 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 const auto rest = rhsRaw.substr(qm + kMuxMid.size());
                 const auto col = rest.find(" : ");
                 if (col != std::string_view::npos) {
-                    auto opC = parseWideOp(selTok);
+                    auto opC = parseWideOp(selTok, /*allowCast=*/false);
                     auto opT = parseWideOp(trimSv(rest.substr(0, col)));
                     auto opF = parseWideOp(trimSv(rest.substr(col + 3)));
                     if (opC.kind != WideOperand::Kind::None &&
@@ -367,8 +373,15 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         else if (f.a.kind != WideOperand::Kind::None) code += "const " + T + " " + pfx + "_as = " + emitScalar(f.a, T) + ";\n";
         if (vr.bIsVec) code += "const auto* const " + pfx + "_b = " + f.b.ref.emitPtrAt(f.b.ref.offset) + ";\n";
         else if (f.b.kind != WideOperand::Kind::None) code += "const " + T + " " + pfx + "_bs = " + emitScalar(f.b, T) + ";\n";
+        auto emitRawCond = [&](const WideOperand& op) -> std::string {
+            if (op.kind == WideOperand::Kind::ConstVal)
+                return std::to_string(op.constVal) + "ULL";
+            if (op.kind == WideOperand::Kind::ScalarIdent)
+                return op.ident;
+            return "(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
+        };
         if (vr.cIsVec) code += "const auto* const " + pfx + "_c = " + f.cond.ref.emitPtrAt(f.cond.ref.offset) + ";\n";
-        else if (f.cond.kind != WideOperand::Kind::None) code += "const std::uint8_t " + pfx + "_cs = " + emitScalar(f.cond, "std::uint8_t") + ";\n";
+        else if (f.cond.kind != WideOperand::Kind::None) code += "const std::uint8_t " + pfx + "_cs = static_cast<std::uint8_t>((" + emitRawCond(f.cond) + ") != 0);\n";
 
         auto emitScalarLane = [&](std::size_t k, bool trackSingleChg) -> std::string {
             const std::string ks = std::to_string(k) + "U";

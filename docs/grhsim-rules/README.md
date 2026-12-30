@@ -215,6 +215,7 @@
 | `-gen-bindings`、`-gen-deep-trace` | 关 | 发布脚本内部使用，记录主模型状态映射并生成 FST 层级方法，E-01 | — |
 | `-gen-hide-underscore` | 关 | 发布脚本在 `default` 波形等级设置，跳过路径中有下划线开头字段的内部重建信号，E-01 | — |
 | `-gen-coverage`、`-gen-coverage-modules`、`-gen-fsms`、`-gen-history`、`-gen-nets` | 关 | 重建时选择覆盖类型、模块、寄存器状态域、内部波形路径，E-01 | — |
+| `-gen-coverage-skip-module` | 关 | 按模块名精确排除覆盖率采集，优先于模块筛选。UVM 分区用它跳过生成的 DUT 包装模块，E-01 | — |
 | `-gen-snapshot` | 生成时默认关，设为 `1` 启用 | 生成模型状态的保存和恢复接口，E-01 | — |
 | `GRHSIM_MODEL_PCH`、`CXX`、`CXXFLAGS`、`CPPFLAGS`、`AR`、`MAKE`、`MAKEFLAGS` | 见发射表 | 生成模型的构建入口，E-25 | — |
 

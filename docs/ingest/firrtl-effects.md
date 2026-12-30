@@ -66,8 +66,12 @@ For example, `Verification.*` selects both `Verification.Assert` and
 `Verification.DiffTest` when declared, leaving `VerificationExtra` disabled.
 An empty layerblock has no effects. Unknown paths, incorrectly nested blocks and
 unselected module enablelayer requirements fail. The exact list persists as
-`firrtl.enabledLayers`. Only selected blocks are lowered; inactive colored Probe
-leaves are elided. Active blocks cannot drive hardware outside the declaration
+`firrtl.enabledLayers`. Only selected blocks are lowered. Inactive colored Probe
+leaves and their module-level definitions are elided together. For example,
+`define p = child.p` disappears when the destination `p` belongs to an unselected
+layer. The elided probe needs no driver for width inference.
+Reading an inactive probe from active logic still fails.
+Active blocks cannot drive hardware outside the declaration
 layer, except Probe definitions with matching color. Nodes, memories, mports,
 wires and registers retain declaration layers.
 
@@ -123,8 +127,9 @@ All other records require class and target. Circuit/module targets are checked.
 Hierarchical DontTouch is currently rejected; unresolved direct targets fail.
 Register targets anchor the state operation; its read result can use a generated
 value name. Aggregate targets anchor each surviving field declaration.
-Direct targets erased as zero-width leaves resolve through `firrtl.elidedLeaves`;
-their annotations remain recorded without creating executable values or anchors. Metadata
+Zero-width leaves and direct node targets in unselected layerblocks resolve
+through `firrtl.elidedLeaves`. Their annotations remain recorded without
+creating executable values or anchors. Metadata
 retains `firrtl.annotationCounts`, selected `firrtl.annotations`, and
 `firrtl.pendingExternalAnnotations` and `firrtl.boundExternalAnnotations` separating
 unused and linked original blackbox JSON. Unicode

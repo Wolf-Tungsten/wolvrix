@@ -243,8 +243,20 @@ TypePtr Semantics::declaredType(const Arena& arena, TypeId id, Range range, bool
         return ground(type.kind, 1, range, constant);
     auto result = std::make_shared<SemanticType>(); result->kind = type.kind; result->constant = constant;
     if (type.kind == TypeKind::Probe || type.kind == TypeKind::RWProbe) {
-        result->element = declaredType(arena, type.element, range, constant); result->layer = type.layer;
+        const auto firstWidth = widths_.size();
+        result->element = declaredType(arena, type.element, range, constant);
+        result->layer = type.layer;
         if (!result->layer.empty() && !knownLayers_.contains(result->layer)) throw Error(range, "unknown probe layer color");
+        // An elided probe has no drivers. Keep its type for diagnostics, but
+        // give its private, unsized leaves zero bits in both width solvers.
+        if (!layerEnabled(result->layer)) {
+            for (auto i = firstWidth; i < widths_.size(); ++i) {
+                if (!widths_[i].fixed) {
+                    widths_[i].value = 0;
+                    widths_[i].fixed = true;
+                }
+            }
+        }
     } else if (type.kind == TypeKind::Vector) { result->extent = type.extent; result->element = declaredType(arena, type.element, range, constant); }
     else if (type.kind == TypeKind::Bundle) {
         for (const auto& field : type.fields) result->fields.push_back({std::string(field.name), field.flip, declaredType(arena, field.type, range, constant)});
@@ -303,6 +315,10 @@ TypePtr Semantics::merge(const TypePtr& left, const TypePtr& right, Range range)
 void Semantics::collect(std::span<const StmtId> statements) {
     for (const auto id : statements) {
         const auto& statement = body.arena.statements[id];
+        // Chisel forwards probes between instances outside layerblocks.
+        // Drop the definition with its sink before inferring uses of the RHS.
+        if (statement.kind == StmtKind::Define && activeLayer_.empty() &&
+            !layerEnabled(expression(statement.operands[0])->layer)) continue;
         activeStatements.insert(id);
         if (statement.kind == StmtKind::LayerBlock) {
             const auto path = layerPath(statement);

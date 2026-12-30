@@ -294,6 +294,64 @@ circuit top :
     require(!invalid.success() && diagnostics(invalid).find("bits range") != std::string::npos,
             "dead nodes must still receive strict width checks");
 }
+void forwardedProbes() {
+    const auto path = artifact("firrtl-fixtures") / "forwarded-probes.fir";
+    std::ofstream(path) << R"FIR(FIRRTL version 4.0.0
+circuit top :%[[{"class":"firrtl.transforms.DontTouchAnnotation","target":"~|top>observed"}]]
+  layer Verification, bind :
+    layer Assert, bind :
+    layer Debug, bind :
+      layer DiffTest, bind :
+  module Leaf :
+    input data : UInt<8>
+    output p : Probe<UInt, Verification.Debug.DiffTest>
+    layerblock Verification :
+      layerblock Debug :
+        layerblock DiffTest :
+          define p = probe(data)
+  module Mid :
+    input data : UInt<8>
+    output p : Probe<UInt, Verification.Debug.DiffTest>
+    inst child of Leaf
+    connect child.data, data
+    define p = child.p
+  public module top :
+    input data : UInt<8>
+    output y : UInt<8>
+    inst mid of Mid
+    connect mid.data, data
+    connect y, data
+    layerblock Verification :
+      layerblock Assert :
+        node check = eq(data, data)
+      layerblock Debug :
+        layerblock DiffTest :
+          node observed = read(mid.p)
+)FIR";
+    for (std::string_view selection : {"", "Verification.Assert", "Verification.Debug.DiffTest", "Verification.*"}) {
+        ingest::IngestRequest request;
+        request.sources.push_back({ingest::SourceLanguage::Firrtl, path, "fixture"});
+        request.firrtl.nodeAnnotations = false;
+        if (!selection.empty()) request.firrtl.enabledLayers.emplace_back(selection);
+        auto result = ingest::readSources(request);
+        require(result.success(), diagnostics(result));
+        run(*result.design, std::make_unique<tx::GrhVerifyPass>());
+        valid(*result.design);
+        const bool debug = selection == "Verification.Debug.DiffTest" || selection == "Verification.*";
+        for (const auto name : {"Leaf", "Mid"}) {
+            const auto* graph = result.design->findGraph(name);
+            require(graph && graph->outputPorts().size() == (debug ? 1 : 0), "wrong forwarded probe port count");
+            if (debug) require(graph->valueWidth(graph->outputPorts()[0].value) == 8, "wrong inferred probe width");
+        }
+        const auto& top = *result.design->findGraph("top");
+        require(bool(top.findValue("observed")) == debug, "wrong forwarded probe visibility");
+        require(top.declaredSymbols().size() == (debug ? 1 : 0), "wrong DontTouch anchor count");
+        require(std::get<std::vector<std::string>>(*top.metadata("firrtl.annotations")).size() == 1,
+                "layer selection lost the DontTouch annotation");
+        require(bool(top.findValue("check")) == (selection == "Verification.Assert" || selection == "Verification.*"),
+                "wrong sibling layer visibility");
+    }
+}
 void layers(const std::filesystem::path& output) {
     const auto path = artifact("firrtl-fixtures") / "effects-layers.fir";
     std::ofstream(path) << R"FIR(FIRRTL version 6.0.0
@@ -348,6 +406,11 @@ int main(){std::ostringstream s;auto* old=std::cerr.rdbuf(s.rdbuf());GrhSIM_top 
     };
     check("unknown", "    skip\n", {"missing"}, "unknown enabled");
     check("unknown-subtree", "    skip\n", {"A.C.*"}, "unknown enabled");
+    check("inactive-unsized", "    output p : Probe<UInt, A>\n    skip\n", {}, "");
+    check("active-unsized", "    output p : Probe<UInt, A>\n    skip\n", {"A"}, "width");
+    check("inactive-read", "    input p : Probe<UInt<1>, A>\n    output y : UInt<1>\n    connect y, read(p)\n", {}, "probe color is not enabled");
+    check("inactive-source", "    input p : Probe<UInt<1>, A>\n    output q : Probe<UInt<1>>\n    define q = p\n", {}, "disabled source color");
+    check("inactive-destination", "    input a : UInt<1>\n    output p : Probe<UInt<1>, A.B>\n    layerblock A :\n      define p = probe(a)\n", {"A"}, "definition color is not enabled");
     check("empty-block", "    output y : UInt<1>\n    layerblock A :\n      layerblock B :\n    connect y, UInt<1>(1)\n", {"A.*"}, "");
     check("outside-write", "    output y : UInt<1>\n    connect y, UInt<1>(0)\n    layerblock A :\n      connect y, UInt<1>(1)\n", {"A"}, "outside its layer");
     check("outside-read", "    input p : Probe<UInt<1>, A>\n    output y : UInt<1>\n    connect y, read(p)\n", {"A"}, "outside its layer color");
@@ -591,7 +654,7 @@ void test() {
     annotations();
     fullReset(output);
     nodePruning();
-    probes(output); layers(output);
+    probes(output); layers(output); forwardedProbes();
     hierarchicalModuleName(output);
     terminal(output, "stop", "stop(clk, en, 7) : end", 7, "");
     terminal(output, "stop-negative", "stop(clk, en, -1)", 255, "");

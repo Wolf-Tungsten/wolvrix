@@ -1879,23 +1879,39 @@ ModuleSignature Lowerer::run(const AnnotationIndex* annotations) {
     names.reserve(semantics_.declarationOrder.size());
     const bool traceNets = core::generationOption("nets") != nullptr;
     std::vector<bool> live;
-    if (annotations && !semanticTree && !traceNets && !core::generationOption("waveform") &&
-        !core::generationOption("coverage") && core::generationFlag("ingest-prune-nodes")) {
-        privateModel_ = true;
+    const bool prune = annotations && !semanticTree && !traceNets && !core::generationOption("waveform") &&
+        !core::generationOption("coverage") && core::generationFlag("ingest-prune-nodes");
+    const auto& statements = semantics_.body.arena.statements;
+    const bool hasInactive = semantics_.activeStatements.size() < statements.size();
+    if (annotations && (prune || hasInactive)) {
         std::vector<std::string_view> roots;
+        slang::flat_hash_set<std::string_view> targets;
         for (const auto index : moduleAnnotations(semantics_.source, semantics_.body.interface.name, *annotations)) {
             const auto& record = annotations->records[index];
             if (record.kind != "firrtl.transforms.DontTouchAnnotation") continue;
             const auto separator = record.target.find('>');
             if (separator == std::string::npos) continue;
             const auto target = std::string_view(record.target).substr(separator + 1);
-            roots.push_back(target.substr(0, target.find_first_of(".[")));
+            if (prune) roots.push_back(target.substr(0, target.find_first_of(".[")));
+            if (hasInactive) targets.insert(target);
         }
-        if (const auto modIdx = semantics_.source.findModule(module.name)) {
-            if (const auto* fullReset = findFullReset(semantics_.source, *modIdx); fullReset && fullReset->kind != FullResetKind::None)
-                roots.push_back(fullReset->signal);
+        // Chisel keeps DontTouch annotations on nodes inside disabled blocks.
+        // Resolve only actual declarations, never arbitrary missing targets.
+        if (!targets.empty()) {
+            for (StmtId id = 0; id < statements.size(); ++id) {
+                const auto& stmt = statements[id];
+                if (stmt.kind == StmtKind::Node && targets.contains(stmt.name) && !semantics_.activeStatements.contains(id))
+                    elided.emplace_back(stmt.name);
+            }
         }
-        live = semantics_.reachableExpressions(roots);
+        if (prune) {
+            privateModel_ = true;
+            if (const auto modIdx = semantics_.source.findModule(module.name)) {
+                if (const auto* fullReset = findFullReset(semantics_.source, *modIdx); fullReset && fullReset->kind != FullResetKind::None)
+                    roots.push_back(fullReset->signal);
+            }
+            live = semantics_.reachableExpressions(roots);
+        }
     }
     const auto unused = [&](const Declaration& declaration) {
         return !live.empty() && declaration.definition && !live[*declaration.definition];

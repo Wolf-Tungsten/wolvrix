@@ -69,8 +69,6 @@ public:
             opts_.blockLength = 64;
         if (opts_.blockLength > 64)
             opts_.blockLength = 64;
-        if (opts_.blocks == 0)
-            opts_.blocks = 1;
         if (opts_.blockStride < opts_.blockLength)
             opts_.blockStride = opts_.blockLength;
         active_ = true;
@@ -82,22 +80,16 @@ public:
     {
         if (!active_ || flushed_)
             return false;
-        if (opts_.marginalPhases > 0 && eval_ == opts_.startEval && !margSeeded_)
-            return true;
-        if (nextBlock_ < opts_.blocks && eval_ == blockStart(nextBlock_) && !inBlock_)
-            return true;
-        return false;
+        if (opts_.blocks == 0)
+            return opts_.marginalPhases > 0 && eval_ == opts_.startEval && !initialized_;
+        return nextBlock_ < opts_.blocks && eval_ == blockStart(nextBlock_) && !inBlock_;
     }
 
     bool wantsPostSample() const noexcept
     {
         if (!active_ || flushed_)
             return false;
-        const bool wantMarg = opts_.marginalPhases > 0 &&
-                              eval_ >= opts_.startEval &&
-                              eval_ < opts_.startEval + opts_.marginalPhases;
-        const bool wantBlk = inBlock_;
-        return wantMarg || wantBlk;
+        return inBlock_ || margRemaining_ > 0;
     }
 
     void initTables(std::span<const InputDesc> inputs, std::span<const StateDesc> states)
@@ -138,19 +130,23 @@ public:
             return;
         initTables(inputs, states);
 
-        const bool startingBlock = (nextBlock_ < opts_.blocks && eval_ == blockStart(nextBlock_) && !inBlock_);
-        const bool startingMarg = (opts_.marginalPhases > 0 && eval_ == opts_.startEval && !margSeeded_);
-
+        // Split the budget evenly, including any remainder. Each window starts
+        // with the block's fresh pre-eval bytes and hashes, never the last
+        // sample before a gap. Overlapping windows share each evaluation.
         BlockRecord* blk = nullptr;
-        if (startingBlock) {
+        if (opts_.blocks == 0) {
+            margRemaining_ = opts_.marginalPhases;
+        } else {
+            const std::uint64_t budget = opts_.marginalPhases;
+            const auto begin = budget * nextBlock_ / opts_.blocks;
+            const auto end = budget * (nextBlock_ + 1) / opts_.blocks;
+            margRemaining_ = std::max(margRemaining_, static_cast<std::uint32_t>(end - begin));
             blocks_.emplace_back();
             blk = &blocks_.back();
             blk->startEval = eval_;
             blk->phases.reserve(opts_.blockLength);
             inBlock_ = true;
         }
-        if (startingMarg)
-            margSeeded_ = true;
 
         std::array<std::uint8_t, kMaxLeafBytes> buf{};
         for (std::uint32_t si = 0; si < states_.size(); ++si) {
@@ -204,9 +200,7 @@ public:
             return;
         initTables(inputs, states);
 
-        const bool wantMarg = opts_.marginalPhases > 0 &&
-                              eval_ >= opts_.startEval &&
-                              eval_ < opts_.startEval + opts_.marginalPhases;
+        const bool wantMarg = margRemaining_ > 0;
         PhaseRecord* phase = nullptr;
         if (inBlock_) {
             auto& blk = blocks_.back();
@@ -221,8 +215,10 @@ public:
             }
         }
 
-        if (wantMarg)
+        if (wantMarg) {
+            --margRemaining_;
             ++margPhasesRecorded_;
+        }
 
         for (std::uint32_t si = 0; si < states_.size(); ++si) {
             const std::uint8_t mode = trackMode_[si];
@@ -289,9 +285,7 @@ public:
         }
         ++eval_;
         const bool blocksDone = (nextBlock_ >= opts_.blocks);
-        const bool margDone = (opts_.marginalPhases == 0) ||
-                              (eval_ >= opts_.startEval + opts_.marginalPhases);
-        if (blocksDone && margDone)
+        if (blocksDone && margRemaining_ == 0 && (initialized_ || opts_.marginalPhases == 0))
             flush();
     }
 
@@ -300,7 +294,7 @@ public:
         if (!active_ || flushed_)
             return;
         flushed_ = true;
-        if (!initialized_ || blocks_.empty())
+        if (!initialized_ || (blocks_.empty() && margPhasesRecorded_ == 0))
             return;
 
         std::ofstream out(opts_.path, std::ios::binary | std::ios::trunc);
@@ -413,7 +407,7 @@ private:
                 opts_.path = std::string(sv.substr(19));
             } else if (sv.starts_with("grhsim-state-trace-start=") && parseU64(sv.substr(25), val)) {
                 opts_.startEval = val;
-            } else if (sv.starts_with("grhsim-state-trace-blocks=") && parseU64(sv.substr(26), val) && val > 0) {
+            } else if (sv.starts_with("grhsim-state-trace-blocks=") && parseU64(sv.substr(26), val)) {
                 opts_.blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 4096));
             } else if (sv.starts_with("grhsim-state-trace-length=") && parseU64(sv.substr(26), val) && val > 0) {
                 opts_.blockLength = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 64));
@@ -429,7 +423,7 @@ private:
     bool active_ = false;
     bool initialized_ = false;
     bool flushed_ = false;
-    bool margSeeded_ = false;
+    std::uint32_t margRemaining_ = 0;
     bool inBlock_ = false;
     std::uint64_t eval_ = 0;
     std::uint32_t nextBlock_ = 0;

@@ -847,7 +847,8 @@ void emitDesign(
         const auto stArg = "-state-trace=" + cfg.stateTracePath;
         const auto ttArg = "-target-threads=" + std::to_string(threads);
         const auto ccArg = "-ccd-count=" + std::to_string(cacheGroups);
-        run("grhsim-guide", {"-source=bool-diff", stArg, "-sketch-phases=64", "-cold-floor=0.02",
+        run("grhsim-guide", {"-source=bool-diff", stArg, "-sketch-phases=192", "-cold-floor=0.02",
+                             "-portable-scenarios=96",
                              "-guide-use=placement-only", ttArg, ccArg});
     }
 
@@ -1738,9 +1739,15 @@ module top(
     input  logic        clk,
     input  logic        reset,
     input  logic [31:0] din,
+    output logic        late_probe,
+    output logic        gap_probe,
     output logic [31:0] out_a,
     output logic [31:0] out_b
 );
+    always @(posedge clk) begin
+        late_probe <= !reset && din[4];
+        gap_probe <= !reset && (din[4] || din[3]);
+    end
     logic [31:0] bank_a [0:15];
     logic [31:0] bank_b [0:15];
     for (genvar i = 0; i < 16; i++) begin : ga
@@ -1828,9 +1835,9 @@ int main(int argc, char** argv) {
     const std::string golden = runAndCapture(
         bin1t,
         "+grhsim-state-trace=" + traceFile.string() +
-            " +grhsim-state-trace-start=2 +grhsim-state-trace-blocks=2"
-            " +grhsim-state-trace-length=32 +grhsim-state-trace-stride=32"
-            " +grhsim-state-trace-marginals=64");
+            " +grhsim-state-trace-start=2 +grhsim-state-trace-blocks=3"
+            " +grhsim-state-trace-length=64 +grhsim-state-trace-stride=64"
+            " +grhsim-state-trace-marginals=192");
     require(fs::exists(traceFile) && fs::file_size(traceFile) > 64, "Captured GrhSrc02 file missing or empty");
     {
         std::ifstream tf(traceFile, std::ios::binary);
@@ -1839,6 +1846,56 @@ int main(int argc, char** argv) {
         require(std::string_view(magic, 8) == "GrhSrc02", "Captured trace magic must be GrhSrc02");
     }
 
+    // din[3] first rises at eval 17, din[4] at 33. In [2,8) and [32,39)
+    // only late_probe changes. gap_probe is already high at the second snapshot.
+    const auto checkMarginals = [&](unsigned blocks, unsigned stride, unsigned budget,
+                                    unsigned phases, unsigned lateNz, unsigned gapToggles, unsigned gapNz) {
+        const auto path = dir / ("marginals-" + std::to_string(budget) + ".grhsrc");
+        runAndCapture(bin1t, "+grhsim-state-trace=" + path.string() +
+                      " +grhsim-state-trace-start=2 +grhsim-state-trace-length=4"
+                      " +grhsim-state-trace-blocks=" + std::to_string(blocks) +
+                      " +grhsim-state-trace-stride=" + std::to_string(stride) +
+                      " +grhsim-state-trace-marginals=" + std::to_string(budget));
+        std::ifstream in(path, std::ios::binary);
+        const auto read32 = [&] {
+            std::uint32_t v;
+            in.read(reinterpret_cast<char*>(&v), sizeof(v));
+            require(in.good(), "Truncated trace " + path.string());
+            return v;
+        };
+        in.ignore(8);
+        const auto states = read32();
+        const auto inputs = read32();
+        require(read32() == blocks, "Wrong block count in " + path.string());
+        in.ignore(4);
+        require(read32() == phases, "Wrong marginal phase count in " + path.string());
+        in.ignore(4);
+        for (unsigned i = 0; i < inputs; ++i)
+            in.ignore(4 + read32());
+        unsigned late = states, gap = states;
+        for (unsigned i = 0; i < states; ++i) {
+            std::string name(read32(), '\0');
+            in.ignore(16);
+            in.read(name.data(), name.size());
+            if (name.find("late_probe") != name.npos) late = i;
+            if (name.find("gap_probe") != name.npos) gap = i;
+        }
+        require(late < states && gap < states, "Missing marginal probes");
+        std::vector<std::uint32_t> toggles(states), nz(states);
+        for (auto& v : toggles) v = read32();
+        for (auto& v : nz) v = read32();
+        require(toggles[late] == (lateNz ? 1u : 0u) && nz[late] == lateNz,
+                "Wrong late toggle/nonzero count in " + path.string());
+        require(toggles[gap] == gapToggles && nz[gap] == gapNz,
+                "Wrong gap toggle/nonzero count in " + path.string());
+    };
+    checkMarginals(2, 30, 13, 13, 6, 0, 7);
+    checkMarginals(2, 12, 40, 32, 1, 1, 17); // [2,22) and [14,34) overlap
+    checkMarginals(2, 30, 0, 0, 0, 0, 0);
+    checkMarginals(1, 30, 34, 34, 3, 1, 19);
+    checkMarginals(0, 30, 35, 35, 4, 1, 20);
+    std::cerr << "[PASS] GrhSrc02 marginal windows and counters\n";
+
     // 2. Pass-1 4T (2x2) guided by captured GrhSrc02 + exporting island-assign.tsv & warmstart-dag.json.
     const fs::path dirP1 = dir / "m4t_p1";
     const fs::path assignPath = dir / "island-assign.tsv";
@@ -1846,6 +1903,7 @@ int main(int argc, char** argv) {
     EmitConfig p1Cfg = cfg;
     p1Cfg.stateTracePath = traceFile.string();
     p1Cfg.extraGenArgs = {
+        "-gen-island-scenario-sched=1",
         "-gen-save-island-assign=" + assignPath.string(),
         "-gen-emit-warmstart-dag=" + dagPath.string(),
     };
@@ -1897,6 +1955,7 @@ int main(int argc, char** argv) {
     EmitConfig p2Cfg = cfg;
     p2Cfg.stateTracePath = traceFile.string();
     p2Cfg.extraGenArgs = {
+        "-gen-island-scenario-sched=1",
         "-gen-warmstart-islands=" + assignPath.string(),
         "-gen-warmstart-profile=" + profilePath.string(),
         "-gen-warmstart-max-moves=256",
@@ -1915,11 +1974,13 @@ int main(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         EmitConfig cfg;
+        bool stateTraceOnly = false;
         bool includeC4 = false;
         bool testGeom = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             if (arg == "--strict-hier") cfg.strictHier = true;
+            else if (arg == "--state-trace-only") stateTraceOnly = true;
             else if (arg == "--no-strict-hier") cfg.strictHier = false;
             else if (arg == "--c4") includeC4 = true;
             else if (arg == "--p8-geom") testGeom = true;
@@ -1934,6 +1995,10 @@ int main(int argc, char** argv) {
         fs::remove_all(root);
         fs::create_directories(root);
 
+        if (stateTraceOnly) {
+            runStateTraceAndWarmStartSuite(root, cfg);
+            return 0;
+        }
         runCoreSuite(root, cfg, includeC4);
         runBarrierStressSuite(root, cfg);
         runP8Bit63RearmSuite(root, cfg, testGeom);

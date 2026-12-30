@@ -108,6 +108,7 @@ public:
                 model = buildBoolDiffModel(*graph, opts);
                 info("Loaded GrhSrc bool-diff guide: traces=" + std::to_string(opts.traces.size()) +
                      " samples=" + std::to_string(model.sampleCount()) +
+                     " portableScenarios=" + std::to_string(model.scenarioCount()) +
                      " coldFloor=" + std::to_string(opts.coldFloor));
             }
             if (explicitGuideUse_)
@@ -262,6 +263,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     constexpr std::string_view sourcePrefix = "-source=";
     constexpr std::string_view stateTracePrefix = "-state-trace=";
     constexpr std::string_view sketchPhasesPrefix = "-sketch-phases=";
+    constexpr std::string_view portableScenariosPrefix = "-portable-scenarios=";
     constexpr std::string_view coldFloorPrefix = "-cold-floor=";
     constexpr std::string_view threadsPrefix = "-threads=";
     constexpr std::string_view guideUsePrefix = "-guide-use=";
@@ -272,6 +274,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     std::optional<GuidePassSource> explicitSource;
     BoolDiffOptions boolDiff{};
     bool seenSketchPhases = false;
+    bool seenPortableScenarios = false;
     bool seenColdFloor = false;
     bool seenThreads = false;
     std::optional<GuideUse> explicitGuideUse;
@@ -307,6 +310,14 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
             }
             boolDiff.sketchPhases = n;
             seenSketchPhases = true;
+        } else if (argument.starts_with(portableScenariosPrefix) && !seenPortableScenarios) {
+            std::size_t n = 0;
+            if (!parseSize(argument.substr(portableScenariosPrefix.size()), n) || n > 256) {
+                error = std::string(passName) + " requires -portable-scenarios to be an integer in 0..256";
+                return nullptr;
+            }
+            boolDiff.portableScenarios = n;
+            seenPortableScenarios = true;
         } else if (argument.starts_with(coldFloorPrefix) && !seenColdFloor) {
             double f = 0.0;
             if (!parseDoubleStrict(argument.substr(coldFloorPrefix.size()), f) || f < 0.0 || f > 1.0) {
@@ -352,7 +363,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
         } else {
             error = std::string(passName) +
                     " accepts -top=NAME, -source=predefined|bool-diff, -state-trace=PATH[:WEIGHT], "
-                    "-sketch-phases=N, -cold-floor=F, -threads=N, -target-threads=N, -ccd-count=C "
+                    "-sketch-phases=N, -portable-scenarios=N, -cold-floor=F, -threads=N, -target-threads=N, -ccd-count=C "
                     "and -guide-use=placement-only|full";
             return nullptr;
         }
@@ -366,9 +377,9 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     }
 
     if (source != GuidePassSource::BoolDiff &&
-        (!boolDiff.traces.empty() || seenSketchPhases || seenColdFloor || seenThreads)) {
+        (!boolDiff.traces.empty() || seenSketchPhases || seenPortableScenarios || seenColdFloor || seenThreads)) {
         error = std::string(passName) +
-                " accepts -state-trace, -sketch-phases, -cold-floor and -threads only with -source=bool-diff";
+                " accepts -state-trace, -sketch-phases, -portable-scenarios, -cold-floor and -threads only with -source=bool-diff";
         return nullptr;
     }
     if (source == GuidePassSource::BoolDiff && boolDiff.traces.empty()) {

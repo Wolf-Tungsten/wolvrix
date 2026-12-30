@@ -3858,6 +3858,63 @@ int main() {
     PS_CHECK(std::system(cmd.c_str()) == 0);
 }
 
+void testW16QualifiedBitAnd() {
+    using namespace progsynth::w16_detail;
+    const auto rootsFor = [](const std::string& code) {
+        emit::ModelStatement stmt(code);
+        std::vector<GatedRoot> roots;
+        extractGatedRoots(0, stmt, analyzeStatement(stmt, 0), roots);
+        return roots;
+    };
+    for (const std::string width : {"8", "16", "32", "64"}) {
+        const auto cast = "static_cast<std::uint" + width + "_t>";
+        const auto expr = cast + "(grh_l_3589876) & " + cast + "(grh_load_3589924_18)";
+        const auto candidates = parseTopBitAnd(expr);
+        PS_CHECK(candidates.size() == 2);
+        PS_CHECK(candidates[0].predAtom == "grh_l_3589876");
+        PS_CHECK(candidates[1].predAtom == "grh_load_3589924_18");
+        const auto publish = rootsFor("{\nauto next = " + cast + "((" + expr + "));\n"
+                                      "grh_storage_1[0] = next;\n}");
+        PS_CHECK(publish.size() == 2 && publish.front().kind == GatedRootKind::PublishZero);
+        PS_CHECK(publish.front().guardedVars.contains("grh_load_3589924_18"));
+        const auto local = rootsFor("grh_l_42 = " + expr + ";");
+        PS_CHECK(local.size() == 2 && local.front().kind == GatedRootKind::LocalBitAnd);
+        PS_CHECK(local.back().guardedVars.contains("grh_l_3589876"));
+    }
+    const std::string gate = "static_cast<std::uint32_t>(grh_l_gate) & ";
+    for (const auto tail : {"grh_x ? grh_y : grh_z", "grh_x : grh_y", "grh_x | grh_y",
+                            "grh_x ^ grh_y", "grh_x , grh_y", "grh_x && grh_y", "grh_x || grh_y"})
+        PS_CHECK(parseTopBitAnd(gate + tail).empty());
+    for (const auto cone : {"1U / grh_x", "1U % grh_x", "1U << grh_x", "grh_x[grh_y]"})
+        PS_CHECK(rootsFor("grh_l_42 = " + gate + "static_cast<std::uint32_t>(" + cone + ");").empty());
+
+    // Give the pass enough independent loads to make a shared guard profitable.
+    for (const bool publish : {true, false}) {
+        std::vector<emit::ModelStatement> stmts;
+        stmts.emplace_back("std::uint32_t grh_l_gate{};");
+        stmts.emplace_back("grh_l_gate = grh_storage_0[0];");
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("std::uint32_t grh_l_load_" + id + "{};");
+            if (!publish) stmts.emplace_back("std::uint32_t grh_l_" + id + "{};");
+            stmts.emplace_back("grh_l_load_" + id + " = grh_storage_1[" + std::to_string(i * 64) + "];");
+        }
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            const auto expr = gate + "static_cast<std::uint32_t>(grh_l_load_" + id + ")";
+            if (publish)
+                stmts.emplace_back("{\nauto next = " + expr + ";\ngrh_storage_2[" + id + "] = next;\n}");
+            else
+                stmts.emplace_back("grh_l_" + id + " = " + expr + ";");
+        }
+        progsynth::ArrayLoopOptStats stats;
+        std::size_t uid = 0;
+        PS_CHECK(runW16GuardedConePasses(stmts, stats, uid));
+        PS_CHECK((publish ? stats.w16GuardedMode1A : stats.w16GuardedMode1B) == 1);
+        PS_CHECK(stats.w16GuardedOutputs == 12);
+    }
+}
+
 void testAstraAdversarialSoundnessRegressions() {
     std::size_t uid = 0;
 
@@ -3970,6 +4027,7 @@ void testAstraAdversarialSoundnessRegressions() {
 
 int main() {
     testAstraAdversarialSoundnessRegressions();
+    testW16QualifiedBitAnd();
     testWideSoundnessDefenseInDepth();
     testBulkRegionMatches();
     testSharedHistogramU8Enable();

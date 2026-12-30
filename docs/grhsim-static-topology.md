@@ -9,6 +9,7 @@
   分层 State-Cut 外层分岛、多组宏任务与岛内线程分配均使用内置多级 KM1 超图划分（`native-km1`）。
 - 默认路径不读取外部轨迹、环境变量或历史分图结果。所有可选画像引导必须通过显式 CLI / pass 参数开启，不读取 `std::getenv` 环境变量：
   - **可选状态轨迹引导（`GrhSrc01` / `GrhSrc02`）**：通过 `grhsim-guide -source=bool-diff -state-trace=PATH[:WEIGHT]`（外层 CLI `--state-trace`）显式提供，按 RTL 规范符号名匹配状态与输入端口，与线程数和拓扑解耦，未命中符号安全回退静态先验。可通过 `-gen-emit-state-trace=1`（外层 CLI `--emit-state-trace`）由内建轻量采集器生成通用 `GrhSrc02` 轨迹。
+  - **相关活动场景**：指定 `--state-trace` 时，外层 CLI 的 `--portable-scenarios N` 默认为 96，取值为 0 到 256 的整数。设为 0 可关闭场景提取并保留轨迹引导的布局。直接调用 `grhsim-guide -source=bool-diff` 时，`-portable-scenarios=N` 默认为 0。实际场景数受轨迹中可用转换数限制。启用岛内场景调度时，调度器从中等距抽取最多 48 个场景，可用场景少于两个时使用单个确定性代价估计。
   - **可选分层 Warm-Start 引导**：通过 `-gen-warmstart-islands=PATH`（`#GrhIslandAssign01`）与 `-gen-warmstart-profile=PATH`（`#GrhWarmStartProfile01`）显式加载岛归属锚点与实测岛/状态开销，由有界边界微调器在复制率、导出数与远端带宽护栏内优化热点岛均衡。
 - 运行时采样、诊断输出和同一进程内的调度调整不要求二次生成，仍可用。
   显式启用静态分层划分不需要历史数据。

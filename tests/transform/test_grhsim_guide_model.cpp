@@ -3235,20 +3235,24 @@ void testGrhSrc02AndBoolDiffPass()
     }
 
     // Verify pass CLI accepts -source=bool-diff -state-trace=PATH[:WEIGHT]
-    std::string err;
     const std::string traceArg1 = "-state-trace=" + tracePath.string() + ":0.7";
     const std::string traceArg2 = "-state-trace=" + tracePath.string() + ":0.3";
-    const std::array<std::string_view, 7> args{
+    std::vector<std::string_view> args{
         "-top=src02_top", "-source=bool-diff", traceArg1, traceArg2,
         "-sketch-phases=64", "-cold-floor=0.02", "-guide-use=placement-only"
     };
-    auto pass = makeGuideModelPass(args, err);
-    require(pass != nullptr && err.empty(), "makeGuideModelPass rejected valid bool-diff args: " + err);
-    core::PassManager pm;
-    pm.addPass(std::move(pass));
-    core::PassDiagnostics diags;
-    const auto res = pm.run(design, diags);
-    require(res.success, "grhsim-guide -source=bool-diff failed to run");
+    const auto scenarioCount = [&] {
+        core::SessionStore session;
+        runGuidePass(design, session, args);
+        return core::requireSessionValue<Model>(&session, modelSessionKey(graph)).scenarioCount();
+    };
+    require(scenarioCount() == 0, "BoolDiff must default to no portable scenarios");
+    args.push_back("-portable-scenarios=16");
+    require(scenarioCount() == 16, "Guide pass must publish 16 portable scenarios");
+    args.back() = "-portable-scenarios=0";
+    require(scenarioCount() == 0, "Explicit zero must disable portable scenarios");
+    args.back() = "-portable-scenarios=256";
+    require(scenarioCount() > 0, "Guide must accept the upper bound with fewer available transitions");
 
     // Verify invalid argument rejection
     {
@@ -3257,6 +3261,17 @@ void testGrhSrc02AndBoolDiffPass()
         require(makeGuideModelPass(noTrace, badErr) == nullptr, "bool-diff without trace must fail");
         const std::array<std::string_view, 2> badFloor{"-source=bool-diff", "-cold-floor=1.5"};
         require(makeGuideModelPass(badFloor, badErr) == nullptr, "out-of-range cold-floor must fail");
+        for (const auto value : {"", "-1", "+1", " 1", "1.5", "16x", "257", "18446744073709551616"}) {
+            const auto invalid = std::string("-portable-scenarios=") + value;
+            args.back() = invalid;
+            badErr.clear();
+            require(!makeGuideModelPass(args, badErr) && badErr.find("0..256") != std::string::npos,
+                    "Guide must diagnose invalid " + invalid);
+        }
+        const std::string_view duplicate[]{traceArg1, "-portable-scenarios=0", "-portable-scenarios=1"};
+        require(!makeGuideModelPass(duplicate, badErr), "Duplicate scenario count must fail");
+        const std::string_view predefined[]{"-source=predefined", "-portable-scenarios=16"};
+        require(!makeGuideModelPass(predefined, badErr), "Portable scenarios require BoolDiff");
     }
 
     // Verify direct Model::buildBoolDiff accuracy on >8th input port

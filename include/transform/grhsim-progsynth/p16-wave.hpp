@@ -1221,6 +1221,11 @@ inline std::vector<ParsedBitAndCand> parseTopBitAnd(std::string_view expr) {
             else if (c == ')' || c == ']') {
                 if (--par < 0) return std::nullopt;
             } else if (par == 0) {
+                // Consume the scope operator in e.g. static_cast<std::uint32_t>.
+                if (c == ':' && i + 1 < s.size() && s[i + 1] == ':') {
+                    ++i;
+                    continue;
+                }
                 if (c == '|' || c == '^' || c == '?' || c == ':' || c == ',')
                     return std::nullopt;
                 if (c == '&') {

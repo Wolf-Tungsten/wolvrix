@@ -566,7 +566,7 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     const auto maxIndex = operations.empty() ? 0 : std::ranges::max(operations, {}, &OperationId::index).index;
     EffectAggregation result;
     result.ownerByOp.resize(static_cast<std::size_t>(maxIndex) + 1, kNoCensusNode);
-    const std::unordered_set<OperationId, OperationIdHash> peeled(nba.begin(), nba.end());
+    const slang::flat_hash_set<OperationId, OperationIdHash> peeled(nba.begin(), nba.end());
     std::vector<Effect> effects;
     Group writers;
     std::size_t declaredStates = 0;
@@ -673,9 +673,11 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     // of a free-running state, or reorder two competing conditional writes.
     auto& guardAttempts = attempts[static_cast<std::size_t>(EffectGroup::Guard)];
     constexpr std::size_t maxGuards = 8;
-    Groups byRoot(effects.size());
-    for (const auto index : writers)
-        byRoot[grouping.owner(index)].push_back(index);
+    // Link writers backwards so each root still visits them in priority order.
+    std::vector<EffectIndex> first(effects.size(), kNoCensusNode);
+    std::vector<EffectIndex> next(effects.size());
+    for (auto it = writers.rbegin(); it != writers.rend(); ++it)
+        next[*it] = std::exchange(first[grouping.owner(*it)], *it);
     const auto conditional = [&](ValueId guard) {
         if (!guard) return false;
         const auto def = graph.valueDef(guard);
@@ -683,10 +685,11 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
     };
     using Signature = std::vector<uint32_t>;
     std::map<std::pair<EventId, Signature>, Group> buckets;
-    for (EffectIndex root = 0; root < byRoot.size(); ++root) {
-        if (byRoot[root].empty()) continue;
-        Signature signature;
-        for (const auto index : byRoot[root]) {
+    Signature signature;
+    for (EffectIndex root = 0; root < first.size(); ++root) {
+        if (first[root] == kNoCensusNode) continue;
+        signature.clear();
+        for (auto index = first[root]; index != kNoCensusNode; index = next[index]) {
             const auto guard = effects[index].guard;
             if (!conditional(guard)) {
                 signature.clear();
@@ -701,7 +704,10 @@ EffectAggregation collectEffectAggregation(const Graph& graph, const Cones& cone
             continue;
         }
         if (cut) signature.push_back(cut->operation[effects[root].operation.index]);
-        buckets[{effects[root].event, std::move(signature)}].push_back(root);
+        auto key = std::pair{effects[root].event, std::move(signature)};
+        auto [bucket, inserted] = buckets.try_emplace(std::move(key));
+        if (!inserted) signature = std::move(key.second);
+        bucket->second.push_back(root);
     }
     for (const auto& [signature, roots] : buckets) {
         for (std::size_t begin = 0; begin < roots.size();) {

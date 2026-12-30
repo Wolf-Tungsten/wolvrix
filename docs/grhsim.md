@@ -30,6 +30,44 @@ support for unsigned `_BitInt` for wide logic values.
 
 See the [rule index](grhsim-rules/README.md) for pass names and options.
 
+## Incremental generation
+
+Use `--cc --incr` with the same output directory across edits. The
+launcher owns `.grhsim-incr/` there, including source copies. The cache
+is private to a trusted build directory and tool version. It is neither
+a portable design format nor a runtime snapshot.
+
+- A single FIRRTL source can reuse a module summary when the circuit
+  context, module and direct child declarations match. The frontend solves
+  reset constraints again and replays each width inference step only for
+  identical incoming widths. A single `modules.pack` holds binary GRH
+  records before annotation and linking. Each record checks the resolved
+  module and child signatures, including external bindings. The new pack
+  copies valid records directly from the old mapping. Graph restoration
+  still decodes local value numbers, which start at 1. For example,
+  operands `[1, 2]` and result `[3]` refer to the first,
+  second and third values created in the **new** graph. The reader adjusts
+  FIRRTL line numbers, applies current annotations and relinks instances.
+- In private two-state builds, eligible FIRRTL modules can share anonymous
+  pure expressions before saving the graph. In `or(not(data), not(data))`,
+  for example, the two occurrences of `not(data)` can use one result.
+  Operand order, logical type and semantic attributes must match. Known
+  scalar literals can be shared. Only the first flat fold can count a shared
+  known literal as a single-use input. After global sharing the normal
+  profitability check applies again. Unknown literals, ports, named results
+  and state are excluded from local sharing. This does not enable dead-node
+  pruning on mixed inputs. Tracing, coverage, snapshots and explicit
+  simplification statistics bypass this extension.
+- The first global sharing pass can reuse a compact table of candidate
+  representatives after flattening and folding. Register names align old
+  operation ordinals with the current graph. A proposed match must still
+  be earlier in the same topological level and pass the normal expression
+  equivalence and protection checks. Misses use the ordinary lookup.
+- On Unix the reader maps source copies, module graphs and candidate
+  tables read-only. No live pointers or allocator state are serialized.
+  The launcher validates contents before reuse. A changed design still
+  goes through global verification, partitioning, planning and emission.
+
 ## Python and checkpoints
 
 The release launcher keeps the verified event schedule in memory. A staged

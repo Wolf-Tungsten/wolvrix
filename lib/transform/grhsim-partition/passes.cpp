@@ -980,7 +980,11 @@ private:
 
     void runVerifyEvents(const Graph& graph, const Schedule& schedule, PassResult& result)
     {
-        auto verification = verifyScheduleEvents(graph, schedule, options_.eventDiagnosticLimit);
+        reportEvents(graph, verifyScheduleEvents(graph, schedule, options_.eventDiagnosticLimit, options_.threads), result);
+    }
+
+    void reportEvents(const Graph& graph, EventVerification verification, PassResult& result)
+    {
         for (auto& diagnostic : verification.diagnostics)
             error(graph, std::move(diagnostic));
         for (const auto& [key, count] : verification.reasons) {
@@ -1254,17 +1258,36 @@ private:
             throw std::invalid_argument("Run grhsim-partition-shape again to verify a consumed shape");
         plan.verified = false;
         plan.skeleton.reset();
-        checkSchedule(graph, plan.schedule, scheduleCheck(plan.schedule), result);
         const auto* local = plan.local ? &*plan.local : nullptr;
+        // Shape can repartition an instrumented model. Recheck the actual
+        // schedule alongside the read-only replays, then report in pass order.
+        std::vector<std::string> localIssues, shapeIssues;
+        if (eventTwoLayer && local && options_.threads > 1) {
+            EventVerification events;
+            const auto eventThreads = std::max<std::size_t>(1, options_.threads / 4);
+            const auto planThreads = options_.threads - eventThreads;
+            simplify::parallelFor(2, 2, [&](std::size_t i) {
+                if (i == 0) {
+                    localIssues = verifyLocalPlan(graph, plan.schedule, *local, planThreads);
+                    shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, planThreads, local);
+                } else {
+                    events = verifyScheduleEvents(graph, plan.schedule, options_.eventDiagnosticLimit, eventThreads);
+                }
+            });
+            reportEvents(graph, std::move(events), result);
+        } else {
+            checkSchedule(graph, plan.schedule, scheduleCheck(plan.schedule), result);
+            if (local) localIssues = verifyLocalPlan(graph, plan.schedule, *local, options_.threads);
+            if (local || !eventTwoLayer)
+                shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local);
+        }
         if (eventTwoLayer && !local)
             throw std::invalid_argument("Run grhsim-partition-local on the current checkpoint in this session first");
         if (local) {
-            const auto issues = verifyLocalPlan(graph, plan.schedule, *local, options_.threads);
             if (eventTwoLayer)
-                info(graph, "event local verification: violations=" + std::to_string(issues.size()));
-            reportIssues(graph, issues, result);
+                info(graph, "event local verification: violations=" + std::to_string(localIssues.size()));
+            reportIssues(graph, localIssues, result);
         }
-        const auto shapeIssues = verifyShape(graph, plan.schedule, *plan.shape, options_.threads, local);
         if (eventTwoLayer)
             info(graph, "event shape verification: violations=" + std::to_string(shapeIssues.size()));
         reportIssues(graph, shapeIssues, result);

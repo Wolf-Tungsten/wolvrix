@@ -497,6 +497,7 @@ namespace wolvrix::lib::transform
             // A source definition has identical provenance in every instance.
             // Contexts live only for this flatten operation and share imports
             // between cloned values and operations.
+            wolvrix::lib::core::Graph::BlockScratch blockScratch;
             std::unordered_map<uint64_t, wolvrix::lib::core::Graph::SrcLocImportContext> srcLocImports;
             std::unordered_map<uint64_t, wolvrix::lib::core::Graph::BlockImportContext> blockImports;
             std::function<void(const wolvrix::lib::core::Graph &, std::string)> graphError;
@@ -2076,7 +2077,7 @@ namespace wolvrix::lib::transform
             std::vector<wolvrix::lib::core::ValueId> newValues(sourceValues.size());
             const bool retainColumns = state.plan.enabled && state.plan.definitionUses.at(&source) == 1;
             target.appendValueBlock(source, sourceValues, valueSymbols, newValues, srcLocImport,
-                state.plan.enabled ? 1 : state.numThreads, retainColumns);
+                state.plan.enabled ? 1 : state.numThreads, retainColumns, &state.blockScratch);
             target.remapValueBlockSemantics(source, sourceValues, newValues, semanticMap);
             if (state.plan.enabled)
             {
@@ -2227,7 +2228,7 @@ namespace wolvrix::lib::transform
                     for (const auto sourceOp : run.operations) runSymbols.push_back(planOperationSymbol(sourceOp));
                     runOutput.resize(run.operations.size());
                     target.appendOperationBlock(source, run.operations, runSymbols, runOutput, srcLocImport,
-                        state.plan.enabled ? 1 : state.numThreads, retainColumns);
+                        state.plan.enabled ? 1 : state.numThreads, retainColumns, &state.blockScratch);
                     if (source.semanticTree())
                     {
                         state.metrics.annotatedOperations += target.remapOperationBlockSemantics(
@@ -3013,9 +3014,21 @@ namespace wolvrix::lib::transform
         {
             capacity = estimateFlattenCapacity(design(), *top, capacityMemo, capacityStack);
         }
-        top->reserveValueCapacity(capacity.values);
-        top->reserveOperationCapacity(capacity.operations);
+        // Import and the first rewrite append helper rows to the flattened
+        // graph. Leave slack to avoid growing every column on the first append.
+        const auto withSlack = [](std::size_t count) {
+            return count + std::min<std::size_t>(count / 32, 1u << 20);
+        };
+        top->reserveValueCapacity(withSlack(capacity.values));
+        top->reserveOperationCapacity(withSlack(capacity.operations));
         top->reserveSymbolCapacity(capacity.symbols);
+        // Locations are interned once per definition, even for repeated instances.
+        std::size_t locations = 0;
+        for (const auto& entry : capacityMemo)
+            addCapacity(locations, entry.first->srcLocCount());
+        top->reserveSrcLocCapacity(locations);
+        state.srcLocImports.reserve(capacityMemo.size());
+        state.blockImports.reserve(capacityMemo.size());
         logDebug("reserved flatten values=" + std::to_string(capacity.values) +
                  " operations=" + std::to_string(capacity.operations) +
                  " symbols=" + std::to_string(capacity.symbols));

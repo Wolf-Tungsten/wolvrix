@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -661,11 +662,42 @@ namespace wolvrix::lib::core
         const SrcLocRecord record{internString(loc.file), internString(loc.origin),
                                   internString(loc.pass), internString(loc.note), loc.line,
                                   loc.column, loc.endLine, loc.endColumn};
-        if (const auto it = srcLocIds_.find(record); it != srcLocIds_.end()) return it->second;
-        const RecordId id = static_cast<RecordId>(srcLocs_.size());
-        srcLocs_.push_back(record);
-        srcLocIds_.emplace(record, id);
-        return id;
+        return internSrcLocRecord(record);
+    }
+
+    GraphPayload::RecordId* GraphPayload::findSrcLocSlot(const SrcLocRecord& record)
+    {
+        // Nearby source lines normally arrive together. Keep their index probes
+        // local, but always compare the complete record and bound collision cost.
+        const auto mask = srcLocSlots_.size() - 1;
+        const uint32_t start = record.file * 2654435761u + record.line * 5u + record.column;
+        for (uint32_t i = 0; i < 12; ++i) {
+            auto& slot = srcLocSlots_[(start + i) & mask];
+            if (!slot || srcLocs_[slot] == record) return &slot;
+        }
+        return nullptr;
+    }
+
+    GraphPayload::RecordId GraphPayload::internSrcLocRecord(const SrcLocRecord& record)
+    {
+        const auto id = static_cast<RecordId>(srcLocs_.size());
+        if (!srcLocSlots_.empty()) {
+            if (auto* slot = findSrcLocSlot(record)) {
+                if (*slot) return *slot;
+                srcLocs_.push_back(record);
+                return *slot = id;
+            }
+        }
+        const auto [entry, inserted] = srcLocIds_.try_emplace(record, id);
+        if (inserted) {
+            try {
+                srcLocs_.push_back(record);
+            } catch (...) {
+                srcLocIds_.erase(entry);
+                throw;
+            }
+        }
+        return entry->second;
     }
 
     std::size_t GraphPayload::SrcLocHash::operator()(const SrcLocRecord& loc) const noexcept
@@ -702,11 +734,7 @@ namespace wolvrix::lib::core
         record.origin = internString(source.string(sourceRecord.origin));
         record.pass = internString(source.string(sourceRecord.pass));
         record.note = internString(source.string(sourceRecord.note));
-        if (const auto it = srcLocIds_.find(record); it != srcLocIds_.end()) return it->second;
-        const RecordId result = static_cast<RecordId>(srcLocs_.size());
-        srcLocs_.push_back(record);
-        srcLocIds_.emplace(record, result);
-        return result;
+        return internSrcLocRecord(record);
     }
 
     GraphPayload::AttributeRecord GraphPayload::attribute(RecordId id) const
@@ -1292,24 +1320,12 @@ namespace wolvrix::lib::core
         }
     }
 
-    namespace {
-        template <typename Id>
-        void markLiveErased(std::vector<Id>& ids, Id erased)
-        {
-            const auto it = std::lower_bound(ids.begin(), ids.end(), erased.index,
-                [](Id id, uint32_t index) { return id.index < index; });
-            if (it == ids.end() || it->index != erased.index)
-                throw std::logic_error("live graph ID list is inconsistent");
-            // Keep the index for ordered lookup while deferring linear movement
-            // until enumeration. This marker never escapes the store.
-            it->graph = GraphId::invalid();
-        }
-    }
-
+    // Erases already clear the liveness column. Filter that column once per
+    // requested view instead of searching sparse ID lists on every erase.
     std::span<const OperationId> GraphStore::operations() const noexcept
     {
         if (operationsHaveTombstones_) {
-            std::erase_if(liveOperations_, [](OperationId id) { return !id.graph.valid(); });
+            std::erase_if(liveOperations_, [&](const OperationId& id) { return !operations_.alive_[id.index - 1]; });
             operationsHaveTombstones_ = false;
         }
         return liveOperations_;
@@ -1318,7 +1334,7 @@ namespace wolvrix::lib::core
     std::span<const ValueId> GraphStore::values() const noexcept
     {
         if (valuesHaveTombstones_) {
-            std::erase_if(liveValues_, [](ValueId id) { return !id.graph.valid(); });
+            std::erase_if(liveValues_, [&](const ValueId& id) { return !values_.alive_[id.index - 1]; });
             valuesHaveTombstones_ = false;
         }
         return liveValues_;
@@ -1474,9 +1490,15 @@ namespace wolvrix::lib::core
         std::vector<uint32_t> opRemap(operations_.size() + 1, 0);
         std::size_t valueCount = 0, opCount = 0;
         for (std::size_t i = 0; i < values_.size(); ++i)
-            if (values_[i].alive) valueRemap[i + 1] = static_cast<uint32_t>(++valueCount);
-        for (std::size_t i = 0; i < operations_.size(); ++i)
-            if (operations_[i].alive) opRemap[i + 1] = static_cast<uint32_t>(++opCount);
+            if (values_.alive_[i]) valueRemap[i + 1] = static_cast<uint32_t>(++valueCount);
+        std::size_t operands = 0, results = 0, attributes = 0;
+        for (std::size_t i = 0; i < operations_.size(); ++i) {
+            if (!operations_.alive_[i]) continue;
+            opRemap[i + 1] = static_cast<uint32_t>(++opCount);
+            operands += operations_.operands_[i].size();
+            results += operations_.results_[i].size();
+            attributes += operations_.attrs_[i].size();
+        }
 
         const auto remapValue = [&](ValueId value) {
             value.assertGraph(graphId_);
@@ -1513,12 +1535,23 @@ namespace wolvrix::lib::core
             return next.storeSemanticIds(std::span<const SemanticId>(
                 sourceIds.data() + range.offset, range.count));
         };
-        next.reserveValues(valueCount);
-        next.reserveOperations(opCount);
-        next.reserveSymbols(valueCount + opCount);
+        // Keep some space for the next rewrite. The pool sizes are exact
+        // for the surviving slices, including repeated uses of an operand.
+        next.reserveValues(valueCount + (sortPorts ? 0 : valueCount / 16));
+        next.reserveOperations(opCount + (sortPorts ? 0 : opCount / 16));
+        next.reserveSymbols(symbols_ ? symbolIndex_.size() : sparseSymbols_.size());
+        next.topology_->operands.reserve(operands);
+        next.topology_->operandUseIndices.reserve(operands);
+        next.topology_->users.reserve(operands);
+        next.topology_->results.reserve(results);
+        next.topology_->attrs.reserve(attributes);
+        next.attrKeys_.reserve(attributes + 1);
+        next.attrTags_.reserve(attributes + 1);
+        next.attrPayloads_.reserve(attributes + 1);
+        next.reserveSrcLocRecords(std::min(valueCount + opCount, srcLocs_.size() - 1));
         for (std::size_t i = 0; i < values_.size(); ++i) {
+            if (!values_.alive_[i]) continue;
             const auto source = values_[i];
-            if (!source.alive) continue;
             auto value = next.values_.emplace_back();
             value.symbol = source.symbol;
             value.width = source.width;
@@ -1539,8 +1572,8 @@ namespace wolvrix::lib::core
                 next.bindSymbol(value.symbol, SymbolKind::kValue, valueRemap[i + 1], "Value");
         }
         for (std::size_t i = 0; i < operations_.size(); ++i) {
+            if (!operations_.alive_[i]) continue;
             const auto source = operations_[i];
-            if (!source.alive) continue;
             auto operation = next.operations_.emplace_back();
             operation.kind = source.kind;
             operation.symbol = source.symbol;
@@ -1606,7 +1639,8 @@ namespace wolvrix::lib::core
 
     void GraphStore::reserveSymbols(std::size_t count)
     {
-        symbolIndex_.reserve(count);
+        if (symbols_) symbolIndex_.reserve(count);
+        else sparseSymbols_.reserve(count);
     }
 
     void GraphStore::reserveOpOperands(OperationId op, std::size_t count)
@@ -2166,11 +2200,11 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseOp(OperationId op)
     {
         const std::size_t opIdx = opIndex(op);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             return false;
         }
-        const auto &results = operations_[opIdx].results;
+        const auto &results = operations_.results_[opIdx];
         for (const auto &result : results)
         {
             if (countValueUses(result, op) != 0)
@@ -2181,19 +2215,18 @@ namespace wolvrix::lib::core
         for (const auto &result : results)
         {
             const std::size_t valIdx = valueIndex(result);
-            if (values_[valIdx].definingOp == op)
+            if (values_.definingOp_[valIdx] == op)
             {
-                values_[valIdx].definingOp = OperationId::invalid();
+                values_.definingOp_[valIdx] = OperationId::invalid();
             }
         }
-        removeOpUses(op, operations_[opIdx].operands);
-        const SymbolId symbol = operations_[opIdx].symbol;
+        removeOpUses(op, operations_.operands_[opIdx]);
+        const SymbolId symbol = operations_.symbol_[opIdx];
         if (symbol.valid())
         {
             unbindSymbol(symbol, SymbolKind::kOperation, static_cast<uint32_t>(opIdx + 1));
         }
-        operations_[opIdx].alive = false;
-        markLiveErased(liveOperations_, op);
+        operations_.alive_[opIdx] = false;
         operationsHaveTombstones_ = true;
         return true;
     }
@@ -2201,27 +2234,26 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseOpUnchecked(OperationId op)
     {
         const std::size_t opIdx = opIndex(op);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             return false;
         }
-        const auto &results = operations_[opIdx].results;
+        const auto &results = operations_.results_[opIdx];
         for (const auto &result : results)
         {
             const std::size_t valIdx = valueIndex(result);
-            if (values_[valIdx].definingOp == op)
+            if (values_.definingOp_[valIdx] == op)
             {
-                values_[valIdx].definingOp = OperationId::invalid();
+                values_.definingOp_[valIdx] = OperationId::invalid();
             }
         }
-        removeOpUses(op, operations_[opIdx].operands);
-        const SymbolId symbol = operations_[opIdx].symbol;
+        removeOpUses(op, operations_.operands_[opIdx]);
+        const SymbolId symbol = operations_.symbol_[opIdx];
         if (symbol.valid())
         {
             unbindSymbol(symbol, SymbolKind::kOperation, static_cast<uint32_t>(opIdx + 1));
         }
-        operations_[opIdx].alive = false;
-        markLiveErased(liveOperations_, op);
+        operations_.alive_[opIdx] = false;
         operationsHaveTombstones_ = true;
         return true;
     }
@@ -2229,11 +2261,11 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseOp(OperationId op, std::span<const ValueId> replacementResults)
     {
         const std::size_t opIdx = opIndex(op);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             return false;
         }
-        const auto &results = operations_[opIdx].results;
+        const auto &results = operations_.results_[opIdx];
         if (replacementResults.size() != results.size())
         {
             return false;
@@ -2241,7 +2273,7 @@ namespace wolvrix::lib::core
         for (const auto &value : replacementResults)
         {
             const std::size_t valIdx = valueIndex(value);
-            if (!values_[valIdx].alive)
+            if (!values_.alive_[valIdx])
             {
                 throw std::runtime_error("Replacement value is erased");
             }
@@ -2259,19 +2291,18 @@ namespace wolvrix::lib::core
         for (const auto &result : results)
         {
             const std::size_t valIdx = valueIndex(result);
-            if (values_[valIdx].definingOp == op)
+            if (values_.definingOp_[valIdx] == op)
             {
-                values_[valIdx].definingOp = OperationId::invalid();
+                values_.definingOp_[valIdx] = OperationId::invalid();
             }
         }
-        removeOpUses(op, operations_[opIdx].operands);
-        const SymbolId symbol = operations_[opIdx].symbol;
+        removeOpUses(op, operations_.operands_[opIdx]);
+        const SymbolId symbol = operations_.symbol_[opIdx];
         if (symbol.valid())
         {
             unbindSymbol(symbol, SymbolKind::kOperation, static_cast<uint32_t>(opIdx + 1));
         }
-        operations_[opIdx].alive = false;
-        markLiveErased(liveOperations_, op);
+        operations_.alive_[opIdx] = false;
         operationsHaveTombstones_ = true;
         return true;
     }
@@ -2279,7 +2310,7 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseValue(ValueId value)
     {
         const std::size_t valIdx = valueIndex(value);
-        if (!values_[valIdx].alive)
+        if (!values_.alive_[valIdx])
         {
             return false;
         }
@@ -2287,7 +2318,7 @@ namespace wolvrix::lib::core
         {
             return false;
         }
-        if (values_[valIdx].isInput || values_[valIdx].isOutput)
+        if (values_.isInput_[valIdx] || values_.isOutput_[valIdx])
         {
             return false;
         }
@@ -2298,18 +2329,17 @@ namespace wolvrix::lib::core
                 return false;
             }
         }
-        if (values_[valIdx].definingOp.valid())
+        if (values_.definingOp_[valIdx].valid())
         {
             return false;
         }
-        const SymbolId symbol = values_[valIdx].symbol;
+        const SymbolId symbol = values_.symbol_[valIdx];
         if (symbol.valid())
         {
             unbindSymbol(symbol, SymbolKind::kValue, static_cast<uint32_t>(valIdx + 1));
         }
         valueUsers_[valIdx].clear();
-        values_[valIdx].alive = false;
-        markLiveErased(liveValues_, value);
+        values_.alive_[valIdx] = false;
         valuesHaveTombstones_ = true;
         return true;
     }
@@ -2317,11 +2347,11 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseValueUnchecked(ValueId value)
     {
         const std::size_t valIdx = valueIndex(value);
-        if (!values_[valIdx].alive)
+        if (!values_.alive_[valIdx])
         {
             return false;
         }
-        if (values_[valIdx].isInput || values_[valIdx].isOutput)
+        if (values_.isInput_[valIdx] || values_.isOutput_[valIdx])
         {
             return false;
         }
@@ -2332,17 +2362,16 @@ namespace wolvrix::lib::core
                 return false;
             }
         }
-        if (values_[valIdx].definingOp.valid())
+        if (values_.definingOp_[valIdx].valid())
         {
             return false;
         }
-        const SymbolId symbol = values_[valIdx].symbol;
+        const SymbolId symbol = values_.symbol_[valIdx];
         if (symbol.valid())
         {
             unbindSymbol(symbol, SymbolKind::kValue, static_cast<uint32_t>(valIdx + 1));
         }
-        values_[valIdx].alive = false;
-        markLiveErased(liveValues_, value);
+        values_.alive_[valIdx] = false;
         valuesHaveTombstones_ = true;
         return true;
     }
@@ -2653,14 +2682,14 @@ namespace wolvrix::lib::core
     bool GraphStore::eraseAttr(OperationId op, std::string_view key)
     {
         const std::size_t opIdx = opIndex(op);
-        if (!operations_[opIdx].alive)
+        if (!operations_.alive_[opIdx])
         {
             return false;
         }
-        auto &attrs = operations_[opIdx].attrs;
+        auto &attrs = operations_.attrs_[opIdx];
         for (auto it = attrs.begin(); it != attrs.end(); ++it)
         {
-            if (string(attribute(*it).key) == key)
+            if (string(attrKeys_[*it]) == key)
             {
                 attrs.erase(it);
                 return true;
@@ -2757,7 +2786,7 @@ namespace wolvrix::lib::core
         {
             return;
         }
-        if (symbolIndex_.find(sym.value) != symbolIndex_.end())
+        if (symbolBinding(sym))
         {
             throw std::runtime_error("Operation symbol already bound to value or operation");
         }
@@ -2782,7 +2811,7 @@ namespace wolvrix::lib::core
         {
             return;
         }
-        if (symbolIndex_.find(sym.value) != symbolIndex_.end())
+        if (symbolBinding(sym))
         {
             throw std::runtime_error("Value symbol already bound to value or operation");
         }
@@ -2804,31 +2833,20 @@ namespace wolvrix::lib::core
         throw std::runtime_error("Clearing value symbol is not allowed");
     }
 
-    namespace {
-        template <typename Id>
-        [[noreturn]] void invalidIndex(Id id, GraphId graph, const char* message) {
-            id.assertGraph(graph);
-            throw std::runtime_error(message);
-        }
+    void GraphStore::invalidIndex(ValueId value) const
+    {
+        value.assertGraph(graphId_);
+        throw std::runtime_error("ValueId out of range");
     }
 
-    // Unsigned subtraction puts invalid zero IDs past the end. Keep the
-    // detailed graph diagnostics on the exceptional path of every lookup.
-    std::size_t GraphStore::valueIndex(ValueId value) const
+    void GraphStore::invalidIndex(OperationId op) const
     {
-        const auto row = std::size_t(value.index) - 1;
-        if (row < values_.size() && graphId_.valid() && value.graph == graphId_) [[likely]]
-            return row;
-        invalidIndex(value, graphId_, "ValueId out of range");
+        op.assertGraph(graphId_);
+        throw std::runtime_error("OperationId out of range");
     }
 
-    std::size_t GraphStore::opIndex(OperationId op) const
-    {
-        const auto row = std::size_t(op.index) - 1;
-        if (row < operations_.size() && graphId_.valid() && op.graph == graphId_) [[likely]]
-            return row;
-        invalidIndex(op, graphId_, "OperationId out of range");
-    }
+    void GraphStore::erasedValue() { throw std::runtime_error("ValueId refers to erased value"); }
+    void GraphStore::erasedOperation() { throw std::runtime_error("OperationId refers to erased operation"); }
 
     bool GraphStore::valueAlive(ValueId value) const
     {
@@ -2921,7 +2939,7 @@ namespace wolvrix::lib::core
         }
         const std::size_t fromIdx = valueIndex(from);
         const std::size_t toIdx = valueIndex(to);
-        if (!values_[fromIdx].alive || !values_[toIdx].alive)
+        if (!values_.alive_[fromIdx] || !values_.alive_[toIdx])
         {
             throw std::runtime_error("replaceAllUses requires live values");
         }
@@ -2930,11 +2948,10 @@ namespace wolvrix::lib::core
             skipOp->assertGraph(graphId_);
         }
 
-        std::vector<ValueUser> users = valueUsers_[fromIdx];
-        valueUsers_[fromIdx].clear();
-        valueUsers_[fromIdx].reserve(users.size());
-        auto &destination = valueUsers_[toIdx];
-        const std::size_t required = destination.size() + users.size();
+        auto& source = valueUsers_[fromIdx];
+        if (source.empty()) return;
+        auto& destination = valueUsers_[toIdx];
+        const std::size_t required = destination.size() + source.size();
         if (required > destination.capacity())
         {
             // Repeated aliases often converge on one clock, enable or constant.
@@ -2942,6 +2959,15 @@ namespace wolvrix::lib::core
             destination.reserve(std::max(required, destination.capacity() * 2));
         }
 
+        // Reserve before borrowing the source: both slices can share an arena.
+        // The skip case refills the source, so it still needs a snapshot.
+        std::vector<ValueUser> saved;
+        std::span<const ValueUser> users = source;
+        if (skipOp || fromIdx == toIdx) {
+            saved.assign(users.begin(), users.end());
+            users = saved;
+            source.clear();
+        }
         for (const auto &user : users)
         {
             if (skipOp && user.operation == *skipOp)
@@ -2950,11 +2976,11 @@ namespace wolvrix::lib::core
                 continue;
             }
             const std::size_t opIdx = opIndex(user.operation);
-            if (!operations_[opIdx].alive)
+            if (!operations_.alive_[opIdx])
             {
                 continue;
             }
-            auto &operands = operations_[opIdx].operands;
+            auto &operands = operations_.operands_[opIdx];
             if (user.operandIndex >= operands.size())
             {
                 throw std::runtime_error("Value use-list out of sync with operands");
@@ -2966,49 +2992,46 @@ namespace wolvrix::lib::core
             operands[user.operandIndex] = to;
             addValueUser(to, user.operation, user.operandIndex);
         }
+        if (saved.empty()) source.clear();
     }
 
     void GraphStore::recomputePortFlags()
     {
-        for (std::size_t valueIndex = 0; valueIndex < values_.size(); ++valueIndex)
-        {
-            auto value = values_[valueIndex];
-            value.isInput = false;
-            value.isOutput = false;
-            value.isInout = false;
-        }
+        std::ranges::fill(values_.isInput_, 0);
+        std::ranges::fill(values_.isOutput_, 0);
+        std::ranges::fill(values_.isInout_, 0);
         for (const auto &port : inputPorts_)
         {
             const std::size_t valIdx = valueIndex(port.value);
-            if (!values_[valIdx].alive)
+            if (!values_.alive_[valIdx])
             {
                 throw std::runtime_error("Input port references erased value");
             }
-            values_[valIdx].isInput = true;
+            values_.isInput_[valIdx] = true;
         }
         for (const auto &port : outputPorts_)
         {
             const std::size_t valIdx = valueIndex(port.value);
-            if (!values_[valIdx].alive)
+            if (!values_.alive_[valIdx])
             {
                 throw std::runtime_error("Output port references erased value");
             }
-            values_[valIdx].isOutput = true;
+            values_.isOutput_[valIdx] = true;
         }
         for (const auto &port : inoutPorts_)
         {
             auto markInout = [&](ValueId value)
             {
                 const std::size_t valIdx = valueIndex(value);
-                if (!values_[valIdx].alive)
+                if (!values_.alive_[valIdx])
                 {
                     throw std::runtime_error("Inout port references erased value");
                 }
-                if (values_[valIdx].isInput || values_[valIdx].isOutput)
+                if (values_.isInput_[valIdx] || values_.isOutput_[valIdx])
                 {
                     throw std::runtime_error("Inout port references value bound as input/output");
                 }
-                values_[valIdx].isInout = true;
+                values_.isInout_[valIdx] = true;
             };
             markInout(port.in);
             markInout(port.out);
@@ -3028,20 +3051,29 @@ namespace wolvrix::lib::core
         }
     }
 
+    const GraphStore::SymbolBinding* GraphStore::symbolBinding(SymbolId symbol) const noexcept
+    {
+        if (symbols_) {
+            const auto row = std::size_t(symbol.value) - 1;
+            return row < symbolIndex_.size() && symbolIndex_[row].index ? &symbolIndex_[row] : nullptr;
+        }
+        const auto found = sparseSymbols_.find(symbol.value);
+        return found == sparseSymbols_.end() ? nullptr : &found->second;
+    }
+
     void GraphStore::bindSymbol(SymbolId sym, SymbolKind kind, uint32_t index, std::string_view context)
     {
         if (!sym.valid())
         {
             throw std::runtime_error(std::string(context) + " symbol is invalid");
         }
-        auto [it, inserted] = symbolIndex_.emplace(sym.value, SymbolBinding{kind, index});
-        if (!inserted)
+        if (const auto* previous = symbolBinding(sym))
         {
-            if (it->second.kind == kind && it->second.index == index)
+            if (previous->kind == kind && previous->index == index)
             {
                 return;
             }
-            const char *owner = it->second.kind == SymbolKind::kValue ? "value" : "operation";
+            const char *owner = previous->kind == SymbolKind::kValue ? "value" : "operation";
             std::string message = std::string(context) + " symbol already bound to " + owner;
             if (symbols_ && symbols_->valid(sym))
             {
@@ -3054,6 +3086,12 @@ namespace wolvrix::lib::core
             }
             throw std::runtime_error(message);
         }
+        if (symbols_) {
+            if (symbolIndex_.size() < sym.value) symbolIndex_.resize(sym.value);
+            symbolIndex_[sym.value - 1] = {kind, index};
+        } else {
+            sparseSymbols_.emplace(sym.value, SymbolBinding{kind, index});
+        }
     }
 
     void GraphStore::unbindSymbol(SymbolId sym, SymbolKind kind, uint32_t index)
@@ -3062,16 +3100,17 @@ namespace wolvrix::lib::core
         {
             return;
         }
-        auto it = symbolIndex_.find(sym.value);
-        if (it == symbolIndex_.end())
+        const auto* previous = symbolBinding(sym);
+        if (!previous)
         {
             throw std::runtime_error("Symbol binding missing during unbind");
         }
-        if (it->second.kind != kind || it->second.index != index)
+        if (previous->kind != kind || previous->index != index)
         {
             throw std::runtime_error("Symbol binding mismatch during unbind");
         }
-        symbolIndex_.erase(it);
+        if (symbols_) symbolIndex_[sym.value - 1] = {};
+        else sparseSymbols_.erase(sym.value);
     }
 
     namespace {
@@ -3399,14 +3438,6 @@ namespace wolvrix::lib::core
         return static_cast<int32_t>(width);
     }
 
-    LogicDomain Graph::valueDomain(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.domain_[row];
-    }
-
 
     LogicalType Graph::valueLogicalType(ValueId value) const
     {
@@ -3546,6 +3577,7 @@ namespace wolvrix::lib::core
         clone.symbols_.textById_ = symbols_.textById_;
         const auto& source = *store_;
         auto& target = *clone.store_;
+        target.srcLocSlots_ = source.srcLocSlots_;
         target.srcLocIds_ = source.srcLocIds_;
         target.attrKeys_ = source.attrKeys_;
         target.attrTags_ = source.attrTags_;
@@ -3642,6 +3674,7 @@ namespace wolvrix::lib::core
         target.outputPorts_ = source.outputPorts_;
         target.inoutPorts_ = source.inoutPorts_;
         target.symbolIndex_ = source.symbolIndex_;
+        target.sparseSymbols_ = source.sparseSymbols_;
 
         clone.metadata_ = metadata_;
         clone.metadataExtension_ = metadataExtension_;
@@ -3970,6 +4003,7 @@ namespace wolvrix::lib::core
 
     void Graph::eraseSemanticBoundaryUses(ValueId value)
     {
+        if (semanticBoundaryUses_.empty()) return;
         indexSemanticBoundaryUses(BoundaryValueIndex);
         if (const auto found = semanticBoundaryValues_.find(value.index); found != semanticBoundaryValues_.end()) {
             const auto indices = found->second;
@@ -3979,6 +4013,7 @@ namespace wolvrix::lib::core
 
     void Graph::eraseSemanticBoundaryUses(OperationId operation)
     {
+        if (semanticBoundaryUses_.empty()) return;
         indexSemanticBoundaryUses(BoundaryOperationIndex);
         if (const auto found = semanticBoundaryOperations_.find(operation.index); found != semanticBoundaryOperations_.end()) {
             const auto indices = found->second;
@@ -4695,7 +4730,7 @@ namespace wolvrix::lib::core
         semanticTree_->renameNode(id, parent, name);
     }
 
-    std::string Graph::validateUseLists() const
+    std::string Graph::validateUseLists(std::size_t threads) const
     {
         const auto& operations = store_->operations_;
         const auto& values = store_->values_;
@@ -4716,55 +4751,85 @@ namespace wolvrix::lib::core
             return fail(0, 0, 0, "operation columns have different lengths");
         if (valueUsers.size() != values.size() || values.alive_.size() != values.size())
             return fail(0, 0, 0, "value columns have different lengths");
-        for (std::size_t row = 0; row < operations.size(); ++row) {
-            const auto& operands = operations.operands_[row];
-            const auto& indices = operations.operandUseIndices_[row];
-            if (!operations.alive_[row]) {
-                if (!indices.empty()) return fail(row + 1, 0, 0, "dead operation retains operand use indices");
-                continue;
+        const auto checkOperations = [&](std::size_t begin, std::size_t end) -> std::string {
+            for (std::size_t row = begin; row < end; ++row) {
+                const auto& operands = operations.operands_[row];
+                const auto& indices = operations.operandUseIndices_[row];
+                if (!operations.alive_[row]) {
+                    if (!indices.empty()) return fail(row + 1, 0, 0, "dead operation retains operand use indices");
+                    continue;
+                }
+                if (!validStorage(operands) || !validStorage(indices))
+                    return fail(row + 1, 0, 0, "operand or use-index storage is out of range");
+                if (operands.size() != indices.size())
+                    return fail(row + 1, 0, 0, "operand and use-index counts differ");
+                const OperationId operation{static_cast<uint32_t>(row + 1), 0, graphId_};
+                for (std::size_t index = 0; index < operands.size(); ++index) {
+                    const auto value = operands[index];
+                    if (value.graph != graphId_ || value.generation || !value.index || value.index > values.size())
+                        return fail(row + 1, value.index, index, "operand has an invalid ValueId");
+                    if (!values.alive_[value.index - 1])
+                        return fail(row + 1, value.index, index, "operand refers to a dead value");
+                    const auto& users = valueUsers[value.index - 1];
+                    if (!validStorage(users)) return fail(row + 1, value.index, index, "user storage is out of range");
+                    const auto slot = indices[index];
+                    if (slot >= users.size()) return fail(row + 1, value.index, index, "operand use slot is out of range");
+                    if (users[slot].operation != operation || users[slot].operandIndex != index)
+                        return fail(row + 1, value.index, index, "operand use slot points to a different use");
+                }
             }
-            if (!validStorage(operands) || !validStorage(indices))
-                return fail(row + 1, 0, 0, "operand or use-index storage is out of range");
-            if (operands.size() != indices.size())
-                return fail(row + 1, 0, 0, "operand and use-index counts differ");
-            const OperationId operation{static_cast<uint32_t>(row + 1), 0, graphId_};
-            for (std::size_t index = 0; index < operands.size(); ++index) {
-                const auto value = operands[index];
-                if (value.graph != graphId_ || value.generation || !value.index || value.index > values.size())
-                    return fail(row + 1, value.index, index, "operand has an invalid ValueId");
-                if (!values.alive_[value.index - 1])
-                    return fail(row + 1, value.index, index, "operand refers to a dead value");
-                const auto& users = valueUsers[value.index - 1];
-                if (!validStorage(users)) return fail(row + 1, value.index, index, "user storage is out of range");
-                const auto slot = indices[index];
-                if (slot >= users.size()) return fail(row + 1, value.index, index, "operand use slot is out of range");
-                if (users[slot].operation != operation || users[slot].operandIndex != index)
-                    return fail(row + 1, value.index, index, "operand use slot points to a different use");
+            return {};
+        };
+        const auto checkValues = [&](std::size_t begin, std::size_t end) -> std::string {
+            for (std::size_t row = begin; row < end; ++row) {
+                const auto& users = valueUsers[row];
+                if (!validStorage(users)) return fail(0, row + 1, 0, "user storage is out of range");
+                if (!values.alive_[row] && !users.empty())
+                    return fail(users[0].operation.index, row + 1, users[0].operandIndex, "dead value retains uses");
+                const ValueId value{static_cast<uint32_t>(row + 1), 0, graphId_};
+                for (std::size_t slot = 0; slot < users.size(); ++slot) {
+                    const auto& user = users[slot];
+                    const auto operation = user.operation;
+                    const auto index = user.operandIndex;
+                    if (operation.graph != graphId_ || operation.generation || !operation.index ||
+                        operation.index > operations.size())
+                        return fail(operation.index, row + 1, index, "use has an invalid OperationId");
+                    const auto opRow = operation.index - 1;
+                    if (!operations.alive_[opRow]) return fail(operation.index, row + 1, index, "use refers to a dead operation");
+                    const auto& operands = operations.operands_[opRow];
+                    if (index >= operands.size() || operands[index] != value)
+                        return fail(operation.index, row + 1, index, "use does not refer back to this value");
+                    if (operations.operandUseIndices_[opRow][index] != slot)
+                        return fail(operation.index, row + 1, index, "use does not refer back to its slot");
+                }
             }
+            return {};
+        };
+        // Reverse checks dereference operand slots validated by the first sweep.
+        // Wait for all ranges and report the first mismatch in serial row order.
+        constexpr std::size_t chunk = 32768;
+        threads = std::min(threads, std::max(operations.size(), values.size()) / chunk);
+        if (threads < 2) {
+            if (auto issue = checkOperations(0, operations.size()); !issue.empty()) return issue;
+            return checkValues(0, values.size());
         }
-        for (std::size_t row = 0; row < values.size(); ++row) {
-            const auto& users = valueUsers[row];
-            if (!validStorage(users)) return fail(0, row + 1, 0, "user storage is out of range");
-            if (!values.alive_[row] && !users.empty())
-                return fail(users[0].operation.index, row + 1, users[0].operandIndex, "dead value retains uses");
-            const ValueId value{static_cast<uint32_t>(row + 1), 0, graphId_};
-            for (std::size_t slot = 0; slot < users.size(); ++slot) {
-                const auto& user = users[slot];
-                const auto operation = user.operation;
-                const auto index = user.operandIndex;
-                if (operation.graph != graphId_ || operation.generation || !operation.index ||
-                    operation.index > operations.size())
-                    return fail(operation.index, row + 1, index, "use has an invalid OperationId");
-                const auto opRow = operation.index - 1;
-                if (!operations.alive_[opRow]) return fail(operation.index, row + 1, index, "use refers to a dead operation");
-                const auto& operands = operations.operands_[opRow];
-                if (index >= operands.size() || operands[index] != value)
-                    return fail(operation.index, row + 1, index, "use does not refer back to this value");
-                if (operations.operandUseIndices_[opRow][index] != slot)
-                    return fail(operation.index, row + 1, index, "use does not refer back to its slot");
+        detail::BlockExecutor pool(threads);
+        const auto check = [&](std::size_t count, const auto& inspect) -> std::string {
+            std::vector<std::string> issues((count + chunk - 1) / chunk);
+            try {
+                for (std::size_t i = 0; i < issues.size(); ++i)
+                    pool.submit([&, i] { issues[i] = inspect(i * chunk, std::min(count, (i + 1) * chunk)); });
+            } catch (...) {
+                pool.wait(); // Keep captured issue slots alive until queued tasks drain.
+                throw;
             }
-        }
-        return {};
+            pool.wait();
+            for (const auto& issue : issues)
+                if (!issue.empty()) return issue;
+            return {};
+        };
+        if (auto issue = check(operations.size(), checkOperations); !issue.empty()) return issue;
+        return check(values.size(), checkValues);
     }
 
     std::vector<std::string> Graph::validateSemanticTree() const
@@ -4986,7 +5051,12 @@ namespace wolvrix::lib::core
         const std::size_t row = builder.valueIndex(value);
         if (!ids.empty() && !builder.valueAlive(value))
             throw std::invalid_argument("Semantic Node anchor is not live");
-        const auto update = prepareSemanticMembers(semanticTree(), valueSemanticIds(value), ids);
+        const auto previous = valueSemanticIds(value);
+        if (previous.empty() && ids.empty()) {
+            builder.values_.semantics_[row] = {};
+            return;
+        }
+        const auto update = prepareSemanticMembers(semanticTree(), previous, ids);
         if (semanticNodeObserver_) {
             for (const auto id : update.removed) semanticNodeObserver_->beforeNodeChange(id);
             for (const auto id : update.added) semanticNodeObserver_->beforeNodeChange(id);
@@ -5064,7 +5134,12 @@ namespace wolvrix::lib::core
         const std::size_t row = builder.opIndex(op);
         if (!ids.empty() && !builder.opAlive(op))
             throw std::invalid_argument("Semantic Node operation is not live");
-        const auto update = prepareSemanticMembers(semanticTree(), opSemanticIds(op), ids);
+        const auto previous = opSemanticIds(op);
+        if (previous.empty() && ids.empty()) {
+            builder.operations_.semantics_[row] = {};
+            return;
+        }
+        const auto update = prepareSemanticMembers(semanticTree(), previous, ids);
         if (semanticNodeObserver_) {
             for (const auto id : update.removed) semanticNodeObserver_->beforeNodeChange(id);
             for (const auto id : update.added) semanticNodeObserver_->beforeNodeChange(id);
@@ -5405,7 +5480,7 @@ namespace wolvrix::lib::core
             owner_->touch();
             compacted_ = false;
         }
-        return store_->symbolIndex_.contains(symbol.value) ? SymbolId::invalid() : symbol;
+        return store_->symbolBinding(symbol) ? SymbolId::invalid() : symbol;
     }
 
 
@@ -5862,7 +5937,7 @@ namespace wolvrix::lib::core
     void Graph::appendValueBlock(const Graph& source, std::span<const ValueId> sourceValues,
                                   std::span<const SymbolId> symbols, std::span<ValueId> output,
                                   SrcLocImportContext& context, std::size_t threads,
-                                  bool retainSourceColumns)
+                                  bool retainSourceColumns, BlockScratch* scratch)
     {
         if (this == &source) throw std::invalid_argument("cannot append a graph block to itself");
         const std::size_t count = sourceValues.size();
@@ -5877,29 +5952,45 @@ namespace wolvrix::lib::core
             std::count_if(symbols.begin(), symbols.end(), [](SymbolId symbol) { return symbol.valid(); }));
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> bindings;
         bindings.reserve(symbolCount);
-        std::vector<std::size_t> rows(count);
+        BlockScratch local;
+        auto& buffers = scratch ? *scratch : local;
+        auto& rows = buffers.rows;
+        rows.resize(count);
         for (std::size_t i = 0; i < count; ++i) {
             rows[i] = input.valueIndex(sourceValues[i]);
             if (!input.values_[rows[i]].alive) throw std::runtime_error("ValueId refers to erased value");
             if (symbols[i].valid()) target.validateSymbol(symbols[i], "Value");
             if (symbols[i].valid() &&
-                (target.symbolIndex_.contains(symbols[i].value) || !bindings.insert(symbols[i].value).second))
+                (target.symbolBinding(symbols[i]) || !bindings.insert(symbols[i].value).second))
                 throw std::invalid_argument("value block symbol already bound");
         }
         if (!count) return;
         mutableStore();
-        std::vector<GraphPayload::RecordId> locations(count), shapes(count);
-        std::vector<GraphPayload::RecordId> shapeMap(input.topology_->shapes.ranges.size(), 0);
-        for (std::size_t i = 0; i < count; ++i) {
-            const std::size_t row = rows[i];
-            locations[i] = importSrcLoc(source, input.values_.srcLoc_[row], context);
-            const auto shape = input.values_.shape_[row];
-            if (shape && !shapeMap[shape])
-                shapeMap[shape] = target.topology_->shapes.intern(input.topology_->shapes.shape(shape));
-            shapes[i] = shapeMap[shape];
+        prepareSrcLocImport(source, context);
+        auto& locations = buffers.locations;
+        const bool hasLocations = input.srcLocs_.size() > 1;
+        if (hasLocations) {
+            locations.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto id = input.values_.srcLoc_[rows[i]];
+                locations[i] = !id ? 0 : id < context.records_.size() && context.records_[id]
+                    ? context.records_[id] : importPreparedSrcLoc(source, id, context);
+            }
+        }
+        auto& shapes = buffers.shapes;
+        const bool hasShapes = input.topology_->shapes.ranges.size() > 1;
+        if (hasShapes) {
+            shapes.resize(count);
+            auto& shapeMap = buffers.shapeMap;
+            shapeMap.assign(input.topology_->shapes.ranges.size(), 0);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto shape = input.values_.shape_[rows[i]];
+                if (shape && !shapeMap[shape])
+                    shapeMap[shape] = target.topology_->shapes.intern(input.topology_->shapes.shape(shape));
+                shapes[i] = shapeMap[shape];
+            }
         }
         target.reserveValues(base + count);
-        target.symbolIndex_.reserve(target.symbolIndex_.size() + symbolCount);
         auto& values = target.values_;
         const std::size_t size = base + count;
         values.symbol_.resize(size);
@@ -5940,8 +6031,8 @@ namespace wolvrix::lib::core
                     values.type_[to] = input.values_.type_[from];
                     values.domain_[to] = input.values_.domain_[from];
                 }
-                values.shape_[to] = shapes[i];
-                values.srcLoc_[to] = locations[i];
+                if (hasShapes) values.shape_[to] = shapes[i];
+                if (hasLocations) values.srcLoc_[to] = locations[i];
                 target.valueUsers_[to].bind(target.topology_->users);
                 const ValueId id{static_cast<uint32_t>(to + 1), 0, graphId_};
                 output[i] = target.liveValues_[liveBase + i] = id;
@@ -5963,7 +6054,7 @@ namespace wolvrix::lib::core
     void Graph::appendOperationBlock(const Graph& source, std::span<const OperationId> sourceOps,
                                       std::span<const SymbolId> symbols, std::span<OperationId> output,
                                       SrcLocImportContext& context, std::size_t threads,
-                                      bool retainSourceColumns)
+                                      bool retainSourceColumns, BlockScratch* scratch)
     {
         if (this == &source) throw std::invalid_argument("cannot append a graph block to itself");
         const std::size_t count = sourceOps.size();
@@ -5978,22 +6069,32 @@ namespace wolvrix::lib::core
             std::count_if(symbols.begin(), symbols.end(), [](SymbolId symbol) { return symbol.valid(); }));
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> bindings;
         bindings.reserve(symbolCount);
-        std::vector<std::size_t> rows(count);
+        BlockScratch local;
+        auto& buffers = scratch ? *scratch : local;
+        auto& rows = buffers.rows;
+        rows.resize(count);
         for (std::size_t i = 0; i < count; ++i) {
             rows[i] = input.opIndex(sourceOps[i]);
             if (!input.operations_[rows[i]].alive) throw std::runtime_error("OperationId refers to erased operation");
             if (symbols[i].valid()) target.validateSymbol(symbols[i], "Operation");
             if (symbols[i].valid() &&
-                (target.symbolIndex_.contains(symbols[i].value) || !bindings.insert(symbols[i].value).second))
+                (target.symbolBinding(symbols[i]) || !bindings.insert(symbols[i].value).second))
                 throw std::invalid_argument("operation block symbol already bound");
         }
         if (!count) return;
         mutableStore();
-        std::vector<GraphPayload::RecordId> locations(count);
-        for (std::size_t i = 0; i < count; ++i)
-            locations[i] = importSrcLoc(source, input.operations_.srcLoc_[rows[i]], context);
+        prepareSrcLocImport(source, context);
+        auto& locations = buffers.locations;
+        const bool hasLocations = input.srcLocs_.size() > 1;
+        if (hasLocations) {
+            locations.resize(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto id = input.operations_.srcLoc_[rows[i]];
+                locations[i] = !id ? 0 : id < context.records_.size() && context.records_[id]
+                    ? context.records_[id] : importPreparedSrcLoc(source, id, context);
+            }
+        }
         target.reserveOperations(base + count);
-        target.symbolIndex_.reserve(target.symbolIndex_.size() + symbolCount);
         auto& operations = target.operations_;
         const std::size_t size = base + count;
         if (retainSourceColumns)
@@ -6018,7 +6119,7 @@ namespace wolvrix::lib::core
                 const std::size_t to = base + i;
                 if (!retainSourceColumns) operations.kind_[to] = input.operations_.kind_[rows[i]];
                 operations.symbol_[to] = symbols[i];
-                operations.srcLoc_[to] = locations[i];
+                if (hasLocations) operations.srcLoc_[to] = locations[i];
                 operations.operands_[to].bind(target.topology_->operands);
                 operations.operandUseIndices_[to].bind(target.topology_->operandUseIndices);
                 operations.results_[to].bind(target.topology_->results);
@@ -6040,6 +6141,16 @@ namespace wolvrix::lib::core
         }
     }
 
+    namespace {
+        template<class Id>
+        bool strictlyIncreasing(std::span<const Id> ids)
+        {
+            for (std::size_t i = 1; i < ids.size(); ++i)
+                if (ids[i - 1].index >= ids[i].index) return false;
+            return true;
+        }
+    }
+
     void Graph::setOperationBlockEdges(std::span<const OperationId> ops,
                                         std::span<const uint32_t> operandOffsets,
                                         std::span<const ValueId> operands,
@@ -6056,21 +6167,25 @@ namespace wolvrix::lib::core
         auto& target = *store_;
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> definitions;
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> operations;
+        // A monotone range proves uniqueness without a temporary hash table.
+        const bool orderedOps = strictlyIncreasing(ops);
+        const bool orderedResults = strictlyIncreasing(results);
+        if (!orderedResults) definitions.reserve(results.size());
+        if (!orderedOps) operations.reserve(ops.size());
         for (OperationId op : ops) {
             const auto row = target.operations_[target.opIndex(op)];
             if (!row.alive) throw std::runtime_error("OperationId refers to erased operation");
-            if (!operations.insert(op.index).second)
+            if (!orderedOps && !operations.insert(op.index).second)
                 throw std::invalid_argument("duplicate operation in block edges");
             if (!row.operands.empty() || !row.results.empty())
                 throw std::invalid_argument("operation block edges already set");
         }
         for (ValueId value : operands)
-            if (!target.values_[target.valueIndex(value)].alive)
+            if (!target.values_.alive_[target.valueIndex(value)])
                 throw std::runtime_error("ValueId refers to erased value");
         for (ValueId value : results) {
-            const auto row = target.values_[target.valueIndex(value)];
-            if (!row.alive) throw std::runtime_error("ValueId refers to erased value");
-            if (row.definingOp.valid() || !definitions.insert(value.index).second)
+            const auto row = target.liveValueRow(value);
+            if (target.values_.definingOp_[row].valid() || (!orderedResults && !definitions.insert(value.index).second))
                 throw std::invalid_argument("operation block result already has defining op");
         }
         if (ops.empty()) return;
@@ -6130,10 +6245,13 @@ namespace wolvrix::lib::core
             throw std::invalid_argument("invalid operation block edge offsets");
         auto& target = *store_;
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> seen;
+        const bool ordered = strictlyIncreasing(ops);
+        if (!ordered) seen.reserve(ops.size());
         for (OperationId op : ops) {
             const auto row = target.operations_[target.opIndex(op)];
             if (!row.alive) throw std::runtime_error("OperationId refers to erased operation");
-            if (!seen.insert(op.index).second) throw std::invalid_argument("duplicate operation in block edges");
+            if (!ordered && !seen.insert(op.index).second)
+                throw std::invalid_argument("duplicate operation in block edges");
             if (!row.operands.empty()) throw std::invalid_argument("operation block operands already set");
         }
         for (ValueId value : operands)
@@ -6171,6 +6289,21 @@ namespace wolvrix::lib::core
                 [&](const auto& owned) { return owned.get() == pool; });
         };
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> sources, destinations;
+        std::size_t rows = 0;
+        bool ordered = true;
+        uint32_t lastSource = 0, lastTarget = 0;
+        for (const auto& block : blocks) {
+            rows += block.sourceOps.size();
+            if (!ordered || block.sourceOps.empty() || block.targetOps.empty()) continue;
+            ordered = block.sourceOps.front().index > lastSource && block.targetOps.front().index > lastTarget &&
+                      strictlyIncreasing(block.sourceOps) && strictlyIncreasing(block.targetOps);
+            lastSource = block.sourceOps.back().index;
+            lastTarget = block.targetOps.back().index;
+        }
+        if (!ordered) {
+            sources.reserve(rows);
+            destinations.reserve(rows);
+        }
         for (const auto& block : blocks) {
             if (block.sourceOps.size() != block.targetOps.size())
                 throw std::invalid_argument("topology block column lengths differ");
@@ -6179,18 +6312,18 @@ namespace wolvrix::lib::core
                 const auto to = target.operations_[target.opIndex(block.targetOps[i])];
                 if (!from.alive || !to.alive)
                     throw std::runtime_error("OperationId refers to erased operation");
-                if (!sources.insert(block.sourceOps[i].index).second ||
-                    !destinations.insert(block.targetOps[i].index).second)
+                if (!ordered && (!sources.insert(block.sourceOps[i].index).second ||
+                                 !destinations.insert(block.targetOps[i].index).second))
                     throw std::invalid_argument("duplicate operation in topology blocks");
                 if (!to.operands.empty() || to.results.size() != from.results.size())
                     throw std::invalid_argument("topology target requires empty operands and published results");
                 if (!ownedPool(from.operands.backingPool()) || !ownedPool(from.results.backingPool()))
                     throw std::invalid_argument("topology slice has no source owner");
                 for (ValueId value : from.operands) {
-                    if (!input.values_[input.valueIndex(value)].alive || value.index >= mappedValues.size())
+                    if (!input.values_.alive_[input.valueIndex(value)] || value.index >= mappedValues.size())
                         throw std::invalid_argument("invalid topology source value");
                     const auto mapped = mappedValues[value.index];
-                    if (!target.values_[target.valueIndex(mapped)].alive)
+                    if (!target.values_.alive_[target.valueIndex(mapped)])
                         throw std::runtime_error("ValueId refers to erased value");
                 }
             }
@@ -6426,7 +6559,7 @@ namespace wolvrix::lib::core
 
         // Source locations are imported on the actual live value/op copy.
         // Records belonging only to erased or overwritten rows never migrate.
-        locations.records_.clear();
+        locations.records_.assign(input.srcLocs_.size(), 0);
         locations.source_ = source.store_;
         locations.target_ = store_;
         locations.sourceEpoch_ = source.srcLocEpoch_;
@@ -6451,6 +6584,7 @@ namespace wolvrix::lib::core
         const auto& input = *source.store_;
         std::size_t count = 0;
         slang::flat_hash_set<uint32_t, std::hash<uint32_t>> destinations;
+        destinations.reserve(sourceOps.size());
         for (std::size_t i = 0; i < sourceOps.size(); ++i) {
             const auto from = input.operations_[input.opIndex(sourceOps[i])];
             const auto to = target.operations_[target.opIndex(targetOps[i])];
@@ -6510,7 +6644,7 @@ namespace wolvrix::lib::core
                                                 detail::BlockExecutor& executor)
     {
         struct Range {
-            const OperationBlockImport* block;
+            OperationBlockImport block;
             std::size_t recordBase;
             std::size_t sliceBase;
             std::size_t count;
@@ -6519,7 +6653,7 @@ namespace wolvrix::lib::core
         ranges.reserve(blocks.size());
         auto& target = *store_;
         std::size_t records = 0;
-        slang::flat_hash_set<uint32_t, std::hash<uint32_t>> destinations;
+        std::vector<uint8_t> destinations(target.operations_.size());
         for (const auto& block : blocks) {
             if (!block.source || !block.context || block.source == this ||
                 block.sourceOps.size() != block.targetOps.size())
@@ -6531,19 +6665,30 @@ namespace wolvrix::lib::core
                 store_.owner_before(context.target_) || context.sourceEpoch_ != source.srcLocEpoch_ ||
                 context.targetEpoch_ != srcLocEpoch_ || context.sourceMutation_ != source.mutationEpoch_)
                 throw std::invalid_argument("attribute block import context is stale");
-            std::size_t count = 0;
-            for (std::size_t i = 0; i < block.sourceOps.size(); ++i) {
-                const auto from = source.store_->operations_[source.store_->opIndex(block.sourceOps[i])];
-                const auto to = target.operations_[target.opIndex(block.targetOps[i])];
-                if (!from.alive || !to.alive) throw std::runtime_error("OperationId refers to erased operation");
-                if (!to.attrs.empty()) throw std::invalid_argument("operation block attributes already set");
-                if (!destinations.insert(block.targetOps[i].index).second)
-                    throw std::invalid_argument("duplicate operation in attribute blocks");
-                count += from.attrs.size();
+            const auto& input = *source.store_;
+            // Preflight all destinations in original order. Only the payload copy
+            // runs in parallel, into disjoint preassigned record and slice ranges.
+            constexpr std::size_t chunk = 16384;
+            for (std::size_t start = 0; start < block.sourceOps.size(); start += chunk) {
+                const auto length = std::min(chunk, block.sourceOps.size() - start);
+                std::size_t count = 0;
+                for (std::size_t i = start; i < start + length; ++i) {
+                    const auto from = input.opIndex(block.sourceOps[i]);
+                    const auto to = target.opIndex(block.targetOps[i]);
+                    if (!input.operations_.alive_[from] || !target.operations_.alive_[to])
+                        throw std::runtime_error("OperationId refers to erased operation");
+                    if (!target.operations_.attrs_[to].empty())
+                        throw std::invalid_argument("operation block attributes already set");
+                    if (std::exchange(destinations[to], 1))
+                        throw std::invalid_argument("duplicate operation in attribute blocks");
+                    count += input.operations_.attrs_[from].size();
+                }
+                if (!count) continue;
+                ranges.push_back({{block.source, block.sourceOps.subspan(start, length),
+                                   block.targetOps.subspan(start, length), block.context},
+                                  target.attrKeys_.size() + records, target.topology_->attrs.size() + records, count});
+                records += count;
             }
-            ranges.push_back({&block, target.attrKeys_.size() + records,
-                               target.topology_->attrs.size() + records, count});
-            records += count;
         }
         if (records > std::numeric_limits<uint32_t>::max() - target.attrKeys_.size())
             throw std::length_error("attribute block record capacity");
@@ -6555,15 +6700,16 @@ namespace wolvrix::lib::core
         target.topology_->attrs.resize(target.topology_->attrs.size() + records);
         for (const auto& range : ranges) {
             executor.submit([&, range] {
-                const auto& block = *range.block;
+                const auto& block = range.block;
                 const auto& input = *block.source->store_;
                 std::size_t position = 0;
                 auto& ids = target.topology_->attrs;
                 for (std::size_t i = 0; i < block.sourceOps.size(); ++i) {
-                    const auto from = input.operations_[block.sourceOps[i].index - 1];
-                    auto to = target.operations_[block.targetOps[i].index - 1];
-                    to.attrs.bindSlice(ids, range.sliceBase + position, from.attrs.size());
-                    for (auto id : from.attrs) {
+                    const auto& attrs = input.operations_.attrs_[block.sourceOps[i].index - 1];
+                    if (attrs.empty()) continue;
+                    auto& output = target.operations_.attrs_[block.targetOps[i].index - 1];
+                    output.bindSlice(ids, range.sliceBase + position, attrs.size());
+                    for (auto id : attrs) {
                         const auto& record = block.context->attribute(id);
                         const auto destination = range.recordBase + position;
                         target.attrKeys_[destination] = record.key;
@@ -6647,20 +6793,20 @@ namespace wolvrix::lib::core
     ValueId Graph::findValue(SymbolId symbol) const noexcept
     {
         if (!symbol.valid()) return ValueId::invalid();
-        const auto it = store_->symbolIndex_.find(symbol.value);
-        if (it == store_->symbolIndex_.end() || it->second.kind != GraphStore::SymbolKind::kValue)
+        const auto* binding = store_->symbolBinding(symbol);
+        if (!binding || binding->kind != GraphStore::SymbolKind::kValue)
             return ValueId::invalid();
-        return ValueId{it->second.index, 0, graphId_};
+        return ValueId{binding->index, 0, graphId_};
     }
 
 
     OperationId Graph::findOperation(SymbolId symbol) const noexcept
     {
         if (!symbol.valid()) return OperationId::invalid();
-        const auto it = store_->symbolIndex_.find(symbol.value);
-        if (it == store_->symbolIndex_.end() || it->second.kind != GraphStore::SymbolKind::kOperation)
+        const auto* binding = store_->symbolBinding(symbol);
+        if (!binding || binding->kind != GraphStore::SymbolKind::kOperation)
             return OperationId::invalid();
-        return OperationId{it->second.index, 0, graphId_};
+        return OperationId{binding->index, 0, graphId_};
     }
 
 
@@ -6679,8 +6825,15 @@ namespace wolvrix::lib::core
         const auto& payload = *store_;
         const auto row = payload.opIndex(user);
         if (!payload.operations_.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
+        // Registered keys are stable across graphs. Older or unregistered
+        // local keys still need the text comparison.
+        static const auto reg = sharedAttributeKeys().lookup("regSymbol");
+        static const auto latch = sharedAttributeKeys().lookup("latchSymbol");
+        const auto shared = key == "regSymbol" ? reg : key == "latchSymbol" ? latch : 0;
         for (const auto record : payload.operations_.attrs_[row]) {
-            if (payload.string(payload.attrKeys_[record]) != key) continue;
+            const auto attr = payload.attrKeys_[record];
+            if (shared && (attr & SharedAttributeKey) ? attr != (SharedAttributeKey | shared)
+                                                      : payload.string(attr) != key) continue;
             if (payload.attrTags_[record] != AttrValueKind::String)
                 throw std::invalid_argument("Wrong attribute type: " + std::string(key));
             // Payload strings and symbol reservations normally share an
@@ -6711,40 +6864,8 @@ namespace wolvrix::lib::core
     }
 
 
-    int32_t Graph::valueWidth(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.width_[row];
-    }
 
 
-    bool Graph::valueSigned(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.isSigned_[row];
-    }
-
-
-    ValueType Graph::valueType(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.type_[row];
-    }
-
-
-    std::span<const int64_t> Graph::valueShape(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.pools_->shapes.shape(values.shape_[row]);
-    }
 
 
     bool Graph::sameValueType(ValueId lhs, ValueId rhs) const
@@ -6759,40 +6880,8 @@ namespace wolvrix::lib::core
                values.shape_[a] == values.shape_[b];
     }
 
-    bool Graph::valueIsInput(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.isInput_[row];
-    }
 
 
-    bool Graph::valueIsOutput(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.isOutput_[row];
-    }
-
-
-    bool Graph::valueIsInout(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.isInout_[row];
-    }
-
-
-    OperationId Graph::valueDef(ValueId id) const
-    {
-        const auto row = store_->valueIndex(id);
-        const auto& values = store_->values_;
-        if (!values.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return values.definingOp_[row];
-    }
 
 
     std::optional<SrcLoc> Graph::valueSrcLoc(ValueId id) const
@@ -6804,31 +6893,7 @@ namespace wolvrix::lib::core
     }
 
 
-    OperationKind Graph::opKind(OperationId id) const
-    {
-        const auto row = store_->opIndex(id);
-        const auto& operations = store_->operations_;
-        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
-        return operations.kind_[row];
-    }
 
-
-    std::span<const ValueId> Graph::opOperands(OperationId id) const
-    {
-        const auto row = store_->opIndex(id);
-        const auto& operations = store_->operations_;
-        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
-        return operations.operands_[row];
-    }
-
-
-    std::span<const ValueId> Graph::opResults(OperationId id) const
-    {
-        const auto row = store_->opIndex(id);
-        const auto& operations = store_->operations_;
-        if (!operations.alive_[row]) throw std::runtime_error("OperationId refers to erased operation");
-        return operations.results_[row];
-    }
 
 
     AttrRange Graph::opAttrs(OperationId id) const { return opAttrRange(id); }
@@ -6852,13 +6917,6 @@ namespace wolvrix::lib::core
 
     Value Graph::getValue(ValueId id) const { return valueFromStore(id); }
 
-
-    std::span<const ValueUser> Graph::valueUsers(ValueId value) const
-    {
-        const auto row = store_->valueIndex(value);
-        if (!store_->values_.alive_[row]) throw std::runtime_error("ValueId refers to erased value");
-        return store_->valueUsers_[row];
-    }
 
 
     Operation Graph::getOperation(OperationId id) const { return operationFromStore(id); }
@@ -7221,7 +7279,7 @@ namespace wolvrix::lib::core
         if (builder.opAlive(op))
         {
             const std::size_t opIdx = builder.opIndex(op);
-            declaredSymbol = builder.operations_[opIdx].symbol;
+            declaredSymbol = builder.operations_.symbol_[opIdx];
             if (semanticExchangeObserver_)
                 semanticExchangeObserver_->operationRemovalPreparing(op, opSemanticIds(op));
             if (pending && !opSemanticIds(op).empty()) {
@@ -7282,7 +7340,7 @@ namespace wolvrix::lib::core
         if (builder.valueAlive(value))
         {
             const std::size_t valIdx = builder.valueIndex(value);
-            declaredSymbol = builder.values_[valIdx].symbol;
+            declaredSymbol = builder.values_.symbol_[valIdx];
         }
         bool result = builder.eraseValue(value);
         if (result)
@@ -7307,7 +7365,7 @@ namespace wolvrix::lib::core
         if (builder.valueAlive(value))
         {
             const std::size_t valIdx = builder.valueIndex(value);
-            declaredSymbol = builder.values_[valIdx].symbol;
+            declaredSymbol = builder.values_.symbol_[valIdx];
         }
         bool result = builder.eraseValueUnchecked(value);
         if (result)
@@ -7372,6 +7430,12 @@ namespace wolvrix::lib::core
                                               SrcLocImportContext& context)
     {
         if (!id) return 0;
+        prepareSrcLocImport(source, context);
+        return importPreparedSrcLoc(source, id, context);
+    }
+
+    void Graph::prepareSrcLocImport(const Graph& source, SrcLocImportContext& context)
+    {
         const bool sourceChanged = context.source_.owner_before(source.store_) ||
             source.store_.owner_before(context.source_) || context.sourceEpoch_ != source.srcLocEpoch_;
         const bool targetChanged = context.target_.owner_before(store_) ||
@@ -7385,13 +7449,23 @@ namespace wolvrix::lib::core
             context.sourceEpoch_ = source.srcLocEpoch_;
             context.targetEpoch_ = srcLocEpoch_;
         }
-        if (id >= context.records_.size()) context.records_.resize(static_cast<std::size_t>(id) + 1);
+        context.records_.resize(source.store_->srcLocs_.size());
+    }
+
+    GraphPayload::RecordId Graph::importPreparedSrcLoc(const Graph& source, GraphPayload::RecordId id,
+                                                      SrcLocImportContext& context)
+    {
+        if (!id) return 0;
+        if (id >= context.records_.size()) throw std::out_of_range("GraphStore SrcLoc id");
         auto& mapped = context.records_[id];
         if (mapped) return mapped;
         const auto importString = [&](GraphPayload::StringId sourceId) {
             if (!sourceId) return GraphPayload::StringId{0};
-            if (context.blockStrings_ && sourceId < context.blockStrings_->size())
-                if (const auto mapped = (*context.blockStrings_)[sourceId]) return mapped;
+            if (context.blockStrings_ && sourceId < context.blockStrings_->size()) {
+                auto& targetId = (*context.blockStrings_)[sourceId];
+                if (!targetId) targetId = store_->internString(source.store_->string(sourceId));
+                return targetId;
+            }
             if (const auto found = context.strings_.find(sourceId); found != context.strings_.end())
                 return found->second;
             const auto targetId = store_->internString(source.store_->string(sourceId));
@@ -7403,14 +7477,7 @@ namespace wolvrix::lib::core
         record.origin = importString(record.origin);
         record.pass = importString(record.pass);
         record.note = importString(record.note);
-        if (const auto found = store_->srcLocIds_.find(record); found != store_->srcLocIds_.end()) {
-            mapped = found->second;
-        } else {
-            const auto result = static_cast<GraphPayload::RecordId>(store_->srcLocs_.size());
-            store_->srcLocs_.push_back(record);
-            store_->srcLocIds_.emplace(record, result);
-            mapped = result;
-        }
+        mapped = store_->internSrcLocRecord(record);
         return mapped;
     }
 
@@ -7916,6 +7983,27 @@ namespace wolvrix::lib::core
     {
         GraphStore &builder = mutableStore();
         builder.reserveValues(count);
+    }
+
+    void Graph::reserveSrcLocCapacity(std::size_t count)
+    {
+        store_->reserveSrcLocRecords(count);
+    }
+
+    void GraphPayload::reserveSrcLocRecords(std::size_t count)
+    {
+        srcLocs_.reserve(count + 1);
+        // Slots never move once active. A failed probe therefore stays full,
+        // and all records in the overflow map remain reachable after appends.
+        if (!srcLocSlots_.empty()) return;
+        if (count < 4096) {
+            srcLocIds_.reserve(count);
+            return;
+        }
+        srcLocSlots_.resize(std::bit_ceil(count + count / 2));
+        for (std::size_t i = 1; i < srcLocs_.size(); ++i)
+            if (auto* slot = findSrcLocSlot(srcLocs_[i]))
+                *slot = static_cast<GraphPayload::RecordId>(i);
     }
 
     void Graph::reserveOperationCapacity(std::size_t count)

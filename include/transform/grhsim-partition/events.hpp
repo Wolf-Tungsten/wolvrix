@@ -25,6 +25,7 @@ struct DetectorIdentity {
     core::ValueId source;
     core::ValueId root;
     core::OperationId representative;
+    bool operator==(const DetectorIdentity&) const = default;
 };
 
 // Representatives are local to this graph and stand for (edge kind, root SSA value).
@@ -79,7 +80,9 @@ public:
     const Event& event(EventId id) const { return events_.at(id); }
     std::size_t eventCount() const noexcept { return events_.size(); }
     std::span<const Event> domains() const noexcept { return events_; }
-    std::span<const core::OperationId> operationOrder() const noexcept { return order_; }
+    std::span<const core::OperationId> operationOrder() const noexcept {
+        return order_ ? std::span<const core::OperationId>(*order_) : std::span<const core::OperationId>{};
+    }
 
     bool isComputeUse(core::OperationId consumer, std::size_t operandIndex) const noexcept;
     TopReasons outsideUserReasons(core::OperationId consumer, std::size_t operandIndex) const noexcept;
@@ -110,8 +113,9 @@ private:
 
     core::GraphId graph_;
     std::vector<Event> events_;
-    std::vector<core::OperationId> order_;
-    std::vector<Slot> operations_;
+    // Joining domains appends only to events_. Immutable rows can be shared.
+    std::shared_ptr<const std::vector<core::OperationId>> order_;
+    std::shared_ptr<const std::vector<Slot>> operations_;
     std::vector<uint8_t> outputRecomputableUses_;
 
     friend EventAnalysis analyzeEvents(const core::Graph& graph, const Cones& cones,

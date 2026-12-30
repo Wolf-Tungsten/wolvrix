@@ -7,7 +7,9 @@
 #include "ingest/firrtl.hpp"
 #include "ingest/sv.hpp"
 #include "firrtl/annotations.hpp"
+#include "firrtl/incremental.hpp"
 #include "firrtl/semantic.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/verify.hpp"
 
 #include <algorithm>
@@ -104,8 +106,7 @@ std::string metadata(const core::Graph& graph, std::string_view name) {
     const auto value = graph.metadata(name); return value ? std::get<std::string>(*value) : std::string{};
 }
 std::string attribute(const core::Graph& graph, core::OperationId op, std::string_view name) {
-    for (const auto& entry : graph.opAttrRange(op))
-        if (entry.key() == name) return std::string(entry.value().asString());
+    if (const auto entry = graph.opAttrRange(op).find(name)) return std::string(entry->value().asString());
     return {};
 }
 int32_t flatWidth(const PortLeafSignature& port) {
@@ -139,6 +140,83 @@ struct PreloweredFirrtl {
     std::vector<std::string> dependencies;
     std::vector<SourcePosition> covers;
 };
+
+std::string graphContext(const FirrtlEntry& entry, const detail::InterfaceCache::Record& record,
+                         const std::map<std::string, ModuleSignature>& interfaces,
+                         const firrtl::detail::AnnotationIndex& annotations, const IngestRequest& request,
+                         bool local) {
+    std::string key;
+    const auto number = [&](auto value) {
+        key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    const auto text = [&](std::string_view value) {
+        number(value.size());
+        key.append(value);
+    };
+    const auto implementation = [&](const auto& module) {
+        number(module.language);
+        text(module.sourceUnit);
+        text(module.implementationName);
+        number(module.parameters.size());
+        for (const auto& param : module.parameters) {
+            text(param.name);
+            number(param.value.index());
+            text(parameterLiteral(param.value));
+        }
+    };
+    number(local);
+    const bool prune = core::generationFlag("ingest-prune-nodes");
+    number(prune);
+    if (prune) {
+        for (const auto index : firrtl::detail::moduleAnnotations(*entry.source, entry.signature.name, annotations)) {
+            const auto& annotation = annotations.records[index];
+            if (annotation.kind == "firrtl.transforms.DontTouchAnnotation") text(annotation.target);
+        }
+    }
+    text({});
+    const auto append = [&](const std::string& name) {
+        const auto& module = interfaces.at(name);
+        text(name);
+        number(module.ports.size());
+        for (const auto& port : module.ports) {
+            text(port.name);
+            text(port.sourceType);
+            number(port.direction);
+            number(port.valueType);
+            number(port.elementWidth);
+            number(port.isSigned);
+            number(port.isConst);
+            number(port.requiresTypeResolution);
+            number(port.fieldPath.size());
+            for (const auto& part : port.fieldPath) text(part);
+            number(port.shape.size());
+            for (const auto size : port.shape) number(size);
+            number(port.shapeFieldDepths.size());
+            for (const auto depth : port.shapeFieldDepths) number(depth);
+        }
+        number(module.external);
+        if (!module.external) return;
+        implementation(module);
+        const ExternalBinding* binding = nullptr;
+        for (const auto& candidate : request.externalBindings)
+            if (candidate.moduleName == name && (candidate.sourceUnit.empty() || candidate.sourceUnit == module.sourceUnit))
+                binding = &candidate;
+        number(binding != nullptr);
+        if (binding) {
+            implementation(binding->implementation);
+            number(binding->ports.size());
+            for (const auto& port : binding->ports) {
+                text(port.sourcePort);
+                text(port.implementationPort);
+            }
+        }
+    };
+    append(entry.signature.name);
+    std::set<std::string_view> seen;
+    for (const auto& name : record.dependencies)
+        if (seen.insert(name).second) append(name);
+    return key;
+}
 
 void summarizeBody(const firrtl::Source& source, const firrtl::ModuleBody& body,
                    const FirrtlOptions& options, PreloweredFirrtl& result) {
@@ -256,6 +334,7 @@ private:
     IngestResult result_;
     core::Design design_;
     std::map<std::string, FirrtlEntry> firrtl_;
+    detail::InterfaceCache cache_;
     std::map<ParsedModuleKey, std::shared_ptr<const firrtl::ModuleBody>> parsedModules_;
     std::map<std::string, ModuleSignature> interfaces_;
     std::map<std::string, PreloweredFirrtl> prelowered_;
@@ -435,12 +514,16 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
     bool changed = false;
     std::map<Endpoint, std::size_t> portIndices;
     std::set<Endpoint> inferredWidths;
+    std::map<std::string, std::vector<Endpoint>> inferredPorts;
     for (const auto& [name, entry] : firrtl_) {
         for (std::size_t i = 0; i < entry.signature.ports.size(); ++i) {
             const auto& port = entry.signature.ports[i];
             const Endpoint key{name, port.fieldPath};
             portIndices.emplace(key, i);
-            if (port.elementWidth < 0) inferredWidths.insert(key);
+            if (port.elementWidth < 0) {
+                inferredWidths.insert(key);
+                if (!cache_.verified.empty()) inferredPorts[name].push_back(key);
+            }
         }
     }
     std::map<Endpoint, int32_t> drivenWidths;
@@ -462,13 +545,38 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
                     resets[endpoint({name, {*port}})].flags = 2;
                 }
             }
+            std::map<uint32_t, std::size_t> groups;
+            const auto applyReset = [&](uint32_t groupId, unsigned flags, const firrtl::Range& range,
+                                        const std::vector<std::string>& path, const std::string& target,
+                                        const std::vector<std::string>& fields) {
+                const auto id = endpoint({name, path});
+                resets[root(id)].flags |= flags;
+                if (resets[root(id)].flags == 3)
+                    throw firrtl::detail::Error(range, "Reset is connected to both synchronous and asynchronous resets");
+                const auto [group, inserted] = groups.emplace(groupId, id);
+                if (!inserted) merge(id, group->second, range);
+                if (!target.empty()) merge(id, endpoint({target, fields}), range);
+            };
+            auto* record = !cache_.reused.empty() && cache_.reused[entry.index]
+                ? &*cache_.reused[entry.index] : nullptr;
+            const auto replayResets = [&] {
+                for (const auto& reset : record->resets)
+                    applyReset(reset.group, reset.flags, reset.range, reset.path, reset.target, reset.fields);
+            };
+            if (record && record->widths.empty()) {
+                for (const auto& target : record->dependencies) self(self, target);
+                if (firstRound) replayResets();
+                states[name] = 2;
+                return;
+            }
+            const auto summary = [&]() -> const firrtl::detail::InterfaceSummary& {
+                auto& value = summaries[{entry.source.get(), entry.index}];
+                if (!value) value = firrtl::detail::sharedInterfaceSummary(entry.source, entry.index, request_.firrtl);
+                return *value;
+            };
+            const auto& dependencies = record ? record->dependencies : summary().dependencies;
             bool childChanged = false;
-            const ParsedModuleKey parsedKey{entry.source.get(), entry.index};
-            auto summary = summaries.find(parsedKey);
-            if (summary == summaries.end())
-                summary = summaries.emplace(parsedKey,
-                    firrtl::detail::sharedInterfaceSummary(entry.source, entry.index, request_.firrtl)).first;
-            for (const auto& target : summary->second->dependencies) {
+            for (const auto& target : dependencies) {
                 if (firrtl_.contains(target)) reverseParents[target].insert(name);
                 self(self, target);
                 childChanged |= changedModules.contains(target) || resolvedModules.contains(target);
@@ -478,36 +586,107 @@ void Transaction::resolveFirrtlInterfaces(const std::vector<std::string>& tops) 
                 return;
             }
 
-            const auto evaluation = summary->second->evaluate(interfaces_);
-
-            auto signature = entry.signature; signature.ports.clear();
-            std::map<uint32_t, std::size_t> groups;
-            for (const auto& leaf : summary->second->leaves) {
-                const auto& path = leaf.port.fieldPath;
-                const auto bits = evaluation.widths[leaf.width];
-                if (!leaf.target.empty() && bits >= 0) {
-                    const Endpoint target{leaf.target, leaf.fields};
-                    if (inferredWidths.contains(target)) {
-                        const auto [width, inserted] = drivenWidths.emplace(target, bits);
-                        if (!inserted) width->second = std::max(width->second, static_cast<int32_t>(bits));
-                    }
+            // Header equality fixes the order and types. Only unspecified
+            // widths can change during the fixed point. Memoize one *local*
+            // evaluation at a time, never the aggregate of other drivers.
+            if (!record && !cache_.verified.empty() && cache_.verified[entry.index])
+                record = &*cache_.verified[entry.index];
+            std::vector<Endpoint> slots;
+            detail::InterfaceCache::WidthStep step;
+            if (!inferredPorts.empty()) {
+                if (const auto it = inferredPorts.find(name); it != inferredPorts.end()) slots = it->second;
+                std::set<std::string_view> seen;
+                for (const auto& target : dependencies) {
+                    const auto it = inferredPorts.find(target);
+                    if (it != inferredPorts.end() && seen.insert(target).second)
+                        slots.insert(slots.end(), it->second.begin(), it->second.end());
                 }
-                if (leaf.kind == firrtl::TypeKind::Reset) {
-                    const auto id = endpoint({name, path});
-                    resets[root(id)].flags |= evaluation.resets[leaf.resetGroup];
-                    if (resets[root(id)].flags == 3)
-                        throw firrtl::detail::Error(leaf.range, "Reset is connected to both synchronous and asynchronous resets");
-                    const auto [group, inserted] = groups.emplace(leaf.resetGroup, id);
-                    if (!inserted) merge(id, group->second, leaf.range);
-                    if (!leaf.target.empty()) merge(id, endpoint({leaf.target, leaf.fields}), leaf.range);
-                }
-                if (!leaf.target.empty()) continue;
-                auto port = leaf.port;
-                port.elementWidth = static_cast<int32_t>(bits);
-                port.requiresTypeResolution = port.elementWidth <= 0 ||
+                for (const auto& key : slots)
+                    step.inputs.push_back(interfaces_.at(key.first).ports.at(portIndices.at(key)).elementWidth);
+            }
+            const auto drive = [&](const Endpoint& key, int32_t bits) {
+                if (bits < 0) return;
+                const auto [width, inserted] = drivenWidths.emplace(key, bits);
+                if (!inserted) width->second = std::max(width->second, bits);
+            };
+            const auto resolveWidth = [](PortLeafSignature& port, int32_t bits) {
+                port.elementWidth = bits;
+                port.requiresTypeResolution = bits <= 0 ||
                     std::find(port.shape.begin(), port.shape.end(), 0) != port.shape.end() ||
                     port.sourceType.starts_with("Probe<") || port.sourceType.starts_with("RWProbe<");
-                signature.ports.push_back(std::move(port));
+            };
+            const detail::InterfaceCache::WidthStep* hit = nullptr;
+            if (record) {
+                for (const auto& prior : record->widths)
+                    if (prior.inputs == step.inputs) { hit = &prior; break; }
+            }
+            const auto& header = entry.signature;
+            ModuleSignature signature{header.language, header.sourceUnit, header.name, header.implementationName,
+                                      header.external, header.parameters, {}, header.location};
+            if (hit) {
+                signature.ports = header.ports;
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    const auto& key = slots[i];
+                    if (key.first == name) resolveWidth(signature.ports.at(portIndices.at(key)), hit->outputs[i]);
+                    else drive(key, hit->outputs[i]);
+                }
+                replayResets();
+            } else {
+                const auto& body = summary();
+                const auto evaluation = body.evaluate(interfaces_);
+                std::map<Endpoint, int32_t> localDrives;
+                signature.ports.reserve(header.ports.size());
+                for (const auto& leaf : body.leaves) {
+                    const auto bits = static_cast<int32_t>(evaluation.widths[leaf.width]);
+                    if (!leaf.target.empty() && bits >= 0) {
+                        const Endpoint target{leaf.target, leaf.fields};
+                        if (inferredWidths.contains(target)) {
+                            drive(target, bits);
+                            if (!slots.empty()) localDrives[target] = std::max(localDrives[target], bits);
+                        }
+                    }
+                    if (leaf.kind == firrtl::TypeKind::Reset)
+                        applyReset(leaf.resetGroup, evaluation.resets[leaf.resetGroup], leaf.range,
+                                   leaf.port.fieldPath, leaf.target, leaf.fields);
+                    if (!leaf.target.empty()) continue;
+                    auto port = leaf.port;
+                    resolveWidth(port, bits);
+                    signature.ports.push_back(std::move(port));
+                }
+                if (firstRound && !record && !cache_.verified.empty()) {
+                    const auto supported = [](const ModuleSignature& boundary) {
+                        return std::ranges::none_of(boundary.ports, [](const PortLeafSignature& port) {
+                            return firrtl::detail::portPayload(port.sourceType) == "Analog";
+                        });
+                    };
+                    if (supported(entry.signature) &&
+                        std::ranges::equal(signature.ports, entry.signature.ports,
+                            [](const PortLeafSignature& actual, const PortLeafSignature& declared) {
+                                if (declared.elementWidth >= 0) return samePortSignature(actual, declared);
+                                auto adjusted = declared;
+                                adjusted.elementWidth = actual.elementWidth;
+                                return samePortSignature(actual, adjusted);
+                            }) &&
+                        std::ranges::all_of(dependencies, [&](const std::string& target) {
+                            const auto child = firrtl_.find(target);
+                            return child != firrtl_.end() && supported(child->second.signature);
+                        })) {
+                        record = &cache_.verified[entry.index].emplace();
+                        record->dependencies = dependencies;
+                        for (const auto& leaf : body.leaves) {
+                            if (leaf.kind == firrtl::TypeKind::Reset)
+                                record->resets.push_back({leaf.resetGroup, evaluation.resets[leaf.resetGroup], leaf.range,
+                                                          leaf.port.fieldPath, leaf.target, leaf.fields});
+                        }
+                    }
+                }
+                if (record && !slots.empty()) {
+                    for (const auto& key : slots) {
+                        if (key.first == name) step.outputs.push_back(signature.ports.at(portIndices.at(key)).elementWidth);
+                        else step.outputs.push_back(localDrives.contains(key) ? localDrives.at(key) : -1);
+                    }
+                    record->widths.push_back(std::move(step));
+                }
             }
             const auto& previous = interfaces_.at(name);
             bool signatureChanged = signature.ports.size() != previous.ports.size();
@@ -593,28 +772,38 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
         if (found == firrtl_.end() || found->second.signature.external ||
             found->second.state == 2 || prelowered_.contains(name) ||
             reachable.contains(name) || !visiting.insert(name).second) return;
-        const auto summary = firrtl::detail::sharedInterfaceSummary(found->second.source,
-            found->second.index, request_.firrtl);
-        for (const auto& dependency : summary->dependencies) self(self, dependency);
+        const auto index = found->second.index;
+        if (!cache_.reused.empty() && cache_.reused[index]) {
+            for (const auto& dependency : cache_.reused[index]->dependencies) self(self, dependency);
+        } else {
+            const auto summary = firrtl::detail::sharedInterfaceSummary(found->second.source, index, request_.firrtl);
+            for (const auto& dependency : summary->dependencies) self(self, dependency);
+        }
         visiting.erase(name);
         reachable.insert(name);
     };
     for (const auto& root : roots) discover(discover, root);
     if (reachable.empty()) return;
 
-    const std::size_t workers = std::min(requested, reachable.size());
-    // Interface signatures are immutable during worker execution. Share one
-    // snapshot so each module task does not copy the entire module map.
-    const auto interfaces = std::make_shared<const std::map<std::string, ModuleSignature>>(interfaces_);
+    const auto limit = !cache_.directory.empty() && !cache_.bulkRestore && !core::generationOption("nets")
+        ? std::min<std::size_t>(4, requested) : requested;
+    const std::size_t workers = std::min(limit, reachable.size());
+    // The pool joins before publication mutates interfaces_.
+    const auto* interfaces = &std::as_const(interfaces_);
+    firrtl::detail::Semantics::InterfaceIndex interfaceIndex;
+    interfaceIndex.reserve(interfaces->size());
+    for (const auto& [name, signature] : *interfaces) interfaceIndex.emplace(name, &signature);
     const auto options = request_.firrtl;
     // Allocate graphs with their final owner and IDs on the coordinator.
     // Defer catalog insertion until serial publication; hash table traversal
     // order also affects verification diagnostics.
     std::vector<std::pair<std::string, std::unique_ptr<core::Graph>>> graphs;
     graphs.reserve(reachable.size());
-    for (const auto& name : reachable) {
-        graphs.emplace_back(name, design_.createUnpublishedGraph(name));
-    }
+    const bool cacheGraphs = !cache_.verified.empty() && !options.nodeAnnotations &&
+        !core::generationOption("coverage") && !core::generationOption("nets") && !core::generationOption("waveform");
+    const bool local = cacheGraphs && core::generationFlag("ingest-incremental-local");
+    std::atomic<std::size_t> restored{0}, sharedOps{0}, restoredOps{0};
+    for (const auto& name : reachable) graphs.emplace_back(name, design_.createUnpublishedGraph(name));
     // Keep graph allocation/publication order stable, but feed the largest
     // module bodies first so workers do not leave one long tail of work.
     std::vector<std::size_t> schedule(graphs.size());
@@ -640,11 +829,30 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
             parsedModules_.erase(ParsedModuleKey{entry.source.get(), entry.index});
             auto body = firrtl::detail::releaseParsedModule(*entry.source, entry.index);
             pending.emplace_back(name, pool.submit(
-                [source = entry.source, module = entry.index, body = std::move(body), graph = std::move(graph), interfaces, options,
-                 annotations = &annotations_.at(entry.source.get())]() mutable {
+                [source = entry.source, module = entry.index, body = std::move(body), graph = std::move(graph), interfaces, &interfaceIndex, options,
+                 annotations = &annotations_.at(entry.source.get()), cacheGraphs, &entry, &restored,
+                 local, &sharedOps, &restoredOps, this]() mutable {
                     PreloweredFirrtl result;
                     result.graph = std::move(graph);
                     try {
+                        std::string context;
+                        const auto line = source->modules()[module].range.line;
+                        if (cacheGraphs) {
+                            const bool reused = !cache_.reused.empty() && cache_.reused[module];
+                            const auto& record = reused ? cache_.reused[module] : cache_.verified[module];
+                            if (record) {
+                                context = graphContext(entry, *record, *interfaces, *annotations, request_, local);
+                                if (reused && cache_.graphs.restore(module, record->previousSlot, context, line,
+                                                                    *result.graph, result.covers, *source)) {
+                                    result.dependencies = record->dependencies;
+                                    result.signature = interfaces->at(entry.signature.name);
+                                    firrtl::detail::applyAnnotations(*source, source->modules()[module], *annotations, *result.graph);
+                                    ++restored;
+                                    restoredOps += result.graph->operations().size();
+                                    return result;
+                                }
+                            }
+                        }
                         if (!body) {
                             auto parsed = firrtl::detail::parseSharedModule(source, module);
                             firrtl::detail::releaseParsedModule(*source, module);
@@ -655,9 +863,13 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
                         // Boundary signatures are immutable. The same worker
                         // owns the only strict analysis and immediately lowers
                         // it; no full semantic state waits on the coordinator.
-                        firrtl::detail::Semantics semantics(*source, *body, options, interfaces.get());
+                        firrtl::detail::Semantics semantics(*source, *body, options, interfaces, &interfaceIndex);
                         semantics.analyze();
                         result.signature = firrtl::detail::lowerModule(semantics, *result.graph, options, *annotations);
+                        if (local) sharedOps += transform::simplify::shareModuleTemporaries(*result.graph);
+                        if (!context.empty() && std::ranges::equal(interfaces->at(entry.signature.name).ports,
+                                                                  result.signature.ports, samePortSignature))
+                            cache_.graphs.store(module, context, line, *result.graph, result.covers);
                         firrtl::detail::applyAnnotations(*source, source->modules()[module], *annotations, *result.graph);
                     } catch (...) {
                         // Re-throw in ensureFirrtl's deterministic dependency
@@ -671,6 +883,9 @@ void Transaction::prepareFirrtlLowering(const std::vector<std::string>& roots) {
         for (auto& [name, future] : pending)
             prelowered_.insert_or_assign(name, future.get());
     }
+    if (restored) std::cerr << "grhsim: reused " << restored << " lowered FIRRTL graphs\n";
+    if (local) std::cerr << "grhsim: local FIRRTL CSE eliminated " << sharedOps
+                         << " operations, reused " << restoredOps << " simplified operations\n";
     if (request_.logSink && request_.logLevel <= core::LogLevel::Info)
         request_.logSink({core::LogLevel::Info, "ingest-firrtl",
             "parallel FIRRTL lowering threads=" + std::to_string(workers) +
@@ -1173,21 +1388,32 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         else sv_.sources.push_back(input);
     }
     InterfaceScanResult scanned; scanned.success = true;
-    if (!firrtlRequest.sources.empty()) scanned = scanFirrtlInterfaces(firrtlRequest);
+    std::vector<std::string> identities;
+    if (const auto* directory = core::generationOption("ingest-incremental-dir");
+        directory && firrtlRequest.sources.size() == 1) {
+        cache_.directory = directory;
+        scanned = detail::scanInterfacesWithCache(firrtlRequest, &cache_);
+    } else if (!firrtlRequest.sources.empty()) {
+        scanned = detail::scanFirrtlForLink(firrtlRequest, nullptr, &identities);
+    }
     result_.sourceOwners = std::move(scanned.sourceOwners); result_.modules = std::move(scanned.modules);
     result_.diagnostics = std::move(scanned.diagnostics); if (!scanned.success) return std::move(result_);
     try {
         StageTimer annotationTimer("firrtl_annotation_and_interface_publish");
+        std::size_t module = 0;
+        std::size_t unit = 0;
         for (const auto& owner : result_.sourceOwners) {
             const auto source = std::dynamic_pointer_cast<const firrtl::Source>(owner); if (!source) continue;
-            result_.dependencies.push_back("firrtl:" + std::string(source->unit()) + ":fnv1a64:" + identity(source->text()));
+            const auto digest = identities.empty() ? identity(source->text()) : identities.at(unit++);
+            result_.dependencies.push_back("firrtl:" + std::string(source->unit()) + ":fnv1a64:" + digest);
             try { annotations_.emplace(source.get(), firrtl::detail::readAnnotations(*source)); }
             catch (const firrtl::detail::Error& failure) {
                 result_.diagnostics.push_back(firrtl::detail::diagnostic(*source, failure));
                 return std::move(result_);
             }
             for (std::size_t i = 0; i < source->modules().size(); ++i) {
-                auto signature = describeFirrtlModule(*source, source->modules()[i]);
+                // A successful scan already flattened each header in source order.
+                const auto& signature = result_.modules.at(module++);
                 interfaces_.emplace(signature.name, signature);
                 if (!signature.external) declarations_.insert(signature.name);
                 if (!firrtl_.emplace(signature.name, FirrtlEntry{source, i, signature}).second)
@@ -1236,7 +1462,10 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
             StageTimer verifyTimer("firrtl_linked_verify_total");
             if (!verifyLinkedDesign(design_, result_.diagnostics, request_.firrtl.lowerThreads)) return std::move(result_);
         }
-        for (auto& signature : result_.modules) if (interfaces_.contains(signature.name)) signature = interfaces_.at(signature.name);
+        for (auto& signature : result_.modules) {
+            if (auto it = interfaces_.find(signature.name); it != interfaces_.end())
+                signature = std::move(it->second);
+        }
         // Generated sources use content identity instead of transaction paths.
         const auto transactionPrefix = directory_.empty() ? std::string{} : "sv:" + directory_.generic_string() + "/";
         for (auto& dependency : result_.dependencies) if (!transactionPrefix.empty() && dependency.starts_with(transactionPrefix)) {
@@ -1258,8 +1487,10 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         if (!prelowered_.empty())
             throw std::runtime_error("unpublished FIRRTL modules remain at transaction commit");
         for (const auto& owner : result_.sourceOwners) {
-            if (const auto source = std::dynamic_pointer_cast<const firrtl::Source>(owner))
+            if (const auto source = std::dynamic_pointer_cast<const firrtl::Source>(owner)) {
+                cache_.save(*source);
                 firrtl::detail::clearParsedModules(*source);
+            }
         }
         result_.design.emplace(std::move(design_));
     } catch (const std::exception& failure) { error(failure.what()); }
@@ -1302,13 +1533,13 @@ bool verifyLinkedDesign(core::Design& design, std::vector<IngestDiagnostic>& dia
                     std::unordered_map<std::string_view, core::ValueId> portValues;
                     portValues.reserve(ports.size());
                     for (const auto& port : ports) portValues.emplace(port.name, port.value);
-                    std::set<std::string> used;
                     for (std::size_t i = 0; i < names->size(); ++i) {
                         const auto port = portValues.find(std::string_view((*names)[i]));
-                        if (port == portValues.end() || !used.emplace((*names)[i]).second)
+                        if (port == portValues.end())
                             throw std::invalid_argument("unknown or duplicate linked instance port: " + target + "." + std::string((*names)[i]));
                         if (graph->valueLogicalType(values[i]) != child->valueLogicalType(port->second))
                             throw std::invalid_argument("incompatible linked instance port ABI: " + target + "." + std::string((*names)[i]));
+                        portValues.erase(port);
                     }
                 };
                 if (child->inoutPorts().empty()) {

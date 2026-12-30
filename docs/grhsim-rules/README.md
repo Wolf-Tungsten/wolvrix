@@ -104,7 +104,10 @@
 | `-top` | 省略时按各 pass 的选图顺序推导 | 选图 | `grhsim-reconstruct-*`、`grhsim-simplify-*`、`grhsim-guide`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
 | `--generation-option`、`--event-staged-generation-option`、`GRHSIM_GENERATION_OPTIONS` | 内部驱动可重复传入 `名称=值` | 分阶段转发原生参数，其余转换为公共生成参数；发布入口不提供此选项 | — |
 | `-gen-ingest-transaction-dir` | 默认系统临时目录 | 混合前端事务临时文件的父目录 | — |
+| `-gen-ingest-incremental-dir` | 关闭 | 发布版增量生成的事务目录；记录输入依赖，按源文件快照复用已验证的接口、逐轮位宽结果和局部 Reset 约束。通过最终端口与绑定校验的二态模块图可从 `modules.pack` 恢复 | — |
+| `-gen-ingest-incremental-local` | 关闭，发布版增量生成私有二态 FIRRTL 模型时按条件开启 | 候选模块局部共享同序、同类型、同语义属性的匿名纯表达式和已知标量常量，保留未知常量、端口、具名值和状态。仅首次 `grhsim-simplify-fold` 补偿提前共享的字面量，后续按 S-12 常规条件处理 | — |
 | `-gen-ingest-prune-nodes` | 关闭；纯 FIRRTL 私有二态模型自动开启 | 语义检查后跳过不可达的纯 FIRRTL node；保留有效语句、实例输入和 DontTouch 的依赖，波形、覆盖率和语义树路径不裁剪 | — |
+| `-gen-share-incremental-dir` | 关闭 | 展开后首次 `grhsim-simplify-share` 的二进制索引目录。按寄存器符号重定位候选，逐项重验等价性；未命中使用常规查找 | — |
 | `-gen-ingest-profile`、`-gen-flatten-profile` | 关闭 | 混合输入和层次展平的计时诊断。显式生成请求不继承通用工具的诊断环境设置 | — |
 | `GRHSIM_PARTITION_ACTIVITY_RESERVE_PRIVATE`、`GRHSIM_PARTITION_EXPRESSION_CAPACITY`、`GRHSIM_PARTITION_REQUIRE_PUBLICATION_SAVING` | Make 默认 0 | 显式转发对应公共生成参数 | — |
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | Make 默认 1、0.10、0 | 显式转发共享值拆分参数 | — |

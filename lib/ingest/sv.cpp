@@ -425,6 +425,11 @@ IngestResult readSystemVerilog(const IngestRequest& request,
         fail("failed to parse slang options");
         return result;
     }
+    // Mixed ingestion elaborates one generated specialization at a time.
+    // Avoid starting a host-sized parser pool for every single-unit wrapper.
+    const bool specialization = resolveInterfaces && !request.sources.empty() &&
+        request.sources.back().unit == "internal.specialization";
+    if (specialization && !driver.options.numThreads) driver.options.numThreads = 1;
     if (!driver.processOptions()) {
         fail("failed to apply slang options");
         return result;
@@ -487,6 +492,7 @@ IngestResult readSystemVerilog(const IngestRequest& request,
     options.enableLogging = request.logLevel != core::LogLevel::Off;
     options.logLevel = request.logLevel;
     options.linkDeclarations = declarations;
+    if (specialization) options.threadCount = 2;
     ConvertDriver converter(options);
     converter.logger().setSink(request.logSink);
     try {

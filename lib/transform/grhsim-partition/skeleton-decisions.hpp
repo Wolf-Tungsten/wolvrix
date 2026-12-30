@@ -100,7 +100,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
                       const partition::SkeletonOptions& options, std::size_t threads);
 void addPublicApi(Skeleton& model, Shape& shape, const partition::SkeletonOptions& options);
 void addSampling(Skeleton& model, Shape& shape, const partition::SkeletonOptions& options);
-std::size_t orderByteFunctions(Skeleton& model);
+std::size_t orderByteFunctions(Skeleton& model, std::size_t threads);
 void addActivity(Skeleton& model, const ActivityPlan& activity, const partition::SkeletonOptions& options,
                  std::size_t shardSize);
 void addInput(Skeleton& model, Shape& shape, std::size_t maxOps);

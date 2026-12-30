@@ -1,6 +1,7 @@
 #include "ingest/firrtl.hpp"
 #include "firrtl/semantic.hpp"
 #include "firrtl/annotations.hpp"
+#include "firrtl/incremental.hpp"
 #include "mixed.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -166,6 +168,15 @@ ModuleSignature describeFirrtlModule(const firrtl::Source& source, const firrtl:
 }
 
 InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
+    return detail::scanInterfacesWithCache(request, nullptr);
+}
+
+InterfaceScanResult detail::scanInterfacesWithCache(const IngestRequest& request, InterfaceCache* cache) {
+    return scanFirrtlForLink(request, cache, nullptr);
+}
+
+InterfaceScanResult detail::scanFirrtlForLink(const IngestRequest& request, InterfaceCache* cache,
+                                              std::vector<std::string>* identities) {
     InterfaceScanResult result;
     if (request.sources.empty()) {
         result.diagnostics.push_back({IngestSeverity::Error, "FIRRTL interface scan requires an input source", {}, "ingest-firrtl"});
@@ -195,6 +206,7 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
         }
         result.sourceOwners.push_back(indexed.source);
         const auto modules = indexed.source->modules();
+        if (cache) cache->initialize(*indexed.source);
         const bool bounded = core::generationFlag("ingest-prune-nodes") && indexed.source->text().size() >= (128u << 20);
         std::vector<std::vector<IngestDiagnostic>> diagnostics(modules.size());
         std::vector<uint8_t> valid(modules.size());
@@ -212,6 +224,10 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
                 const auto job = next.fetch_add(1, std::memory_order_relaxed);
                 if (job >= jobs.size()) return;
                 const auto index = jobs[job];
+                if (cache && !cache->reused.empty() && cache->reused[index]) {
+                    valid[index] = true;
+                    continue;
+                }
                 try {
                     auto body = firrtl::detail::parseSharedModule(indexed.source, index);
                     valid[index] = body.success();
@@ -227,17 +243,32 @@ InterfaceScanResult scanFirrtlInterfaces(const IngestRequest& request) {
             }
         };
         const auto threads = std::min<std::size_t>(std::max<std::size_t>(1, request.firrtl.lowerThreads), jobs.size());
+        // The dependency identity reads the same immutable mapping as the
+        // parsers. Use one worker for large sources, retaining serial FNV order.
+        std::future<std::string> digest;
+        if (identities && threads > 1 && indexed.source->text().size() >= (1u << 20))
+            digest = std::async(std::launch::async, sourceIdentity, indexed.source->text());
         if (threads <= 1) parse();
         else {
             std::vector<std::jthread> workers;
             workers.reserve(threads);
-            for (std::size_t worker = 0; worker < threads; ++worker) workers.emplace_back(parse);
+            for (std::size_t worker = digest.valid() ? 1 : 0; worker < threads; ++worker)
+                workers.emplace_back(parse);
         }
+        if (identities)
+            identities->push_back(digest.valid() ? digest.get() : sourceIdentity(indexed.source->text()));
         bool parsed = true;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             if (failures[index]) std::rethrow_exception(failures[index]);
             result.diagnostics.insert(result.diagnostics.end(), diagnostics[index].begin(), diagnostics[index].end());
             if (!valid[index]) parsed = false;
+            // External bodies still go through fresh declaration, binding and
+            // adapter validation. Only their successful parse is reusable.
+            const auto kind = modules[index].kind;
+            if (cache && !cache->verified.empty() && valid[index] &&
+                (kind == firrtl::ModuleKind::External || kind == firrtl::ModuleKind::Intrinsic ||
+                 kind == firrtl::ModuleKind::ExternalClass))
+                cache->verified[index].emplace();
         }
         if (!parsed) continue;
         for (const auto& module : indexed.source->modules()) {

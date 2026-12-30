@@ -37,7 +37,7 @@ public:
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return !size_; }
     void reserve(std::size_t count) {
-        if (paged_) pages_.reserve((count + PageSize - 1) / PageSize);
+        if (paged_) reservePages(count);
         else { writableFlat(); flat_.reserve(count); }
     }
     void resize(std::size_t count) {
@@ -109,7 +109,7 @@ public:
         for (auto row : rows) if (row >= source.size_) throw std::out_of_range("graph column source row");
         if (rows.empty()) return;
         makePaged();
-        pages_.reserve((size_ + rows.size() + PageSize - 1) / PageSize);
+        reservePages(size_ + rows.size());
         std::size_t cursor = 0;
         while (cursor < rows.size()) {
             const auto local = size_ % PageSize;
@@ -164,8 +164,15 @@ private:
         }
         return {first.storage, offset, false};
     }
+    void reservePages(std::size_t count) {
+        const auto required = (count + PageSize - 1) / PageSize;
+        if (required > pages_.capacity())
+            pages_.reserve(std::max(required, 2 * pages_.capacity()));
+    }
     void makePaged() {
         if (paged_) return;
+        // Carry the flatten capacity estimate over to the page directory.
+        const auto reserved = sharedFlat_ ? size_ : flat_.capacity();
         if (!sharedFlat_) {
             // A flatten reservation can greatly exceed the root's live rows.
             // Retain only its live buffer rather than the unused reservation.
@@ -173,7 +180,7 @@ private:
             sharedFlat_ = std::make_shared<std::vector<T>>(std::move(flat_));
         }
         std::vector<Page> pages;
-        pages.reserve((size_ + PageSize - 1) / PageSize);
+        pages.reserve((reserved + PageSize - 1) / PageSize);
         for (std::size_t base = 0; base < size_; base += PageSize) {
             const auto count = std::min(PageSize, size_ - base);
             if (count == PageSize) pages.push_back({sharedFlat_, base, false});

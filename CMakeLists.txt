@@ -115,6 +115,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/ingest/mixed.cpp
     lib/ingest/node_attributes.cpp
     lib/ingest/firrtl.cpp
+    lib/ingest/firrtl/incremental.cpp
+    lib/ingest/firrtl/module_cache.cpp
     lib/ingest/firrtl/source.cpp
     lib/ingest/firrtl/lexer.cpp
     lib/ingest/firrtl/parser.cpp
@@ -361,6 +363,24 @@ if (WOLVRIX_BUILD_PYTHON_PACKAGE)
         LIBRARY DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
         RUNTIME DESTINATION "${WOLVRIX_PYTHON_PLATLIB_DIR}/wolvrix"
     )
+endif()
+
+# Bind calls within each ELF image locally, retaining exported API symbols.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    include(CheckCXXCompilerFlag)
+    include(CheckLinkerFlag)
+    check_cxx_compiler_flag("-fno-semantic-interposition" WOLVRIX_LOCAL_CALLS)
+    check_linker_flag(CXX "LINKER:-Bsymbolic-functions" WOLVRIX_BIND_FUNCTIONS)
+    foreach(target wolvrix-grh-core-objects wolvrix-lib wolvrix_python)
+        if(TARGET ${target})
+            if(WOLVRIX_LOCAL_CALLS)
+                target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-semantic-interposition>)
+            endif()
+            if(WOLVRIX_BIND_FUNCTIONS AND NOT "${target}" STREQUAL "wolvrix-grh-core-objects")
+                target_link_options(${target} PRIVATE "LINKER:-Bsymbolic-functions")
+            endif()
+        endif()
+    endforeach()
 endif()
 
 enable_testing()

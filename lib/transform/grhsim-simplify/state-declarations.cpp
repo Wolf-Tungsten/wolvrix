@@ -4,6 +4,7 @@
 #include "../constant_index.hpp"
 #include "../scalar-logic.hpp"
 #include "local-rules.hpp"
+#include "state-index.hpp"
 #include "core/attributes.hpp"
 #include "core/detail/firrtl_provenance.hpp"
 #include "dialect/grh/builders.hpp"
@@ -28,57 +29,133 @@ using namespace core;
 namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
-struct State {
-    OperationId declaration;
-    std::vector<OperationId> readers;
-    std::vector<OperationId> writers;
-};
-
 struct Reference {
     OperationId operation;
     OperationId target;
     bool read;
-    bool latch;
 };
+} // namespace
 
-std::vector<State> collectStates(const Graph& graph, std::size_t threads)
+const StateIndex::Rows& StateIndex::scan(const Graph& graph, std::size_t threads)
 {
-    std::vector<State> states;
-    std::vector<Reference> references;
-    for (const auto operation : graph.operations()) {
-        const auto kind = graph.opKind(operation);
-        if (kind == grh::op::registerDecl || kind == grh::op::latch)
-            states.push_back({operation, {}, {}});
-        else if (sim::isWriter(kind))
-            references.push_back({operation, {}, false, kind == sim::op::latchWritePort});
-        else if (grh::isRegisterReadPortKind(kind) || kind == grh::op::latchReadPort)
-            references.push_back({operation, {}, true, kind == grh::op::latchReadPort});
-    }
-    slang::flat_hash_map<uint32_t, std::size_t, std::hash<uint32_t>> indices;
-    indices.reserve(states.size());
-    for (std::size_t i = 0; i < states.size(); ++i)
-        indices.emplace(states[i].declaration.index, i);
-
-    parallelFor(references.size(), threads, [&](std::size_t i) {
-        auto& reference = references[i];
-        reference.target = graph.referencedOperation(reference.operation, reference.latch ? "latchSymbol" : "regSymbol");
+    if (epoch == graph.mutationEpoch()) return rows;
+    states.reset();
+    const auto operations = graph.operations();
+    constexpr std::size_t chunk = 8192;
+    std::vector<Rows> shards((operations.size() + chunk - 1) / chunk);
+    parallelFor(shards.size(), threads, [&](std::size_t i) {
+        auto& shard = shards[i];
+        const auto begin = i * chunk;
+        for (const auto op : operations.subspan(begin, std::min(chunk, operations.size() - begin))) {
+            const auto kind = graph.opKind(op);
+            if (kind == fixedPoint) {
+                shard.hasFixedPoints = true;
+                continue;
+            }
+            if (kind == grh::op::registerDecl || kind == grh::op::latch) {
+                ++shard.declarations;
+                shard.hasLatch |= kind == grh::op::latch;
+            } else if (sim::isWriter(kind)) {
+                shard.writers.push_back(op);
+            } else if (kind == sim::op::edgeDetect || kind == sim::op::systemTask ||
+                       kind == sim::op::systemFunction || kind == sim::op::dpicCall) {
+                shard.events.push_back(op);
+                if (kind != sim::op::edgeDetect) continue;
+            } else if (!grh::isRegisterReadPortKind(kind) && kind != grh::op::latchReadPort) {
+                continue;
+            }
+            shard.operations.push_back(op);
+        }
     });
-    for (const auto& reference : references) {
-        const auto entry = indices.find(reference.target.index);
-        if (entry == indices.end())
-            throw std::runtime_error("State port has no declaration: " + graph.operationDisplayName(reference.operation));
-        auto& state = states[entry->second];
-        (reference.read ? state.readers : state.writers).push_back(reference.operation);
+    const auto join = [&](auto field) {
+        auto& out = rows.*field;
+        std::size_t count = 0;
+        for (const auto& shard : shards) count += (shard.*field).size();
+        out.clear();
+        out.reserve(count);
+        for (const auto& shard : shards)
+            out.insert(out.end(), (shard.*field).begin(), (shard.*field).end());
+    };
+    join(&Rows::operations);
+    join(&Rows::writers);
+    join(&Rows::events);
+    rows.declarations = 0;
+    rows.hasLatch = false;
+    rows.hasFixedPoints = false;
+    for (const auto& shard : shards) {
+        rows.declarations += shard.declarations;
+        rows.hasLatch |= shard.hasLatch;
+        rows.hasFixedPoints |= shard.hasFixedPoints;
     }
-    return states;
+    epoch = graph.mutationEpoch();
+    return rows;
 }
 
+const std::vector<State>& StateIndex::collectStates(const Graph& graph, std::size_t threads)
+{
+    const auto& input = scan(graph, threads);
+    if (states) return *states;
+    const std::span<const OperationId> operations = input.operations;
+    struct Shard {
+        std::vector<OperationId> declarations;
+        std::vector<Reference> references;
+    };
+    constexpr std::size_t chunk = 4096;
+    std::vector<Shard> shards((operations.size() + chunk - 1) / chunk);
+    parallelFor(shards.size(), threads, [&](std::size_t i) {
+        auto& shard = shards[i];
+        const auto begin = i * chunk;
+        for (const auto op : operations.subspan(begin, std::min(chunk, operations.size() - begin))) {
+            const auto kind = graph.opKind(op);
+            if (kind == grh::op::registerDecl || kind == grh::op::latch) {
+                shard.declarations.push_back(op);
+            } else if (kind != sim::op::edgeDetect) {
+                const bool latch = kind == grh::op::latchReadPort || kind == sim::op::latchWritePort;
+                const auto target = graph.referencedOperation(op, latch ? "latchSymbol" : "regSymbol");
+                shard.references.push_back({op, target, !sim::isWriter(kind)});
+            }
+        }
+    });
+    std::vector<State> result;
+    result.reserve(input.declarations);
+    slang::flat_hash_map<uint32_t, std::size_t, std::hash<uint32_t>> indices;
+    indices.reserve(input.declarations);
+    for (const auto& shard : shards) {
+        for (const auto op : shard.declarations) {
+            indices.emplace(op.index, result.size());
+            result.push_back({op, {}, {}, input.hasFixedPoints});
+        }
+    }
+    for (const auto& shard : shards) {
+        for (const auto& ref : shard.references) {
+            const auto entry = indices.find(ref.target.index);
+            if (entry == indices.end())
+                throw std::runtime_error("State port has no declaration: " + graph.operationDisplayName(ref.operation));
+            auto& state = result[entry->second];
+            (ref.read ? state.readers : state.writers).push_back(ref.operation);
+        }
+    }
+    return states.emplace(std::move(result));
+}
+
+std::vector<State> StateIndex::take(const Graph& graph, std::size_t threads)
+{
+    // The declaration pass sorts and erases writers in its private copy.
+    collectStates(graph, threads);
+    auto result = std::move(*states);
+    states.reset();
+    return result;
+}
+
+namespace {
 bool observedState(const Graph& graph, const State& state, bool keepDeclared)
 {
     const auto named = [&](OperationId operation) {
         return keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(operation));
     };
+    if (!state.hasFixedPoints && !keepDeclared) return false;
     if (named(state.declaration) || std::ranges::any_of(state.writers, named)) return true;
+    if (!state.hasFixedPoints) return std::ranges::any_of(state.readers, named);
     return std::ranges::any_of(state.readers, [&](OperationId reader) {
         const auto result = graph.opResults(reader).front();
         return named(reader) || std::ranges::any_of(graph.valueUsers(result), [&](const ValueUser& user) {
@@ -648,10 +725,11 @@ struct WriteRewrite {
     bool drop = false;
 };
 
-bool removeDeadStateReadPorts(Graph& graph, bool keepDeclared, bool& hasArrays)
+bool removeDeadStateReadPorts(Graph& graph, bool keepDeclared, bool& hasArrays,
+                              std::span<const OperationId> operations)
 {
     std::vector<ValueId> dead;
-    for (const auto operation : graph.operations()) {
+    for (const auto operation : operations) {
         const auto kind = graph.opKind(operation);
         if (kind == grh::op::registerDecl && !hasArrays) {
             const auto shape = graph.opAttrRange(operation).find("shape");
@@ -883,7 +961,13 @@ void rewriteState(Graph& graph, const State& state, const LogicalType& type, std
 
 bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared)
 {
-    const auto states = collectStates(graph, threads);
+    StateIndex index;
+    return packNarrowStates(graph, threads, keepDeclared, index);
+}
+
+bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, StateIndex& index)
+{
+    const auto& states = index.collectStates(graph, threads);
     struct Field {
         const State* state;
         int32_t width;
@@ -968,6 +1052,13 @@ bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared)
 
 bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& stats, std::size_t threads)
 {
+    StateIndex index;
+    return splitStateArrays(graph, options, stats, threads, index);
+}
+
+bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& stats, std::size_t threads,
+                      StateIndex& index)
+{
     if (!options.splitArrays) return false;
     std::ofstream bindings;
     if (const auto* path = core::generationOption("bindings")) {
@@ -975,9 +1066,10 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
         bindings.open(path, std::ios::app);
     }
     bool hasArrays = false;
-    bool changed = removeDeadStateReadPorts(graph, options.keepDeclared, hasArrays);
+    bool changed = removeDeadStateReadPorts(graph, options.keepDeclared, hasArrays,
+                                            index.scan(graph, threads).operations);
     if (!hasArrays) return changed;
-    const auto states = collectStates(graph, threads);
+    const auto& states = index.collectStates(graph, threads);
     const auto external = externalPortValues(graph);
     std::vector<OperationId> replaced;
     std::vector<ValueId> pending;
@@ -1180,18 +1272,32 @@ bool splitStateArrays(Graph& graph, const StateOptions& options, StateStats& sta
 bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOptions& options,
                                bool preserveRounds, StateStats& stats)
 {
+    StateIndex index;
+    return optimizeStateDeclarations(graph, threads, options, preserveRounds, stats, index);
+}
+
+bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOptions& options,
+                               bool preserveRounds, StateStats& stats, StateIndex& index)
+{
     if (!options.invariant && !options.unread && !options.duplicate) return false;
-    auto states = collectStates(graph, threads);
+    auto states = index.take(graph, threads);
     std::vector<ValueId> pending;
+    std::vector<uint8_t> protectedStates;
     if (options.invariant) {
-        for (auto& state : states) {
-            if (protectedState(graph, state, options.keepDeclared)) continue;
-            std::erase_if(state.writers, [&](OperationId writer) {
+        protectedStates.resize(states.size());
+        parallelFor(states.size(), threads, [&](std::size_t i) {
+            protectedStates[i] = protectedState(graph, states[i], options.keepDeclared);
+        });
+        for (std::size_t i = 0; i < states.size(); ++i) {
+            if (protectedStates[i]) continue;
+            auto& writers = states[i].writers;
+            const auto end = std::remove_if(writers.begin(), writers.end(), [&](OperationId writer) {
                 const auto enable = graph.opKind(writer) == sim::op::latchWritePort ? 0 : 1;
                 if (!constantZero(graph, graph.opOperands(writer)[enable])) return false;
                 eraseWriter(graph, writer, pending);
                 return true;
             });
+            writers.erase(end, writers.end());
         }
     }
     ReadAliases aliases;
@@ -1212,7 +1318,9 @@ bool optimizeStateDeclarations(Graph& graph, std::size_t threads, const StateOpt
     parallelFor(states.size(), threads, [&](std::size_t i) {
         auto& state = states[i];
         const auto& view = std::as_const(graph);
-        if (protectedState(view, state, options.keepDeclared)) return;
+        // Removing unnamed disabled writers cannot change the protection of
+        // another state or its fixed-point readers.
+        if (options.invariant ? protectedStates[i] : protectedState(view, state, options.keepDeclared)) return;
         const bool scalarRegister = view.opKind(state.declaration) == grh::op::registerDecl;
         auto& candidate = candidates[i];
         if (options.unread && removableUnread(view, state, preserveRounds)) {

@@ -492,7 +492,10 @@ std::size_t replicateClusterInputs(Graph& graph, Schedule& schedule, std::size_t
             if (auto it = owner.find(use.operation); it != owner.end() &&
                 !graph.opAttrRange(use.operation).find(decodeFamilyAttr))
                 destinations[it->second].push_back(use);
-        if (!destinations.erase(owner.at(op))) continue;
+        if (!destinations.erase(owner.at(op))) {
+            if (destinations.size() < 2) continue;
+            destinations.erase(destinations.begin());
+        }
         for (const auto& [home, readers] : destinations) {
             if (!std::ranges::all_of(graph.opOperands(op), [&](auto v) {
                     const auto def = graph.valueDef(v);

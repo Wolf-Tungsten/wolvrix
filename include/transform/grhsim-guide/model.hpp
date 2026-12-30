@@ -481,7 +481,7 @@ private:
     static Model load(const core::Graph& graph, const std::filesystem::path& samplePrefix);
 
     // Build a calibrated short-trace Boolean-difference activity model from one
-    // or more weighted GrhSrc01 traces.
+    // or more weighted GrhSrc01/GrhSrc02 traces.
     static Model buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& options);
 
     // Load measured Zen-4 RDTSC per-symbol weights (TSV: kind\tkey\tticks) into
@@ -501,6 +501,7 @@ private:
     friend class JointActivityWorkspace;
     std::pair<double, double> supernodeWakeProbs(std::span<const core::OperationId> members) const noexcept;
     friend Model buildPredefinedModel(const core::Graph& graph);
+    friend Model buildBoolDiffModel(const core::Graph& graph, const BoolDiffOptions& options);
     friend void foldEventNeeds(Model&, const core::Graph&, const partition::EventAnalysis&,
                                std::span<const core::OperationId>, ClusterEvents);
     friend void inheritClonedRecords(Model& model, core::OperationId original, core::OperationId clone,

@@ -255,6 +255,9 @@ struct ActivityPlan {
         std::size_t elidedValueComparisons = 0;
     };
     std::optional<HotPlan> hotPlan;
+    // Per-supernode wake probabilities in [0, 1] from grhsim-guide (empty when unguided).
+    std::vector<float> nodeWakeBlend;
+    std::vector<float> nodeWakeMax;
 
     WordMask effectiveWordMask(WordMask raw) const;
     bool fallbackHasLiveConsumers(std::size_t row) const;
@@ -371,6 +374,24 @@ struct SamplingShape {
     std::unordered_map<core::ValueId, std::size_t, core::ValueIdHash> sources;
     std::vector<Statement> baselines;
     std::vector<Statement> finalStates;
+};
+
+struct StateTracePlan {
+    struct Input {
+        std::string name;
+        std::string member;
+        std::uint32_t width = 0;
+    };
+    struct State {
+        std::string symbol;
+        core::LogicalType type;
+        std::size_t pool = 0;
+        std::size_t slot = 0;
+    };
+
+    std::vector<Input> inputs;
+    std::vector<State> states;
+    std::size_t poolCount = 0;
 };
 
 struct BackdoorPlan {
@@ -537,6 +558,7 @@ struct Shape {
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     std::optional<SamplingShape> sampling;
     std::optional<BackdoorPlan> backdoor;
+    std::optional<StateTracePlan> stateTrace;
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool deferredOutputs = false;

@@ -181,6 +181,7 @@ struct StateOptions {
     bool groups = true;
     bool splitArrays = true;
     bool packNarrow = false;
+    bool bitplanes = false;
     bool keepDeclared = true;
     bool unreadPairs = false;
 };
@@ -203,7 +204,8 @@ bool isAlwaysEnabled(const core::Graph& graph, core::ValueId enable);
 bool optimizeStateWrites(core::Graph& graph, std::size_t threads,
                          const StateOptions& options, bool preserveRounds, StateStats& stats);
 bool foldClockGates(core::Graph& graph, const StateOptions& options, StateStats& stats);
-bool packNarrowStates(core::Graph& graph, std::size_t threads, bool keepDeclared);
+bool packNarrowStates(core::Graph& graph, std::size_t threads, bool keepDeclared, bool planes = false);
+bool transposeBitPlanes(core::Graph& graph, std::size_t threads, bool keepDeclared);
 bool splitStateArrays(core::Graph& graph, const StateOptions& options, StateStats& stats, std::size_t threads = 1);
 bool optimizeStateDeclarations(core::Graph& graph, std::size_t threads,
                                const StateOptions& options, bool preserveRounds, StateStats& stats);

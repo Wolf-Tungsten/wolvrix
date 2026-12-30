@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -71,9 +72,16 @@ inline SenderBits orSenders(const SenderBits& a, const SenderBits& b) {
     return {a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]};
 }
 inline void setSender(SenderBits& s, uint32_t idx) { s[idx >> 6] |= (uint64_t{1} << (idx & 63U)); }
-inline std::string senderMaskExpr(const SenderBits& s, bool wide) {
-    if (!wide) return mask(s[0]);
-    return "grh_runtime::SenderMask{{" + mask(s[0]) + "," + mask(s[1]) + "," + mask(s[2]) + "," + mask(s[3]) + "}}";
+inline std::string senderMaskExpr(const SenderBits& s, std::size_t sliceCount) {
+    if (sliceCount <= 64) return mask(s[0]);
+    const std::size_t numWords = (sliceCount + 63U) / 64U;
+    std::string out = "grh_runtime::SenderMask{{";
+    for (std::size_t i = 0; i < numWords; ++i) {
+        if (i) out += ",";
+        out += mask(s[i]);
+    }
+    out += "}}";
+    return out;
 }
 
 struct Interests {
@@ -121,7 +129,8 @@ struct Interests {
     }
 
     std::string pull(bool remote, uint32_t ringShift = 0, bool useSummary1FastPath = false,
-                     unsigned fastListDist = 0U, bool fastListDeferHi = true, bool wide = false) const {
+                     unsigned fastListDist = 0U, bool fastListDeferHi = true, std::size_t sliceCount = 64) const {
+        const bool wide = sliceCount > 64;
         if (words.empty()) return remote ? "return false;" : "";
         std::string pages, entries, rows, data, offsets;
         uint32_t next = 0, pageCount = 0;
@@ -169,7 +178,7 @@ struct Interests {
         if (targets.empty()) data = "0U,";
         else for (auto target : targets) data += to_string(target) + "U,";
         std::string code;
-        if (remote) code = "auto m = active_senders & " + senderMaskExpr(senders, wide) + ";\nif (!m) return false;\n"
+        if (remote) code = "auto m = active_senders & " + senderMaskExpr(senders, sliceCount) + ";\nif (!m) return false;\n"
                            "static constexpr std::uint32_t begin[] = {" + offsets + to_string(pageCount) + "};\n";
         code += "static constexpr grh_runtime::InterestPage pages[] = {" + pages + "};\n"
                "static constexpr grh_runtime::InterestWord words[] = {" + entries + "};\n"
@@ -187,7 +196,7 @@ struct Interests {
         }
         if (wide) {
             return code +
-                "std::uint8_t grh_list[256];\n"
+                "std::uint8_t grh_list[SliceCount];\n"
                 "const unsigned grh_n = grh_runtime::expandSenderMask(m, " + shStr + ", grh_list);\n"
                 "bool changed = false;\n"
                 "for (unsigned i = 0; i < grh_n; ++i) {\n"
@@ -459,7 +468,8 @@ bool pullSummaryFilterEnabled() {
     return core::generationFlag("hier-b2-summary-filter");
 }
 
-void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, const Shape& shape) {
+void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, const Shape& shape,
+                       std::unordered_map<std::uint32_t, std::uint64_t>* pullByteCcds) {
     const auto& act = shape.activity;
     const auto& transfers = *act.transfers;
     const auto count = transfers.workers.size();
@@ -495,7 +505,48 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
     };
     const auto& shadowPlan = transfers.shadowPlan;
     const bool hasShadows = hier && !shadowPlan.copies.empty();
-    const bool useDeltaBank = hasShadows && (summaryPages == 1) && (words <= 64) && shadowDeltaBankEnabled();
+    if (hier) {
+        // P2 writes canonical storage and consumes per-owner pending/log/dirty
+        // buffers. Remote island readers use shadows, even on the same CCD.
+        const auto width = cut.lanesPerPhysicalCcd();
+        const bool enabled = width && width <= 8 &&
+            hasShadows && shadowPlan.allRemoteReadsShadowed && shadowPlan.allExportsHaveAnchor;
+        std::vector<bool> backed(schedule.states.size());
+        for (const auto& copy : shadowPlan.copies)
+            if (copy.rollbackAnchor) backed[copy.state] = true;
+        std::string table = "static constexpr std::array<std::uint8_t, SliceCount> b1PrereqMask{{";
+        std::size_t total = 0;
+        for (std::size_t t = 0; t < count; ++t) {
+            uint8_t bits = enabled ? static_cast<uint8_t>(1U << (t % width)) : UINT8_MAX;
+            if (enabled) {
+                const auto include = [&](auto node) {
+                    const auto lane = nodePullLane.at(node);
+                    if (lane / width != t / width)
+                        throw std::logic_error("Cross-CCD canonical export access");
+                    bits |= static_cast<uint8_t>(1U << (lane % width));
+                };
+                for (auto state : transfers.workers[t].states) {
+                    if (!backed[state]) {
+                        bits = UINT8_MAX;
+                        break;
+                    }
+                    const auto& row = schedule.states[state];
+                    for (auto node : row.writers) include(node);
+                    for (auto node : row.readers)
+                        if (cut.islandOfNode.at(node) == cut.owner[state]) include(node);
+                }
+            }
+            table += to_string(bits) + ",";
+            total += std::min<unsigned>(width, std::popcount(bits));
+        }
+        model.privateMembers.push_back(table + "}};");
+        if (core::generationFlag("mtask-debug"))
+            std::fprintf(stderr, "[b1-prereq] lanes=%zu width=%u avg_popcount=%.2f\n",
+                         count, width, count ? double(total) / count : 0.0);
+    }
+    const unsigned deltaBankMode = (hasShadows && (summaryPages == 1) && (words <= 64) && shadowDeltaBankEnabled())
+        ? 2U : 0U;
+    const bool useDeltaBank = deltaBankMode != 0U;
     model.privateMembers.push_back(
         "struct alignas(64) ChangeBank {\n"
         "    std::array<std::uint64_t, " + to_string(summaryPages) + "> summary{};\n"
@@ -504,8 +555,31 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
     auto& init = std::ranges::find(model.functions, "init", &ModelFunction::name)->statements;
     init.emplace_back("exported_changed_.fill({});");
     if (useDeltaBank) {
+        const std::size_t deltaCap = (deltaBankMode == 2U) ? 32U : 192U;
+        const uint32_t physCcdsDelta = hier ? std::max<uint32_t>(1U, cut.physicalCcdCount()) : 1U;
+        const unsigned minDeltaFanout = (deltaBankMode == 2U) ? ((physCcdsDelta >= 3U) ? 2U : 1U) : 0U;
+        std::vector<std::vector<uint64_t>> fanoutMask;
+        if (deltaBankMode == 2U) {
+            std::vector<std::vector<uint16_t>> scCcdBits(count);
+            for (std::size_t a = 0; a < count; ++a)
+                scCcdBits[a].assign(transfers.workers[a].states.size(), 0U);
+            for (const auto& sc : shadowPlan.copies) {
+                if (sc.sourceLane < count && sc.sourceBit < scCcdBits[sc.sourceLane].size()) {
+                    const uint32_t dstCcd = cut.physicalCcdOfLane(sc.writerLane);
+                    if (dstCcd < 16U)
+                        scCcdBits[sc.sourceLane][sc.sourceBit] |= static_cast<uint16_t>(1U << dstCcd);
+                }
+            }
+            fanoutMask.assign(count, std::vector<uint64_t>(words, 0ULL));
+            for (std::size_t a = 0; a < count; ++a) {
+                for (std::size_t j = 0; j < scCcdBits[a].size(); ++j) {
+                    if (static_cast<unsigned>(std::popcount(scCcdBits[a][j])) >= minDeltaFanout)
+                        fanoutMask[a][j / 64] |= (uint64_t{1} << (j % 64));
+                }
+            }
+        }
         model.privateMembers.push_back(
-            "static constexpr std::size_t ShadowDeltaCap = 192;\n"
+            "static constexpr std::size_t ShadowDeltaCap = " + to_string(deltaCap) + ";\n"
             "struct alignas(64) DeltaBank {\n"
             "    std::uint64_t packedWords{};\n"
             "    std::array<std::uint8_t, " + to_string(words) + "> base{};\n"
@@ -519,15 +593,19 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             for (std::size_t w = 0; w < words; ++w) {
                 const std::size_t wLo = w * 64;
                 const std::size_t wHi = wLo + 64;
+                const uint64_t fMask = (deltaBankMode == 2U) ? fanoutMask[a][w] : ~uint64_t{0};
                 std::string expr;
-                for (const auto& run : transfers.workers[a].scalars) {
-                    const std::size_t lo = std::max(wLo, run.begin);
-                    const std::size_t hi = std::min(wHi, run.begin + run.count);
-                    if (lo >= hi) continue;
-                    const std::size_t len = hi - lo;
-                    const uint64_t m = (len >= 64) ? ~uint64_t{0} : (((uint64_t{1} << len) - 1ULL) << (lo - wLo));
-                    if (!expr.empty()) expr += " | ";
-                    expr += "(sizeof(typename decltype(" + run.state + ")::value_type) <= 8 ? " + mask(m) + " : 0ULL)";
+                if (fMask) {
+                    for (const auto& run : transfers.workers[a].scalars) {
+                        const std::size_t lo = std::max(wLo, run.begin);
+                        const std::size_t hi = std::min(wHi, run.begin + run.count);
+                        if (lo >= hi) continue;
+                        const std::size_t len = hi - lo;
+                        const uint64_t m = ((len >= 64) ? ~uint64_t{0} : (((uint64_t{1} << len) - 1ULL) << (lo - wLo))) & fMask;
+                        if (!m) continue;
+                        if (!expr.empty()) expr += " | ";
+                        expr += "(sizeof(typename decltype(" + run.state + ")::value_type) <= 8 ? " + mask(m) + " : 0ULL)";
+                    }
                 }
                 elig += (expr.empty() ? std::string("0ULL") : expr) + ",";
             }
@@ -555,31 +633,64 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             uint32_t origLane = UINT32_MAX;
             bool singleCcd = true;
             std::size_t weight = 0;
+            std::vector<std::pair<uint32_t, std::size_t>> laneWeights;
         };
         std::unordered_map<uint32_t, ClInfo> clInfo;
-        const auto recordNode = [&](uint32_t node) {
-            const auto lane = nodePullLane[node];
-            const auto physCcd = cut.physicalCcdOfLane(lane);
-            const auto slot = act.slots[node];
-            const auto byte = act.taskBytes.empty() ? static_cast<uint32_t>(slot / 8)
-                                                    : static_cast<uint32_t>(act.taskBytes[act.byteIndex(slot)].offset);
-            const auto cl = byte / 64U;
-            auto& info = clInfo[cl];
-            if (info.physCcd == UINT32_MAX) {
-                info.physCcd = physCcd;
-                info.origLane = lane;
-            } else if (info.physCcd != physCcd) {
-                info.singleCcd = false;
-            }
-            ++info.weight;
-        };
+        // W14: Deduplicate (state, byte) per exported state so clInfo[cl].weight reflects exact
+        // runtime byte-OR wake work (instead of inflating same-byte multi-reader CLs up to 8x),
+        // and seed laneLoad with both unmovable multi-CCD CLs and shadow copy load so wakes +
+        // shadows balance jointly across the 8 lanes of each CCD!
+        std::vector<std::pair<uint32_t, uint32_t>> stateBytes; // (byte, lane)
         for (std::size_t a = 0; a < count; ++a) {
             for (const auto index : transfers.workers[a].states) {
                 const auto& row = schedule.states[index];
+                stateBytes.clear();
+                const auto collectNode = [&](uint32_t node) {
+                    const auto lane = nodePullLane[node];
+                    const auto slot = act.slots[node];
+                    const auto byte = act.taskBytes.empty()
+                        ? static_cast<uint32_t>(slot / 8)
+                        : static_cast<uint32_t>(act.taskBytes[act.byteIndex(slot)].offset);
+                    stateBytes.emplace_back(byte, lane);
+                };
                 for (auto node : row.readers)
-                    if (!act.stickyEnable.contains(node)) recordNode(static_cast<uint32_t>(node));
+                    if (!act.stickyEnable.contains(node)) collectNode(static_cast<uint32_t>(node));
                 if (row.writers.size() > 1)
-                    for (auto node : row.writers) recordNode(static_cast<uint32_t>(node));
+                    for (auto node : row.writers) collectNode(static_cast<uint32_t>(node));
+                if (stateBytes.empty()) continue;
+                std::ranges::sort(stateBytes);
+                stateBytes.erase(std::unique(stateBytes.begin(), stateBytes.end()), stateBytes.end());
+                for (const auto& [byte, lane] : stateBytes) {
+                    const auto physCcd = cut.physicalCcdOfLane(lane);
+                    const auto cl = byte / 64U;
+                    auto& info = clInfo[cl];
+                    if (info.physCcd == UINT32_MAX) {
+                        info.physCcd = physCcd;
+                        info.origLane = lane;
+                    } else if (info.physCcd != physCcd) {
+                        info.singleCcd = false;
+                    }
+                    ++info.weight;
+                    bool foundLane = false;
+                    for (auto& [l, w] : info.laneWeights) {
+                        if (l == lane) { ++w; foundLane = true; break; }
+                    }
+                    if (!foundLane) info.laneWeights.emplace_back(lane, 1U);
+                }
+            }
+        }
+        std::vector<std::size_t> fixedLaneLoad(count, 0);
+        for (const auto& [cl, info] : clInfo) {
+            (void)cl;
+            if (!info.singleCcd) {
+                for (const auto& [l, w] : info.laneWeights)
+                    if (l < count) fixedLaneLoad[l] += w;
+            }
+        }
+        if (hasShadows) {
+            for (const auto& sc : shadowPlan.copies) {
+                if (sc.writerLane < count)
+                    fixedLaneLoad[sc.writerLane] += 1U;
             }
         }
         const uint32_t physCcds = std::max<uint32_t>(1U, cut.physicalCcdCount());
@@ -602,6 +713,8 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 const uint32_t laneEnd = std::min<uint32_t>(laneBegin + physL, static_cast<uint32_t>(count));
                 if (laneBegin >= laneEnd) continue;
                 std::vector<std::size_t> laneLoad(laneEnd - laneBegin, 0);
+                for (std::size_t off = 0; off < laneLoad.size(); ++off)
+                    laneLoad[off] = fixedLaneLoad[laneBegin + off];
                 for (uint32_t cl : cls) {
                     const auto& info = clInfo[cl];
                     std::size_t bestOff = 0;
@@ -626,6 +739,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                     totalWeight += info.weight;
                 }
             }
+            for (auto fw : fixedLaneLoad) totalWeight += fw;
             std::ranges::sort(allCls, [&](uint32_t a, uint32_t b) {
                 const auto wa = clInfo[a].weight;
                 const auto wb = clInfo[b].weight;
@@ -635,7 +749,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             const std::size_t capPct = resolvePullClCapPct();
             const std::size_t ccdLaneCap = (clBalanceMode == PullClBalanceMode::Cap)
                 ? ((meanLoad * capPct) / 100U) : 0U;
-            std::vector<std::size_t> laneLoad(count, 0);
+            std::vector<std::size_t> laneLoad = fixedLaneLoad;
             for (uint32_t cl : allCls) {
                 const auto& info = clInfo[cl];
                 uint32_t chosen = 0;
@@ -673,6 +787,22 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
         }
     }
 
+    const uint32_t physCcdsTotal = hier ? std::max<uint32_t>(1U, cut.physicalCcdCount()) : 1U;
+    const bool emitDstCcdMask = hier && hasShadows && (physCcdsTotal > 1U) && (physCcdsTotal <= 16U);
+    std::vector<std::vector<uint16_t>> shadowDstCcds;
+    if (emitDstCcdMask) {
+        shadowDstCcds.resize(count);
+        for (std::size_t a = 0; a < count; ++a)
+            shadowDstCcds[a].assign(transfers.workers[a].states.size(), 0U);
+        for (const auto& sc : shadowPlan.copies) {
+            if (sc.sourceLane < count && sc.sourceBit < shadowDstCcds[sc.sourceLane].size()) {
+                const uint32_t dstCcd = cut.physicalCcdOfLane(sc.writerLane);
+                if (dstCcd < 16U)
+                    shadowDstCcds[sc.sourceLane][sc.sourceBit] |= static_cast<uint16_t>(1U << dstCcd);
+            }
+        }
+    }
+
     std::vector<Interests> receivers(count);
     for (std::size_t a = 0; a < count; ++a) {
         const auto id = to_string(a);
@@ -681,6 +811,8 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
         const auto n = (states.size() + 63) / 64;
         const auto dirty = "dirty_words_" + id;
         std::vector<uint64_t> continuation(n);
+        std::vector<uint16_t> bitDstCcds(emitDstCcdMask ? states.size() : 0, 0U);
+        std::vector<uint16_t> wordDstCcds(emitDstCcdMask ? n : 0, 0U);
         Interests local;
         std::map<std::size_t, std::string> side;
         for (std::size_t j = 0; j < states.size(); ++j) {
@@ -713,8 +845,25 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 for (auto node : row.writers) wake(node);
             // Under hierarchical RepCut, route ALL exported activations (including same-island
             // readers) through Phase 3 to eliminate Phase-2 activation races entirely.
-            for (auto& [lane, bytes] : destinations)
+            uint16_t stateDst = emitDstCcdMask ? shadowDstCcds[a][j] : 0U;
+            for (auto& [lane, bytes] : destinations) {
                 ((!hier && lane == a) ? local : receivers[lane]).add(static_cast<uint32_t>(a), static_cast<uint32_t>(j), bytes);
+                const uint32_t dstCcd = hier ? cut.physicalCcdOfLane(lane) : 0U;
+                if (emitDstCcdMask && dstCcd < 16U) {
+                    stateDst |= static_cast<uint16_t>(1U << dstCcd);
+                }
+                if (hier && pullByteCcds) {
+                    const uint64_t ccdBit = (dstCcd < 64U) ? (UINT64_C(1) << dstCcd) : ~UINT64_C(0);
+                    for (const auto& [bOff, wakeBits] : bytes) {
+                        (void)wakeBits;
+                        (*pullByteCcds)[bOff] |= ccdBit;
+                    }
+                }
+            }
+            if (emitDstCcdMask) {
+                bitDstCcds[j] = stateDst;
+                wordDstCcds[j / 64] |= stateDst;
+            }
             std::string notify;
             if (act.states[index].eventResample) notify += "Sync::orFlag(need_event_, true);\n";
             const auto mark = [&](const auto& map, const std::string& field) {
@@ -729,6 +878,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             if (!notify.empty()) side[j] = std::move(notify);
         }
         Code code{"bool again = false;"};
+        if (emitDstCcdMask) code.emplace_back("std::uint16_t grh_cur_dst = 0U;");
         if (n) {
             code.emplace_back("auto& bank = exported_changed_[" + id + "];");
             // P8D-3: Safe conditional ChangeBank init — eliminates per-cycle pre-clear loop
@@ -751,6 +901,25 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 specials += mask(extra[w]) + ",";
             }
             code.emplace_back("static constexpr std::uint64_t top[] = {" + masks + "};");
+            if (emitDstCcdMask) {
+                std::string dstWords, dstUni, dstBits;
+                for (std::size_t w = 0; w < n; ++w) {
+                    const uint16_t wd = wordDstCcds[w];
+                    bool uni = true;
+                    const std::size_t jEnd = std::min(states.size(), (w + 1) * 64);
+                    for (std::size_t j = w * 64; j < jEnd; ++j) {
+                        if (bitDstCcds[j] != wd) { uni = false; break; }
+                    }
+                    dstWords += to_string(wd) + "U,";
+                    dstUni += (uni ? "1U," : "0U,");
+                }
+                for (std::size_t j = 0; j < states.size(); ++j)
+                    dstBits += to_string(bitDstCcds[j]) + "U,";
+                if (dstBits.empty()) dstBits = "0U,";
+                code.emplace_back("static constexpr std::uint16_t dst_word[] = {" + dstWords + "};");
+                code.emplace_back("static constexpr std::uint8_t dst_uni[] = {" + dstUni + "};");
+                code.emplace_back("static constexpr std::uint16_t dst_bit[] = {" + dstBits + "};");
+            }
             if (!side.empty()) {
                 Code notify;
                 for (const auto& [key, bits] : effects)
@@ -771,6 +940,16 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 code.emplace_back("    if (grh_cur_sum[p] & bit) bank.changed[w] |= changed;");
                 code.emplace_back("    else { bank.changed[w] = changed; grh_cur_sum[p] |= bit; }");
             }
+            if (emitDstCcdMask) {
+                code.emplace_back("    const auto wd = dst_word[w];");
+                code.emplace_back("    if ((grh_cur_dst & wd) != wd) {");
+                code.emplace_back("        if (dst_uni[w]) grh_cur_dst |= wd;");
+                code.emplace_back("        else {");
+                code.emplace_back("            for (auto cm = changed; cm; cm &= cm - 1ULL)");
+                code.emplace_back("                grh_cur_dst |= dst_bit[w * 64U + static_cast<unsigned>(std::countr_zero(cm))];");
+                code.emplace_back("        }");
+                code.emplace_back("    }");
+            }
             code.emplace_back("    again |= (top[w] & changed) != 0;");
             if (!side.empty())
                 code.emplace_back("    if (extra[w] & changed) p_notify_" + id + "(w, changed);");
@@ -787,7 +966,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                     code.emplace_back("grh_runtime::commitScalarRunDelta<ShadowDeltaCap>(" + run.state + ".data(), " +
                                       run.pending + ".data(), " + dirty + ".data(), " + to_string(run.begin) + ", " +
                                       to_string(run.count) + ", publish, db.base.data(), db.vals.data(), "
-                                      "grh_packed_words, grh_delta_n, grh_delta_ovf);");
+                                      "grh_packed_words, grh_delta_n, grh_delta_ovf, shadow_delta_eligible_[" + id + "].data());");
                 } else {
                     code.emplace_back("grh_runtime::commitScalarRun(" + run.state + ".data(), " + run.pending +
                                       ".data(), " + dirty + ".data(), " + to_string(run.begin) + ", " +
@@ -837,9 +1016,20 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             if (!local.words.empty()) code.emplace_back(local.pull(false));
             code.emplace_back("}");
         }
-        code.emplace_back("return again;");
-        function(model, "bool", "p_commit_" + id, std::move(code), hierGroupOf(a)).parameters =
-            count > 64 ? "grh_runtime::SenderMask& active_senders" : "std::uint64_t& active_senders";
+        if (emitDstCcdMask) {
+            code.emplace_back("grh_dst_ccds = grh_cur_dst;");
+            code.emplace_back("return again;");
+            const std::string baseParam = count > 64 ? "grh_runtime::SenderMask& active_senders" : "std::uint64_t& active_senders";
+            function(model, "bool", "p_commit_dst_" + id, std::move(code), hierGroupOf(a)).parameters =
+                baseParam + ", std::uint16_t& grh_dst_ccds";
+            function(model, "bool", "p_commit_" + id,
+                     {"std::uint16_t grh_ign = 0U;", "return p_commit_dst_" + id + "(active_senders, grh_ign);"},
+                     hierGroupOf(a)).parameters = baseParam;
+        } else {
+            code.emplace_back("return again;");
+            function(model, "bool", "p_commit_" + id, std::move(code), hierGroupOf(a)).parameters =
+                count > 64 ? "grh_runtime::SenderMask& active_senders" : "std::uint64_t& active_senders";
+        }
     }
     const auto ringMode = resolvePullRingMode();
     const auto ringShiftFor = [&](std::size_t a) -> uint32_t {
@@ -929,6 +1119,13 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
         syncBody.emplace_back("for (const auto& e : kAllShadows) grh_runtime::applyShadowCopyDesc(src, dst, e);");
         function(model, "void", "sync_shadows", std::move(syncBody), 0);
 
+        Code drainBatchBody{
+            "grh_runtime::drainShadowBatchBuf(shadow_src_pools_.data(), shadow_dst_pools_.data(), buf, final_ok);"
+        };
+        auto& drainBatchFn = function(model, "void", "flush_shadow_batch", std::move(drainBatchBody), 0);
+        drainBatchFn.parameters = "grh_runtime::ShadowDeferBuf& buf, bool final_ok";
+        drainBatchFn.qualifiers = " noexcept";
+
         Code flushBody{
             "grh_runtime::flushShadowDeferBuf(shadow_src_pools_.data(), shadow_dst_pools_.data(), buf);"
         };
@@ -974,7 +1171,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             std::string body;
             const auto sh = wideMask ? (ringShiftFor(a) & 255U) : (ringShiftFor(a) & 63U);
             if (fastListDist > 0U && !useSummary1Fast) {
-                body += "auto m = active_senders & " + senderMaskExpr(unionSenders, wideMask) + ";\nif (!m) return false;\n";
+                body += "auto m = active_senders & " + senderMaskExpr(unionSenders, count) + ";\nif (!m) return false;\n";
                 receivers[a].emitFusedTables(count, body);
                 shadowReceivers[a].emitTables(count, body);
                 if (useDeltaBank) {
@@ -996,13 +1193,13 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 body += "bool changed = false;\n";
                 if (!receivers[a].words.empty()) {
                     body += "{\nauto grh_wake = [&]() -> bool {\n" +
-                            receivers[a].pull(true, ringShiftFor(a), useSummary1Fast, 0U, fastListDeferHi, wideMask) +
+                            receivers[a].pull(true, ringShiftFor(a), useSummary1Fast, 0U, fastListDeferHi, count) +
                             "\n};\nchanged |= grh_wake();\n}\n";
                 }
-                body += "if (auto cm = active_senders & " + senderMaskExpr(shadowReceivers[a].senders, wideMask) + ") {\n";
+                body += "if (auto cm = active_senders & " + senderMaskExpr(shadowReceivers[a].senders, count) + ") {\n";
                 shadowReceivers[a].emitTables(count, body);
                 if (wideMask) {
-                    body += "    std::uint8_t grh_cl[256];\n"
+                    body += "    std::uint8_t grh_cl[SliceCount];\n"
                             "    const unsigned grh_cn = grh_runtime::expandSenderMask(cm, 0U, grh_cl);\n"
                             "    for (unsigned i = 0; i < grh_cn; ++i) {\n"
                             "        const unsigned s = grh_cl[i];\n"
@@ -1025,14 +1222,14 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                     : (maskTy + " active_senders, grh_runtime::ShadowDeferBuf* grh_defer");
         } else {
             function(model, "bool", "p_pull_" + to_string(a),
-                     {receivers[a].pull(true, ringShiftFor(a), useSummary1Fast, fastListDist, fastListDeferHi, wideMask)},
+                     {receivers[a].pull(true, ringShiftFor(a), useSummary1Fast, fastListDist, fastListDeferHi, count)},
                      hierGroupOf(a)).parameters =
                 useSummary1Fast
                     ? (maskTy + " active_senders, const std::uint64_t* grh_summaries")
                     : (maskTy + " active_senders");
         }
         if (anySender(unionSenders))
-            inlinePull.emplace_back("if (active_senders & " + senderMaskExpr(unionSenders, wideMask) +
+            inlinePull.emplace_back("if (active_senders & " + senderMaskExpr(unionSenders, count) +
                                     ") p_pull_" + to_string(a) + "(active_senders" +
                                     (useSummary1Fast ? ", nullptr" : "") +
                                     (laneHasShadows ? ", nullptr);" : ");"));
@@ -1047,6 +1244,24 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
         commitDisp.emplace_back("default: return false;\n}");
         function(model, "bool", "commit_export_lane", std::move(commitDisp), 0).parameters =
             "std::uint32_t lane, " + maskTy + "& active_senders";
+
+        if (hasShadows) {
+            Code commitDstDisp;
+            if (emitDstCcdMask) {
+                commitDstDisp.emplace_back("switch (lane) {");
+                for (std::size_t a = 0; a < count; ++a) {
+                    if (transfers.workers[a].states.empty()) continue;
+                    commitDstDisp.emplace_back("case " + to_string(a) + "U: return p_commit_dst_" + to_string(a) +
+                                               "(active_senders, dst_ccds);");
+                }
+                commitDstDisp.emplace_back("default: dst_ccds = 0U; return false;\n}");
+            } else {
+                commitDstDisp.emplace_back("dst_ccds = 0xffffU;");
+                commitDstDisp.emplace_back("return commit_export_lane(lane, active_senders);");
+            }
+            function(model, "bool", "commit_export_lane_dst", std::move(commitDstDisp), 0).parameters =
+                "std::uint32_t lane, " + maskTy + "& active_senders, std::uint16_t& dst_ccds";
+        }
 
         Code commitSumDisp;
         if (useSummary1Fast) {
@@ -1153,6 +1368,15 @@ void localizeRoundFlags(Skeleton& model, const Shape& shape) {
         auto& dirtyFn = function(model, "bool", "round_flags_dirty_ccd", std::move(dirtyCheck), 0);
         dirtyFn.parameters = "std::uint32_t ccd";
         dirtyFn.qualifiers = " noexcept";
+
+        Code maskCheck{
+            "const auto& flags = round_flags_[ccd];",
+            "const bool anyDirty = " + (dirtyExpr.empty() ? std::string("false") : dirtyExpr) + ";",
+            "return static_cast<std::uint8_t>((anyDirty ? 1U : 0U) | (flags.need_event_ ? 2U : 0U));"
+        };
+        auto& maskFn = function(model, "std::uint8_t", "round_flags_mask_ccd", std::move(maskCheck), 0);
+        maskFn.parameters = "std::uint32_t ccd";
+        maskFn.qualifiers = " noexcept";
 
         auto& clearFn = function(model, "void", "clear_round_flags", {"round_flags_.fill({});"}, 0);
         clearFn.qualifiers = " noexcept";

@@ -6,6 +6,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "effect-census.hpp"
+#include "native-km1.hpp"
 #include "slang/util/Hash.h"
 #include "transform/grhsim-cost/contract.hpp"
 #include "transform/grhsim-guide/model.hpp"
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <concepts>
 #include <cstdio>
@@ -35,6 +37,93 @@
 #include <unordered_set>
 
 namespace wolvrix::lib::transform::partition {
+
+static bool validateKm1Inputs(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::size_t numBlocks,
+    double imbalance,
+    std::string& error) {
+    if (!std::isfinite(imbalance) ||
+        numBlocks > (std::size_t{1} << 30) ||
+        numVertices > (std::size_t{1} << 30) ||
+        edgeWeights.size() > (std::size_t{1} << 30) ||
+        pins.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max() / 2) ||
+        vertexWeights.size() != numVertices ||
+        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
+        hyperedgeOffsets.front() != 0 ||
+        hyperedgeOffsets.back() != pins.size() ||
+        !std::ranges::is_sorted(hyperedgeOffsets)) {
+        error = "Invalid hypergraph buffer dimensions";
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::size_t numBlocks,
+    double imbalance,
+    std::size_t seed,
+    std::size_t solverThreads,
+    std::string& error) {
+    error.clear();
+    if (numVertices == 0)
+        return std::vector<std::uint32_t>{};
+    if (numBlocks <= 1)
+        return std::vector<std::uint32_t>(numVertices, 0);
+    if (!validateKm1Inputs(numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+                           numBlocks, imbalance, error)) {
+        return std::nullopt;
+    }
+    if (numVertices < numBlocks || edgeWeights.empty()) {
+        return nativePartitionHypergraphKm1(
+            numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+            numBlocks, imbalance, seed, solverThreads, error);
+    }
+    if (core::generationFlag("mtask-debug")) {
+        std::fprintf(stderr, "[mtask-dbg-km1] backend=native nv=%zu ne=%zu pins=%zu k=%zu eps=%.4f seed=%zu\n",
+                     numVertices, edgeWeights.size(), pins.size(), numBlocks, imbalance, seed);
+    }
+    return nativePartitionHypergraphKm1(
+        numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+        numBlocks, imbalance, seed, solverThreads, error);
+}
+
+std::optional<std::vector<std::uint32_t>> improvePartitionHypergraphKm1(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::span<const std::uint32_t> initialPartition,
+    std::size_t numBlocks,
+    double imbalance,
+    std::size_t numVcycles,
+    std::size_t seed,
+    std::size_t solverThreads,
+    std::string& error) {
+    error.clear();
+    if (numBlocks <= 1 || numVertices == 0)
+        return std::vector<std::uint32_t>(numVertices, 0);
+    if (initialPartition.size() != numVertices ||
+        !validateKm1Inputs(numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+                           numBlocks, imbalance, error)) {
+        error = "Invalid warm-start hypergraph buffer dimensions";
+        return std::nullopt;
+    }
+    return nativeImprovePartitionHypergraphKm1(
+        numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+        initialPartition, numBlocks, imbalance, numVcycles,
+        seed, solverThreads, error);
+}
 
 uint64_t computeNodeCost(const core::Graph& graph, const Node& node) {
     uint64_t cost = 4;
@@ -1058,6 +1147,45 @@ namespace {
 using namespace core;
 using Ids = std::vector<NodeId>;
 
+double islandObjective(double mean, const std::array<double, 3>& work, const std::array<double, 3>& prob,
+                       std::vector<std::pair<double, double>>& samples) {
+    double worst = 0;
+    for (std::size_t w = 0; w < prob.size(); ++w)
+        if (prob[w] > 1e-9) worst = std::max(worst, work[w] / prob[w]);
+    std::ranges::sort(samples, std::greater{}, [](const auto& kv) { return kv.first; });
+    double mass = 0, tail = 0;
+    for (const auto& [t, pr] : samples) {
+        const double take = std::min(pr, 0.05 - mass);
+        tail += t * take;
+        mass += take;
+        if (mass >= 0.05 - 1e-9) break;
+    }
+    const double cvar = mass > 1e-9 ? tail / mass : mean;
+    return 0.65 * mean + 0.25 * cvar + 0.10 * worst;
+}
+
+bool isImmutableConstantValue(const core::Graph& graph, core::ValueId value, bool keepDeclared = false) {
+    if (!value)
+        return false;
+    const auto def = graph.valueDef(value);
+    if (!def || graph.opKind(def) != dialect::grh::op::constant)
+        return false;
+    if (graph.valueIsInput(value) || graph.valueIsOutput(value) || graph.valueIsInout(value))
+        return false;
+    for (const auto& port : graph.inoutPorts()) {
+        if (port.in == value || port.out == value || port.oe == value)
+            return false;
+    }
+    if (keepDeclared && (graph.isDeclaredSymbol(graph.operationSymbol(def)) ||
+                         graph.isDeclaredSymbol(graph.valueSymbol(value))))
+        return false;
+    const auto type = graph.valueLogicalType(value);
+    if (type.kind == core::ValueType::String)
+        return true;
+    return type.kind == core::ValueType::Logic && type.domain == core::LogicDomain::TwoState &&
+           type.shape.empty() && type.width > 0;
+}
+
 enum EventClass : uint8_t {
     Top = 0,
     Sparse = 1,
@@ -1071,9 +1199,13 @@ struct Cluster {
     uint64_t scenDistTop = 0, scenDistTail = 0;
     std::size_t level = 0;
     std::size_t part = 0;
+    std::size_t ccd = 0;
     uint8_t eventClass = EventClass::FastClock;
     bool isolatedTopCall = false;
     bool coldSystemTask = false;
+    bool hasWrite = false;
+    bool criticalComb = false;
+    bool ccdLocked = false;
 };
 
 struct Dag {
@@ -1216,8 +1348,14 @@ void visitEdges(const Graph& graph, const Schedule& schedule, Keep keep, Add add
     }
 }
 
+double computeNodeWakeProb(const Schedule& schedule, NodeId u, const guide::Model* model) {
+    if (!model || !model->sampleCount())
+        return 1.0;
+    return model->supernodeRobustWakeProb(schedule.nodes[u].members);
+}
+
 Dag supernodes(const Graph& graph, const Schedule& schedule, MTaskSchedule& plan,
-               const guide::Model* model) {
+               const guide::Model* model, bool includeAllFanoutIncoming = false) {
     Dag dag;
     dag.nodes.resize(schedule.nodes.size());
     dag.incoming.resize(dag.nodes.size());
@@ -1247,6 +1385,7 @@ Dag supernodes(const Graph& graph, const Schedule& schedule, MTaskSchedule& plan
             }
             node.eventClass = isSparse ? EventClass::Sparse : EventClass::FastClock;
         }
+        node.hasWrite = (schedule.nodes[u].kind == NodeKind::Write);
         if (schedule.nodes[u].kind == NodeKind::Call) {
             for (auto op : schedule.nodes[u].members) {
                 const auto kind = graph.opKind(op);
@@ -1268,7 +1407,7 @@ Dag supernodes(const Graph& graph, const Schedule& schedule, MTaskSchedule& plan
         }
         plan.totalCost += node.cost;
     }
-    constexpr std::size_t fanoutLimit = 32;
+    const std::size_t fanoutLimit = includeAllFanoutIncoming ? 1024 : 32;
     const auto add = [&](NodeId u, NodeId v, std::size_t fanout = 1) {
         if (u == noNode || u == v)
             return;
@@ -1297,8 +1436,8 @@ Dag supernodes(const Graph& graph, const Schedule& schedule, MTaskSchedule& plan
 // Each sweep maps a node directly to its surviving representative. Rebuild
 // adjacency once per sweep instead of moving edges after each contraction.
 template<typename Sweep>
-void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, Sweep sweep,
-              uint64_t optCpCap = UINT64_MAX / 4,
+void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, bool lockCcd, Sweep sweep,
+              uint64_t optCpCap = UINT64_MAX / 4, uint64_t topCap = UINT64_MAX / 4,
               uint64_t scenCpCap = UINT64_MAX / 4) {
     auto count = dag.order.size();
     if (count <= target)
@@ -1312,9 +1451,16 @@ void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, Sweep 
             return false;
         if (nodes[u].isolatedTopCall || nodes[root].isolatedTopCall)
             return false;
+        if ((nodes[u].criticalComb && nodes[root].hasWrite) ||
+            (nodes[root].criticalComb && nodes[u].hasWrite))
+            return false;
         if (nodes[u].eventClass != nodes[root].eventClass)
             return false;
-        const bool exemptSpan = nodes[u].eventClass == EventClass::Sparse;
+        if (lockCcd && nodes[u].ccd != nodes[root].ccd)
+            return false;
+        const bool isPinnedTop = lockCcd && nodes[u].eventClass == EventClass::Top;
+        const bool exemptSpan = isPinnedTop || nodes[u].eventClass == EventClass::Sparse;
+        const auto effCap = isPinnedTop ? std::min(cap, topCap) : cap;
         const auto effCpCap = exemptSpan ? UINT64_MAX / 4 : cpCap;
         const auto effOptCpCap = exemptSpan ? UINT64_MAX / 4 : optCpCap;
         const auto effScenCpCap = exemptSpan ? UINT64_MAX / 4 : scenCpCap;
@@ -1327,7 +1473,7 @@ void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, Sweep 
         const auto newScenCost = nodes[u].scenCost + nodes[root].scenCost;
         const auto newScenTop = std::max(nodes[u].scenDistTop, nodes[root].scenDistTop);
         const auto newScenTail = std::max(nodes[u].scenDistTail, nodes[root].scenDistTail);
-        if (count == target || newCost > cap || newTop + newCost + newTail > effCpCap ||
+        if (count == target || newCost > effCap || newTop + newCost + newTail > effCpCap ||
             newOptTop + newOptCost + newOptTail > effOptCpCap ||
             newScenTop + newScenCost + newScenTail > effScenCpCap)
             return false;
@@ -1355,9 +1501,13 @@ void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, Sweep 
         group.optCost = nodes[r].optCost;
         group.scenCost = nodes[r].scenCost;
         group.part = nodes[r].part;
+        group.ccd = nodes[r].ccd;
         group.eventClass = nodes[r].eventClass;
         group.isolatedTopCall = group.isolatedTopCall || nodes[u].isolatedTopCall;
         group.coldSystemTask = group.coldSystemTask || nodes[u].coldSystemTask;
+        group.hasWrite = group.hasWrite || nodes[u].hasWrite;
+        group.criticalComb = group.criticalComb || nodes[u].criticalComb;
+        group.ccdLocked = group.ccdLocked || nodes[u].ccdLocked;
         group.members.insert(group.members.end(), nodes[u].members.begin(), nodes[u].members.end());
         for (auto v : nodes[u].succ)
             if (r != owner[v])
@@ -1367,7 +1517,7 @@ void contract(Dag& dag, std::size_t target, uint64_t cap, uint64_t cpCap, Sweep 
     dag.rebuild();
 }
 
-// Legacy label-propagation placement (preserved for T <= 8 / non-hierarchical).
+// Legacy label-propagation placement (preserved for fallback / non-hierarchical).
 void placeLegacy(Dag& dag, std::size_t threads, uint64_t total) {
     std::vector<uint8_t> part(dag.nodes.size());
     std::vector<uint64_t> load(threads), votes(threads), cost;
@@ -1408,7 +1558,36 @@ void placeLegacy(Dag& dag, std::size_t threads, uint64_t total) {
     }
     for (auto u : dag.order) {
         dag.nodes[u].part = part[u];
+        dag.nodes[u].ccd = 0;
     }
+}
+
+struct CanonicalHypergraph {
+    std::vector<std::size_t> offsets;
+    std::vector<uint32_t> pins;
+    std::vector<int32_t> edgeWeights;
+    std::vector<int32_t> vertexWeights;
+    std::vector<NodeId> localToNode;
+};
+
+struct RawNet {
+    std::vector<uint32_t> pins;
+    uint64_t weight = 1;
+};
+
+std::vector<int32_t> quantizePositiveWeights(std::span<const uint64_t> raw, uint64_t maxSum) {
+    uint64_t sum = 0;
+    for (auto w : raw)
+        sum += std::max<uint64_t>(1, w);
+    std::vector<int32_t> out(raw.size(), 1);
+    if (sum == 0)
+        return out;
+    const double scale = sum > maxSum ? static_cast<double>(maxSum) / static_cast<double>(sum) : 1.0;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const double scaled = std::max(1.0, static_cast<double>(std::max<uint64_t>(1, raw[i])) * scale);
+        out[i] = static_cast<int32_t>(std::min<double>(scaled, static_cast<double>(INT32_MAX / 4)));
+    }
+    return out;
 }
 
 struct ScenarioBaseWeights {
@@ -1423,6 +1602,698 @@ struct ScenarioBaseWeights {
     std::vector<double> wlWeightSum;
     std::vector<Load4> nodeLoad4;
 };
+
+CanonicalHypergraph buildPlacementHypergraph(const Graph& graph, const Schedule& schedule,
+                                             const Dag& dag, std::size_t coresPerCcd,
+                                             const guide::Model* model,
+                                             bool excludeTop = false,
+                                             const ScenarioBaseWeights* scenAudit = nullptr) {
+    CanonicalHypergraph hg;
+    const auto n = dag.nodes.size();
+    std::vector<uint32_t> nodeToLocal(n, UINT32_MAX);
+    // Assign local IDs strictly in ascending NodeId order (invariant to boundary permutation!).
+    for (NodeId u = 0; u < n; ++u) {
+        if (dag.nodes[u].members.empty())
+            continue;
+        if (excludeTop && dag.nodes[u].eventClass == EventClass::Top)
+            continue;
+        nodeToLocal[u] = static_cast<uint32_t>(hg.localToNode.size());
+        hg.localToNode.push_back(u);
+    }
+    const auto nv = hg.localToNode.size();
+    const bool hasGuide = model && model->sampleCount() > 0;
+
+    std::vector<uint64_t> rawVertexWeights(nv, 1);
+    std::vector<double> nodeWake(nv, 1.0);
+    uint64_t sumLive16 = 0, sumStatCost = 0;
+    const bool hasLoad4 = scenAudit && !scenAudit->nodeLoad4.empty();
+    const std::size_t loadOverallDim = hasLoad4 ? (scenAudit->numDims - 1) : 0;
+    bool anyFastHg = false;
+    for (std::size_t i = 0; i < nv; ++i) {
+        if (dag.nodes[hg.localToNode[i]].eventClass == EventClass::FastClock) {
+            anyFastHg = true;
+            break;
+        }
+    }
+    if (hasGuide) {
+        for (std::size_t i = 0; i < nv; ++i) {
+            const auto u = hg.localToNode[i];
+            if (anyFastHg && dag.nodes[u].eventClass != EventClass::FastClock)
+                continue;
+            sumStatCost += dag.nodes[u].cost;
+            uint64_t l16 = 0;
+            if (hasLoad4) {
+                for (auto m : dag.nodes[u].members)
+                    if (m < scenAudit->nodeLoad4.size())
+                        l16 += scenAudit->nodeLoad4[m].v[loadOverallDim];
+            }
+            if (l16 == 0) {
+                uint64_t sc = dag.nodes[u].scenCost > 0 ? dag.nodes[u].scenCost : dag.nodes[u].optCost;
+                if (dag.nodes[u].coldSystemTask) sc = std::min(sc, dag.nodes[u].optCost);
+                l16 = std::max<uint64_t>(1, sc * 16);
+            }
+            sumLive16 += l16;
+        }
+    }
+    const double staticRegFrac = (coresPerCcd > 0 && schedule.simThreads / coresPerCcd == 2) ? 0.35 : 0.16;
+    const double staticToLiveScale = (sumStatCost > 0 && sumLive16 > 0)
+        ? (staticRegFrac * static_cast<double>(sumLive16) / static_cast<double>(sumStatCost))
+        : 0.0;
+    for (std::size_t i = 0; i < nv; ++i) {
+        const auto u = hg.localToNode[i];
+        if (hasGuide) {
+            nodeWake[i] = computeNodeWakeProb(schedule, u, model);
+            if (anyFastHg && dag.nodes[u].eventClass != EventClass::FastClock) {
+                rawVertexWeights[i] = 1;
+                continue;
+            }
+            uint64_t live16 = 0;
+            if (hasLoad4) {
+                for (auto m : dag.nodes[u].members)
+                    if (m < scenAudit->nodeLoad4.size())
+                        live16 += scenAudit->nodeLoad4[m].v[loadOverallDim];
+            }
+            if (live16 == 0) {
+                uint64_t sc = dag.nodes[u].scenCost > 0 ? dag.nodes[u].scenCost : dag.nodes[u].optCost;
+                if (dag.nodes[u].coldSystemTask)
+                    sc = std::min(sc, dag.nodes[u].optCost);
+                live16 = std::max<uint64_t>(1, sc * 16);
+            }
+            const uint64_t statReg = static_cast<uint64_t>(
+                std::llround(static_cast<double>(dag.nodes[u].cost) * staticToLiveScale));
+            rawVertexWeights[i] = std::max<uint64_t>(1, live16 + statReg);
+        } else {
+            rawVertexWeights[i] = std::max<uint64_t>(1, dag.nodes[u].cost);
+        }
+    }
+    hg.vertexWeights = quantizePositiveWeights(rawVertexWeights, uint64_t{1} << 29);
+
+    uint64_t rawScenCP = 0;
+    if (hasGuide) {
+        for (std::size_t i = 0; i < nv; ++i) {
+            const auto u = hg.localToNode[i];
+            const uint64_t sp = dag.nodes[u].scenDistTop + dag.nodes[u].scenCost + dag.nodes[u].scenDistTail;
+            if (sp > rawScenCP) rawScenCP = sp;
+        }
+    }
+
+    constexpr std::size_t kFullPinLimit = 1024;
+    constexpr std::size_t kSubnetChunk = 256;
+    std::vector<RawNet> nets;
+    nets.reserve(schedule.boundaries.size() + schedule.states.size());
+
+    auto emitNet = [&](std::vector<uint32_t> pins, uint64_t weight) {
+        if (pins.size() < 2)
+            return;
+        std::ranges::sort(pins);
+        pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+        if (pins.size() < 2)
+            return;
+        nets.push_back({std::move(pins), std::max<uint64_t>(1, weight)});
+    };
+
+    const uint64_t syncFloor = (coresPerCcd > 0 && schedule.simThreads / coresPerCcd >= 4)
+        ? uint64_t{5000}
+        : uint64_t{0};
+    const bool useCpWeightKm1 = (syncFloor == 0);
+
+    // 1. Data boundaries (all fanouts included; skip immutable constants for placement affinity).
+    for (std::size_t rowIdx = 0; rowIdx < schedule.boundaries.size(); ++rowIdx) {
+        const auto& row = schedule.boundaries[rowIdx];
+        if (row.producer == noNode || row.producer >= n)
+            continue;
+        const auto prodLocal = nodeToLocal[row.producer];
+        if (prodLocal == UINT32_MAX)
+            continue;
+        if (isImmutableConstantValue(graph, row.value, false))
+            continue;
+        std::vector<uint32_t> consumers;
+        consumers.reserve(row.consumers.size());
+        for (auto v : row.consumers) {
+            if (v < n && nodeToLocal[v] != UINT32_MAX && nodeToLocal[v] != prodLocal)
+                consumers.push_back(nodeToLocal[v]);
+        }
+        if (consumers.empty())
+            continue;
+        std::ranges::sort(consumers);
+        consumers.erase(std::unique(consumers.begin(), consumers.end()), consumers.end());
+
+        const auto fanout = consumers.size();
+        uint64_t weight = 1;
+        if (hasGuide) {
+            weight = row.value
+                ? std::max<uint64_t>(1, model->calibratedBoundaryWeight(row.value, fanout, /*applyFanoutFactor=*/true))
+                : 1000;
+            weight += syncFloor;
+            if (useCpWeightKm1 && rawScenCP > 0) {
+                const uint64_t prodEnd = dag.nodes[row.producer].scenDistTop + dag.nodes[row.producer].scenCost;
+                uint64_t bestPath = 0;
+                for (uint32_t ci : consumers) {
+                    const auto cv = hg.localToNode[ci];
+                    const uint64_t pathLen = prodEnd + dag.nodes[cv].scenCost + dag.nodes[cv].scenDistTail;
+                    if (pathLen > bestPath) bestPath = pathLen;
+                }
+                const double slack = bestPath < rawScenCP ? static_cast<double>(rawScenCP - bestPath) : 0.0;
+                const double cpMult = 1.0 + 3.0 * std::exp(-slack / std::max(1.0, 0.10 * static_cast<double>(rawScenCP)));
+                weight = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(static_cast<double>(weight) * cpMult)));
+            }
+        }
+
+        if (fanout + 1 <= kFullPinLimit) {
+            consumers.push_back(prodLocal);
+            emitNet(std::move(consumers), weight);
+        } else {
+            std::ranges::sort(consumers, {}, [&](uint32_t idx) {
+                const auto u = hg.localToNode[idx];
+                const auto ek = static_cast<uint8_t>(schedule.nodes[u].snEvent->kind);
+                return std::pair{ek, idx};
+            });
+            const std::size_t chunks = (fanout + kSubnetChunk - 1) / kSubnetChunk;
+            const uint64_t subW = std::max<uint64_t>(
+                1, static_cast<uint64_t>(std::llround(static_cast<double>(weight) / std::sqrt(static_cast<double>(chunks)))));
+            for (std::size_t start = 0; start < fanout; start += kSubnetChunk) {
+                const std::size_t end = std::min(fanout, start + kSubnetChunk);
+                std::vector<uint32_t> sub;
+                sub.reserve(end - start + 1);
+                sub.push_back(prodLocal);
+                sub.insert(sub.end(), consumers.begin() + static_cast<std::ptrdiff_t>(start),
+                           consumers.begin() + static_cast<std::ptrdiff_t>(end));
+                emitNet(std::move(sub), subW);
+            }
+        }
+    }
+
+    // 2. State RW locality nets + writer chains.
+    for (std::size_t stateIdx = 0; stateIdx < schedule.states.size(); ++stateIdx) {
+        const auto& state = schedule.states[stateIdx];
+        if (state.writers.empty())
+            continue;
+        std::vector<uint32_t> pins;
+        pins.reserve(state.readers.size() + state.writers.size());
+        double maxWriterWake = 0.0;
+        for (auto r : state.readers)
+            if (r < n && nodeToLocal[r] != UINT32_MAX)
+                pins.push_back(nodeToLocal[r]);
+        uint32_t prevW = UINT32_MAX;
+        for (auto w : state.writers) {
+            if (w >= n || nodeToLocal[w] == UINT32_MAX)
+                continue;
+            const auto wl = nodeToLocal[w];
+            pins.push_back(wl);
+            maxWriterWake = std::max(maxWriterWake, nodeWake[wl]);
+            if (prevW != UINT32_MAX && prevW != wl)
+                emitNet({prevW, wl}, hasGuide ? 400 : 4);
+            prevW = wl;
+        }
+        const uint64_t stateWeight = hasGuide
+            ? ((model->source() == guide::ModelSource::BoolDiff && state.declaration
+                ? model->calibratedStateWeight(state.declaration)
+                : std::max<uint64_t>(2, static_cast<uint64_t>(std::llround(20.0 + 1000.0 * maxWriterWake)))) + syncFloor)
+            : 2;
+        if (pins.size() <= kFullPinLimit) {
+            emitNet(std::move(pins), stateWeight);
+        } else {
+            std::ranges::sort(pins);
+            pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+            const auto anchor = nodeToLocal[state.writers.front()];
+            const std::size_t chunks = (pins.size() + kSubnetChunk - 1) / kSubnetChunk;
+            const uint64_t subW = std::max<uint64_t>(
+                1, static_cast<uint64_t>(std::llround(static_cast<double>(stateWeight) / std::sqrt(static_cast<double>(chunks)))));
+            for (std::size_t start = 0; start < pins.size(); start += kSubnetChunk) {
+                const std::size_t end = std::min(pins.size(), start + kSubnetChunk);
+                std::vector<uint32_t> sub;
+                sub.reserve(end - start + 1);
+                if (anchor != UINT32_MAX)
+                    sub.push_back(anchor);
+                sub.insert(sub.end(), pins.begin() + static_cast<std::ptrdiff_t>(start),
+                           pins.begin() + static_cast<std::ptrdiff_t>(end));
+                emitNet(std::move(sub), subW);
+            }
+        }
+    }
+
+    // 3. Unrelaxed external effect chain.
+    std::unordered_map<OperationId, uint32_t, OperationIdHash> effectOwner;
+    for (std::size_t i = 0; i < nv; ++i) {
+        const auto u = hg.localToNode[i];
+        for (auto op : schedule.nodes[u].members)
+            if (operationEffect(graph, op) == OpEffect::External)
+                effectOwner.emplace(op, static_cast<uint32_t>(i));
+    }
+    uint32_t prevEff = UINT32_MAX;
+    for (auto op : orderedEffects(graph)) {
+        const auto it = effectOwner.find(op);
+        if (it == effectOwner.end() || relaxEffectOrder(graph, op, schedule.threadsDpi))
+            continue;
+        if (prevEff != UINT32_MAX && prevEff != it->second)
+            emitNet({prevEff, it->second}, hasGuide ? 800 : 8);
+        prevEff = it->second;
+    }
+
+    // Sort nets canonically and merge duplicate pin sets (guarantees permutation invariance).
+    std::ranges::sort(nets, [](const RawNet& a, const RawNet& b) {
+        return a.pins < b.pins;
+    });
+    std::vector<uint64_t> mergedWeights;
+    hg.offsets.push_back(0);
+    for (std::size_t i = 0; i < nets.size();) {
+        uint64_t wsum = nets[i].weight;
+        std::size_t j = i + 1;
+        while (j < nets.size() && nets[j].pins == nets[i].pins) {
+            wsum = std::min<uint64_t>(uint64_t{1} << 40, wsum + nets[j].weight);
+            ++j;
+        }
+        hg.pins.insert(hg.pins.end(), nets[i].pins.begin(), nets[i].pins.end());
+        hg.offsets.push_back(hg.pins.size());
+        mergedWeights.push_back(wsum);
+        i = j;
+    }
+    hg.edgeWeights = quantizePositiveWeights(mergedWeights, uint64_t{1} << 29);
+    return hg;
+}
+
+bool placeHierarchicalKm1(const Graph& graph, const Schedule& schedule, Dag& dag,
+                          std::size_t threads, std::size_t coresPerCcd,
+                          const guide::Model* model,
+                          ScenarioBaseWeights* scenAudit = nullptr) {
+    const auto B = coresPerCcd;
+    if (B == 0)
+        return false;
+    const auto C = threads / B;
+    if (C < 2 || C * B != threads)
+        return false;
+
+    constexpr double kCcdImbalance = 0.03;
+    constexpr double kCoreImbalance = 0.05;
+    constexpr double kCcdRatioPrepack = 1.10;
+    constexpr std::size_t kSolverThreads = 8;
+
+    // Pin pure-Top supernodes onto CCD 0 whenever non-Top nodes dominate the chip.
+    std::size_t nonTopCount = 0;
+    Ids topNodes;
+    for (NodeId u = 0; u < dag.nodes.size(); ++u) {
+        if (dag.nodes[u].members.empty()) continue;
+        if (dag.nodes[u].eventClass == EventClass::Top) topNodes.push_back(u);
+        else ++nonTopCount;
+    }
+    const bool pinTopToCcd0 = !topNodes.empty() && nonTopCount >= threads;
+
+    auto hg = buildPlacementHypergraph(graph, schedule, dag, coresPerCcd, model, pinTopToCcd0, scenAudit);
+    const auto nv = hg.localToNode.size();
+    if (nv < threads)
+        return false;
+
+    const bool hasScen4D = scenAudit && !scenAudit->nodeLoad4.empty();
+    const std::size_t numDims = hasScen4D ? scenAudit->numDims : 1;
+    std::vector<Load4> vLoad(nv);
+    std::vector<uint64_t> vStatic(nv, 0);
+    bool anyFast = false;
+    for (std::size_t i = 0; i < nv; ++i) {
+        if (dag.nodes[hg.localToNode[i]].eventClass == EventClass::FastClock) {
+            anyFast = true;
+            break;
+        }
+    }
+    for (std::size_t i = 0; i < nv; ++i) {
+        const NodeId u = hg.localToNode[i];
+        vStatic[i] = dag.nodes[u].cost;
+        if (anyFast && dag.nodes[u].eventClass != EventClass::FastClock)
+            continue;
+        if (hasScen4D) {
+            Load4 ld{};
+            for (auto m : dag.nodes[u].members)
+                if (m < scenAudit->nodeLoad4.size())
+                    ld.add(scenAudit->nodeLoad4[m], numDims);
+            if (!ld.anyPositive(numDims))
+                ld.v[0] = std::max<uint64_t>(1, dag.nodes[u].scenCost * 16);
+            vLoad[i] = ld;
+        } else {
+            const uint64_t w = dag.nodes[u].scenCost > 0 ? dag.nodes[u].scenCost
+                                                         : std::max<uint64_t>(1, dag.nodes[u].cost);
+            vLoad[i].v[0] = w * 16;
+        }
+    }
+
+    // Build DSU placement equality atoms from schedule.copies so cloned scalar
+    // registerReadPort(R) stays co-located with write(R) and its consumer.
+    const bool lockCopies = schedule.cacheGroups > 1 && !schedule.copies.empty();
+    std::vector<uint32_t> atomOfLocal(nv);
+    std::iota(atomOfLocal.begin(), atomOfLocal.end(), 0u);
+    std::size_t numAtoms = nv;
+    std::size_t lockedAtoms = 0;
+    if (lockCopies) {
+        std::unordered_map<uint32_t, uint32_t> opToLocal;
+        opToLocal.reserve(nv * 4);
+        for (uint32_t i = 0; i < nv; ++i) {
+            const NodeId u = hg.localToNode[i];
+            for (auto m : dag.nodes[u].members)
+                for (auto op : schedule.nodes[m].members)
+                    opToLocal.emplace(op.index, i);
+        }
+        std::unordered_map<uint32_t, std::vector<uint32_t>> stateWriterLocals;
+        for (std::size_t si = 0; si < schedule.states.size(); ++si) {
+            const auto& st = schedule.states[si];
+            if (!st.declaration || st.writers.empty()) continue;
+            auto& vec = stateWriterLocals[st.declaration.index];
+            for (auto wn : st.writers) {
+                for (auto op : schedule.nodes[wn].members) {
+                    if (const auto it = opToLocal.find(op.index); it != opToLocal.end()) {
+                        vec.push_back(it->second);
+                        break;
+                    }
+                }
+            }
+            std::ranges::sort(vec);
+            vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+        }
+
+        std::vector<uint32_t> dsuP(nv), dsuSz(nv, 1);
+        std::iota(dsuP.begin(), dsuP.end(), 0u);
+        std::vector<uint64_t> dsuW(nv, 0);
+        uint64_t totalW = 0;
+        for (std::size_t i = 0; i < nv; ++i) {
+            dsuW[i] = static_cast<uint64_t>(std::max<int32_t>(1, hg.vertexWeights[i]));
+            totalW += dsuW[i];
+        }
+        const uint64_t maxAtomW = std::max<uint64_t>(1, totalW / (C * 8));
+        auto dFind = [&](uint32_t x) {
+            while (dsuP[x] != x) { dsuP[x] = dsuP[dsuP[x]]; x = dsuP[x]; }
+            return x;
+        };
+        auto dTryUnite = [&](uint32_t a, uint32_t b) {
+            a = dFind(a); b = dFind(b);
+            if (a == b) return;
+            if (dsuSz[a] + dsuSz[b] > 64 || dsuW[a] + dsuW[b] > maxAtomW) return;
+            if (dsuSz[a] < dsuSz[b]) std::swap(a, b);
+            dsuP[b] = a;
+            dsuSz[a] += dsuSz[b];
+            dsuW[a] += dsuW[b];
+        };
+
+        for (const auto& cp : schedule.copies) {
+            if (!cp.copy) continue;
+            const auto itCopy = opToLocal.find(cp.copy.index);
+            if (itCopy == opToLocal.end()) continue;
+            const uint32_t uLoc = itCopy->second;
+            const auto kind = graph.opKind(cp.copy);
+            for (auto res : graph.opResults(cp.copy)) {
+                for (const auto& use : graph.valueUsers(res)) {
+                    if (const auto itC = opToLocal.find(use.operation.index); itC != opToLocal.end())
+                        dTryUnite(uLoc, itC->second);
+                }
+            }
+            if (kind == dialect::grh::op::registerReadPort) {
+                if (const auto decl = stateDeclaration(graph, cp.copy); decl) {
+                    if (const auto itW = stateWriterLocals.find(decl.index); itW != stateWriterLocals.end()) {
+                        for (uint32_t wLoc : itW->second)
+                            dTryUnite(uLoc, wLoc);
+                    }
+                }
+            }
+        }
+
+        std::vector<uint32_t> rootToAtom(nv, UINT32_MAX);
+        numAtoms = 0;
+        for (uint32_t i = 0; i < nv; ++i) {
+            const uint32_t r = dFind(i);
+            if (rootToAtom[r] == UINT32_MAX) {
+                rootToAtom[r] = static_cast<uint32_t>(numAtoms++);
+                if (dsuSz[r] > 1) ++lockedAtoms;
+            }
+            atomOfLocal[i] = rootToAtom[r];
+            if (dsuSz[r] > 1)
+                dag.nodes[hg.localToNode[i]].ccdLocked = true;
+        }
+    }
+
+    auto solveDualConstraintCcd = [&](std::size_t numV,
+                                      std::span<const std::size_t> offs,
+                                      std::span<const std::uint32_t> pns,
+                                      std::span<const std::int32_t> ews,
+                                      std::span<const Load4> lds,
+                                      std::span<const std::uint64_t> sts)
+        -> std::optional<std::vector<uint32_t>> {
+        if (C < 4 || !model || model->sampleCount() == 0 || numV < C * 32)
+            return std::nullopt;
+        const std::size_t ovDim = numDims - 1;
+        uint64_t totLive = 0, totStat = 0;
+        for (std::size_t a = 0; a < numV; ++a) {
+            totLive += lds[a].v[ovDim];
+            totStat += sts[a];
+        }
+        if (totLive == 0 || totStat == 0)
+            return std::nullopt;
+
+        constexpr double seedStatFrac = 2.5;
+        constexpr double vcStatFrac = 0.15;
+        constexpr std::size_t nVcyc = 1;
+        const double sScale = seedStatFrac * static_cast<double>(totLive) / static_cast<double>(totStat);
+        const double lScale = vcStatFrac * static_cast<double>(totLive) / static_cast<double>(totStat);
+        std::vector<uint64_t> seedRawW(numV, 1), liveRawW(numV, 1);
+        for (std::size_t a = 0; a < numV; ++a) {
+            seedRawW[a] = std::max<uint64_t>(
+                1, lds[a].v[ovDim] + static_cast<uint64_t>(std::llround(static_cast<double>(sts[a]) * sScale)));
+            liveRawW[a] = std::max<uint64_t>(
+                1, lds[a].v[ovDim] + static_cast<uint64_t>(std::llround(static_cast<double>(sts[a]) * lScale)));
+        }
+        const auto seedVW = quantizePositiveWeights(seedRawW, uint64_t{1} << 29);
+        const auto vcLiveVW = quantizePositiveWeights(liveRawW, uint64_t{1} << 29);
+
+        std::string dualErr;
+        auto seedOpt = partitionHypergraphKm1(
+            numV, offs, pns, ews, seedVW,
+            C, kCcdImbalance, /*seed=*/0, kSolverThreads, dualErr);
+        if (!seedOpt)
+            return std::nullopt;
+        auto seedCcd = std::move(*seedOpt);
+
+        auto vcOpt = improvePartitionHypergraphKm1(
+            numV, offs, pns, ews, vcLiveVW, seedCcd,
+            C, /*imbalance=*/0.06, nVcyc, /*seed=*/0, kSolverThreads, dualErr);
+        if (!vcOpt) {
+            if (core::generationFlag("mtask-debug"))
+                std::fprintf(stderr, "[mtask-dbg-vcycle-dual-fail] err=%s\n", dualErr.c_str());
+            return std::nullopt;
+        }
+        auto vcCcd = std::move(*vcOpt);
+
+        VectorBalanceConfig polCfg;
+        polCfg.targetRatio = std::max(kCcdRatioPrepack, 1.12);
+        polCfg.maxStaticRatio = 2.00;
+        polCfg.maxKm1Growth = 1.05;
+        polCfg.maxPasses = 12;
+        const auto polStats = refineCcdBalance4D(
+            numV, C, offs, pns, ews, lds, numDims, sts, vcCcd, polCfg);
+        if (core::generationFlag("mtask-debug")) {
+            std::fprintf(stderr,
+                         "[mtask-dbg-vcycle-dual] km1=%lld->%lld stat=%.3f->%.3f moves=%zu swaps=%zu cones=%zu\n",
+                         static_cast<long long>(polStats.km1Before),
+                         static_cast<long long>(polStats.km1After),
+                         polStats.staticRatioBefore, polStats.staticRatioAfter,
+                         polStats.moves, polStats.swaps, polStats.coneMoves);
+        }
+        return vcCcd;
+    };
+
+    std::string err;
+    std::vector<uint32_t> ccdOfLocal;
+    if (numAtoms < nv && numAtoms >= C) {
+        std::vector<uint64_t> atomRawW(numAtoms, 0);
+        std::vector<Load4> atomLoad(numAtoms);
+        std::vector<uint64_t> atomStatic(numAtoms, 0);
+        for (std::size_t i = 0; i < nv; ++i) {
+            const uint32_t a = atomOfLocal[i];
+            atomRawW[a] += static_cast<uint64_t>(std::max<int32_t>(1, hg.vertexWeights[i]));
+            atomLoad[a].add(vLoad[i], numDims);
+            atomStatic[a] += vStatic[i];
+        }
+        const auto atomVW = quantizePositiveWeights(atomRawW, uint64_t{1} << 29);
+        std::vector<RawNet> atomNets;
+        atomNets.reserve(hg.edgeWeights.size());
+        std::vector<uint32_t> tmpPins;
+        for (std::size_t e = 0; e < hg.edgeWeights.size(); ++e) {
+            tmpPins.clear();
+            for (std::size_t p = hg.offsets[e]; p < hg.offsets[e + 1]; ++p)
+                tmpPins.push_back(atomOfLocal[hg.pins[p]]);
+            std::ranges::sort(tmpPins);
+            tmpPins.erase(std::unique(tmpPins.begin(), tmpPins.end()), tmpPins.end());
+            if (tmpPins.size() >= 2)
+                atomNets.push_back({tmpPins, static_cast<uint64_t>(std::max<int32_t>(1, hg.edgeWeights[e]))});
+        }
+        std::ranges::sort(atomNets, [](const RawNet& a, const RawNet& b) { return a.pins < b.pins; });
+        std::vector<std::size_t> atomOffsets{0};
+        std::vector<uint32_t> atomPins;
+        std::vector<uint64_t> atomMergedW;
+        for (std::size_t i = 0; i < atomNets.size();) {
+            uint64_t ws = atomNets[i].weight;
+            std::size_t j = i + 1;
+            while (j < atomNets.size() && atomNets[j].pins == atomNets[i].pins) {
+                ws = std::min<uint64_t>(uint64_t{1} << 40, ws + atomNets[j].weight);
+                ++j;
+            }
+            atomPins.insert(atomPins.end(), atomNets[i].pins.begin(), atomNets[i].pins.end());
+            atomOffsets.push_back(atomPins.size());
+            atomMergedW.push_back(ws);
+            i = j;
+        }
+        const auto atomEW = quantizePositiveWeights(atomMergedW, uint64_t{1} << 29);
+
+        std::vector<uint32_t> ccdOfAtom;
+        if (auto dualOpt = solveDualConstraintCcd(numAtoms, atomOffsets, atomPins, atomEW, atomLoad, atomStatic)) {
+            ccdOfAtom = std::move(*dualOpt);
+        } else {
+            auto ccdAtomOpt = partitionHypergraphKm1(
+                numAtoms, atomOffsets, atomPins, atomEW, atomVW,
+                C, kCcdImbalance, /*seed=*/0, kSolverThreads, err);
+            if (!ccdAtomOpt)
+                return false;
+            ccdOfAtom = std::move(*ccdAtomOpt);
+            if (C >= 2 && numAtoms >= C) {
+                VectorBalanceConfig vbCfg;
+                vbCfg.targetRatio = C >= 4 ? std::max(kCcdRatioPrepack, 1.12) : kCcdRatioPrepack;
+                vbCfg.maxStaticRatio = 2.25;
+                vbCfg.maxKm1Growth = 1.09;
+                vbCfg.maxPasses = 16;
+                const auto vbStats = refineCcdBalance4D(
+                    numAtoms, C, atomOffsets, atomPins, atomEW,
+                    atomLoad, numDims, atomStatic, ccdOfAtom, vbCfg);
+                if (core::generationFlag("mtask-debug")) {
+                    std::fprintf(stderr,
+                                 "[mtask-dbg-4d-balance] stage=pre_coarsen_atoms(%zu/%zu,locked=%zu) km1=%lld->%lld stat=%.3f->%.3f\n",
+                                 numAtoms, nv, lockedAtoms,
+                                 static_cast<long long>(vbStats.km1Before),
+                                 static_cast<long long>(vbStats.km1After),
+                                 vbStats.staticRatioBefore, vbStats.staticRatioAfter);
+                }
+            }
+        }
+        ccdOfLocal.resize(nv, 0);
+        for (std::size_t i = 0; i < nv; ++i)
+            ccdOfLocal[i] = ccdOfAtom[atomOfLocal[i]];
+    } else {
+        if (auto dualOpt = solveDualConstraintCcd(nv, hg.offsets, hg.pins, hg.edgeWeights, vLoad, vStatic)) {
+            ccdOfLocal = std::move(*dualOpt);
+        } else {
+            auto ccdOpt = partitionHypergraphKm1(
+                nv, hg.offsets, hg.pins, hg.edgeWeights, hg.vertexWeights,
+                C, kCcdImbalance, /*seed=*/0, kSolverThreads, err);
+            if (!ccdOpt)
+                return false;
+            ccdOfLocal = std::move(*ccdOpt);
+
+            if (C >= 2 && nv >= C) {
+                VectorBalanceConfig vbCfg;
+                vbCfg.targetRatio = C >= 4 ? std::max(kCcdRatioPrepack, 1.12) : kCcdRatioPrepack;
+                vbCfg.maxStaticRatio = 2.25;
+                vbCfg.maxKm1Growth = 1.09;
+                vbCfg.maxPasses = 16;
+                const auto vbStats = refineCcdBalance4D(
+                    nv, C, hg.offsets, hg.pins, hg.edgeWeights,
+                    vLoad, numDims, vStatic, ccdOfLocal, vbCfg);
+                if (core::generationFlag("mtask-debug")) {
+                    std::fprintf(stderr,
+                                 "[mtask-dbg-4d-balance] stage=pre_coarsen km1=%lld->%lld stat=%.3f->%.3f\n",
+                                 static_cast<long long>(vbStats.km1Before),
+                                 static_cast<long long>(vbStats.km1After),
+                                 vbStats.staticRatioBefore, vbStats.staticRatioAfter);
+                }
+            }
+        }
+    }
+
+    // Single streaming pass to build per-CCD restricted hypergraphs.
+    std::vector<std::vector<uint32_t>> ccdVertices(C);
+    std::vector<uint32_t> localToSub(nv, UINT32_MAX);
+    std::vector<std::vector<int32_t>> subVertexWeights(C);
+    for (uint32_t v = 0; v < nv; ++v) {
+        const auto d = ccdOfLocal[v];
+        localToSub[v] = static_cast<uint32_t>(ccdVertices[d].size());
+        ccdVertices[d].push_back(v);
+        subVertexWeights[d].push_back(hg.vertexWeights[v]);
+    }
+
+    std::vector<std::vector<std::size_t>> subOffsets(C, std::vector<std::size_t>{0});
+    std::vector<std::vector<uint32_t>> subPins(C);
+    std::vector<std::vector<int32_t>> subEdgeWeights(C);
+    std::vector<std::vector<uint32_t>> tmpPins(C);
+    std::vector<uint32_t> touched;
+    touched.reserve(C);
+    std::vector<uint8_t> seenCcd(C, 0);
+
+    const auto numEdges = hg.edgeWeights.size();
+    for (std::size_t e = 0; e < numEdges; ++e) {
+        touched.clear();
+        for (std::size_t p = hg.offsets[e]; p < hg.offsets[e + 1]; ++p) {
+            const auto v = hg.pins[p];
+            const auto d = ccdOfLocal[v];
+            if (!seenCcd[d]) {
+                seenCcd[d] = 1;
+                touched.push_back(d);
+            }
+            tmpPins[d].push_back(localToSub[v]);
+        }
+        for (auto d : touched) {
+            seenCcd[d] = 0;
+            if (tmpPins[d].size() >= 2) {
+                subPins[d].insert(subPins[d].end(), tmpPins[d].begin(), tmpPins[d].end());
+                subOffsets[d].push_back(subPins[d].size());
+                subEdgeWeights[d].push_back(hg.edgeWeights[e]);
+            }
+            tmpPins[d].clear();
+        }
+    }
+
+    // Solve intra-CCD B-way partition independently for each CCD.
+    for (std::size_t d = 0; d < C; ++d) {
+        const auto subN = ccdVertices[d].size();
+        if (subN == 0)
+            continue;
+        std::vector<uint32_t> localCore;
+        if (B > 1 && subN >= B) {
+            uint64_t subLiveSum = 0, subStatSum = 0;
+            for (std::size_t i = 0; i < subN; ++i) {
+                subLiveSum += static_cast<uint64_t>(std::max<int32_t>(1, subVertexWeights[d][i]));
+                subStatSum += vStatic[ccdVertices[d][i]];
+            }
+            const uint64_t coreCap = std::max<uint64_t>(1, subLiveSum / (B * 2));
+            const double subStatScale = (subLiveSum > 0 && subStatSum > 0)
+                ? (0.25 * static_cast<double>(subLiveSum) / static_cast<double>(subStatSum))
+                : 0.0;
+            std::vector<uint64_t> subRawW(subN, 1);
+            for (std::size_t i = 0; i < subN; ++i) {
+                const uint64_t lv = std::min<uint64_t>(
+                    coreCap, static_cast<uint64_t>(std::max<int32_t>(1, subVertexWeights[d][i])));
+                const uint64_t st = static_cast<uint64_t>(
+                    std::llround(static_cast<double>(vStatic[ccdVertices[d][i]]) * subStatScale));
+                subRawW[i] = std::max<uint64_t>(1, lv + st);
+            }
+            const auto subBalancedVW = quantizePositiveWeights(subRawW, uint64_t{1} << 29);
+            auto coreOpt = partitionHypergraphKm1(
+                subN, subOffsets[d], subPins[d], subEdgeWeights[d], subBalancedVW,
+                B, kCoreImbalance, /*seed=*/0, kSolverThreads, err);
+            if (!coreOpt)
+                return false;
+            localCore = std::move(*coreOpt);
+        } else {
+            localCore.resize(subN);
+            for (std::size_t i = 0; i < subN; ++i)
+                localCore[i] = static_cast<uint32_t>(i % B);
+        }
+        for (std::size_t i = 0; i < subN; ++i) {
+            const auto u = hg.localToNode[ccdVertices[d][i]];
+            dag.nodes[u].ccd = d;
+            dag.nodes[u].part = d * B + localCore[i];
+        }
+    }
+    if (pinTopToCcd0) {
+        for (auto u : topNodes) {
+            dag.nodes[u].ccd = 0;
+            dag.nodes[u].part = 0;
+        }
+    }
+    dag.outgoing.clear();
+    return true;
+}
 
 void splitWideTasksHierarchical(const Graph& graph, const Schedule& schedule, Dag& dag,
                                 const std::vector<uint64_t>& costs,
@@ -1450,8 +2321,12 @@ void splitWideTasksHierarchical(const Graph& graph, const Schedule& schedule, Da
             owner[member] = target;
             auto& group = next[target];
             group.part = item.part;
+            group.ccd = item.ccd;
             group.eventClass = item.eventClass;
+            group.hasWrite = item.hasWrite;
             group.coldSystemTask = item.coldSystemTask;
+            group.criticalComb = item.criticalComb;
+            group.ccdLocked = item.ccdLocked;
             group.cost += costs[member];
             group.optCost += optCosts[member];
             group.scenCost += scenCosts[member];
@@ -1675,14 +2550,18 @@ std::unordered_map<uint64_t, uint32_t> buildEdgeCacheLines(
     return edgeBytes;
 }
 
-void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
+void coarsen(const Graph& graph, Dag& dag, const Schedule& schedule,
+             std::size_t coresPerCcd, std::size_t target, uint64_t total,
              const guide::Model* model, const MTaskPlanOptions& options,
+             PlacementMode& placementMode,
              std::vector<SpanAuditStage>& spanAudit,
-             const ScenarioBaseWeights& scenAudit) {
+             ScenarioBaseWeights& scenAudit) {
     const bool hasGuide = model && model->sampleCount() > 0;
-    const auto target = options.targetTasks > 0 ? options.targetTasks : 32 * schedule.simThreads;
+    const bool isHier = placementMode == PlacementMode::HierarchicalKm1;
+    const std::size_t numCcdsHier = (isHier && coresPerCcd > 0)
+        ? std::max<std::size_t>(1, schedule.simThreads / coresPerCcd)
+        : 1;
     const bool large = dag.order.size() > 16 * target;
-    // Limit refinement on graphs with few boxes.
     const auto buckets = options.targetTasks > 0
         ? target
         : std::clamp(dag.order.size() / 16, target / 2, target * 3 / 2);
@@ -1702,7 +2581,6 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
         ? std::max<uint64_t>(rawOptCP + std::max<uint64_t>(1, rawOptCP / 10),
                              totalOpt / std::max<std::size_t>(1, 4 * schedule.simThreads))
         : UINT64_MAX / 4;
-    // C2.2: Protect multi-scenario (mean + p95) critical path from 2x coarsening blowup!
     const bool hasScen = hasGuide && scenAudit.K >= 2 && rawScenCP > 0;
     const auto scenCpCap = (large && hasScen)
         ? std::max<uint64_t>(rawScenCP * 130 / 100, totalScen / std::max<std::size_t>(1, schedule.simThreads))
@@ -1712,21 +2590,40 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
     if (dbgCoarsen) {
         std::fprintf(stderr,
                      "[mtask-dbg-coarsen] mode=%s init=%zu target=%zu cap=%llu rawCP=%llu cpCap=%llu rawOptCP=%llu optCpCap=%llu totalOpt=%llu\n",
-                     std::string(placementModeName(PlacementMode::LegacyFallback)).c_str(),
+                     std::string(placementModeName(placementMode)).c_str(),
                      dag.order.size(), target, static_cast<unsigned long long>(cap),
                      static_cast<unsigned long long>(rawCP), static_cast<unsigned long long>(cpCap),
                      static_cast<unsigned long long>(rawOptCP), static_cast<unsigned long long>(optCpCap),
                      static_cast<unsigned long long>(totalOpt));
     }
 
-    placeLegacy(dag, schedule.simThreads, total);
+    if (isHier) {
+        if (!placeHierarchicalKm1(graph, schedule, dag, schedule.simThreads, coresPerCcd, model, &scenAudit))
+            placementMode = PlacementMode::LegacyFallback;
+    }
+    if (placementMode == PlacementMode::LegacyFallback)
+        placeLegacy(dag, schedule.simThreads, total);
+
+    const bool lockCcd = placementMode == PlacementMode::HierarchicalKm1;
+    const bool lockPart = placementMode == PlacementMode::HierarchicalKm1 ||
+                          placementMode == PlacementMode::SingleCcdKm1;
+    uint64_t topTotalCost = 0;
+    std::size_t nonTopNodes = 0;
+    for (auto u : dag.order) {
+        if (nodes[u].eventClass == EventClass::Top) topTotalCost += nodes[u].cost;
+        else ++nonTopNodes;
+    }
+    const bool pinnedTopCcd0 = lockCcd && topTotalCost > 0 && nonTopNodes >= schedule.simThreads;
+    const uint64_t topCap = pinnedTopCcd0
+        ? std::min(cap, std::max<uint64_t>(1, topTotalCost / std::max<std::size_t>(1, 2 * coresPerCcd)))
+        : cap;
 
     // A whole connected component in a two-level band is convex. Excluded
     // hubs can only be sources or sinks within that band, so cannot relay
     // between two components. Never contract a partial component; reject any
-    // band component that spans multiple EventClasses.
+    // band component that spans multiple CCDs or multiple EventClasses.
     const auto pack = [&](std::size_t parity) {
-        contract(dag, target, cap, cpCap, [&](auto join) {
+        contract(dag, target, cap, cpCap, lockCcd, [&](auto join) {
             constexpr std::size_t maxDegree = 256;
             std::vector<bool> seen(nodes.size());
             Ids group;
@@ -1741,9 +2638,13 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                 uint64_t weight = 0, gTop = 0, gTail = 0;
                 uint64_t optW = 0, gOptTop = 0, gOptTail = 0;
                 uint64_t scenW = 0, gScenTop = 0, gScenTail = 0;
+                const auto baseCcd = nodes[u].ccd;
                 const auto baseClass = nodes[u].eventClass;
+                bool mixedCcd = false;
                 bool mixedClass = false;
                 bool hasIsoTop = false;
+                bool hasCritComb = false;
+                bool hasAnyWrite = false;
                 for (std::size_t i = 0; i < group.size(); ++i) {
                     const auto v = group[i];
                     weight += nodes[v].cost;
@@ -1755,8 +2656,11 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                     scenW += nodes[v].scenCost;
                     gScenTop = std::max(gScenTop, nodes[v].scenDistTop);
                     gScenTail = std::max(gScenTail, nodes[v].scenDistTail);
+                    mixedCcd |= (nodes[v].ccd != baseCcd);
                     mixedClass |= (nodes[v].eventClass != baseClass);
                     hasIsoTop |= nodes[v].isolatedTopCall;
+                    hasCritComb |= nodes[v].criticalComb;
+                    hasAnyWrite |= nodes[v].hasWrite;
                     for (auto w : neighbors(v)) {
                         if (seen[w] || neighbors(w).size() > maxDegree) continue;
                         const auto [low, high] = std::minmax(nodes[v].level, nodes[w].level);
@@ -1765,21 +2669,22 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                         group.push_back(w);
                     }
                 }
-                if (hasIsoTop || mixedClass || group.size() <= 1 || weight > cap ||
-                    gTop + weight + gTail > cpCap || gOptTop + optW + gOptTail > optCpCap ||
-                    gScenTop + scenW + gScenTail > scenCpCap ||
+                const bool isPinnedTop = pinnedTopCcd0 && baseClass == EventClass::Top;
+                const auto groupCap = isPinnedTop ? topCap : cap;
+                if (hasIsoTop || (hasCritComb && hasAnyWrite) || mixedClass || (lockCcd && mixedCcd) ||
+                    group.size() <= 1 || weight > groupCap ||
+                    (!isPinnedTop && (gTop + weight + gTail > cpCap || gOptTop + optW + gOptTail > optCpCap ||
+                                      gScenTop + scenW + gScenTail > scenCpCap)) ||
                     group.size() - 1 > remaining)
                     continue;
                 remaining -= group.size() - 1;
                 for (std::size_t i = 1; i < group.size(); ++i) join(group[i], u);
             }
-        }, optCpCap, scenCpCap);
+        }, optCpCap, topCap, scenCpCap);
     };
-    const auto stitch = [&](std::size_t parity = 0) {
-        contract(dag, target, cap, cpCap, [&](auto join) {
-            // Within each disjoint level pair, contract into the last parent
-            // in descending (fanout, id) order. Every other edge between
-            // contracted groups goes strictly forward in that same order.
+    const auto stitch = [&](std::size_t parity = 0, uint64_t stitchCap = 0) {
+        const auto effStitchCap = stitchCap > 0 ? stitchCap : cap;
+        contract(dag, target, effStitchCap, cpCap, lockCcd, [&](auto join) {
             for (auto v : dag.order) {
                 if (nodes[v].level % 2 == parity)
                     continue;
@@ -1793,6 +2698,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                     }
                     if (nodes[parent].part != nodes[v].part || nodes[u].part != nodes[v].part ||
                         nodes[parent].eventClass != nodes[v].eventClass || nodes[u].eventClass != nodes[v].eventClass ||
+                        (lockCcd && (nodes[parent].ccd != nodes[v].ccd || nodes[u].ccd != nodes[v].ccd)) ||
                         nodes[parent].succ.size() > 8 || nodes[u].succ.size() > 8) {
                         parent = noNode;
                         break;
@@ -1803,39 +2709,45 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                 if (parent != noNode)
                     join(v, parent);
             }
-        }, optCpCap, scenCpCap);
+        }, optCpCap, topCap, scenCpCap);
     };
     for (bool sameEvent : {true, false}) {
         for (bool forward : {false, true}) {
-            contract(dag, target, cap, cpCap, [&](auto join) {
+            contract(dag, target, cap, cpCap, lockCcd, [&](auto join) {
                 for (std::size_t i = 0; i < dag.order.size(); ++i) {
                     const auto u = dag.order[forward ? i : dag.order.size() - i - 1];
                     const auto& neighbors = forward ? nodes[u].pred : nodes[u].succ;
                     if (neighbors.size() != 1)
                         continue;
                     const auto v = neighbors.front();
+                    if (lockPart && nodes[u].part != nodes[v].part)
+                        continue;
                     if (!sameEvent || schedule.nodes[u].snEvent == schedule.nodes[v].snEvent)
                         join(u, v);
                 }
-            }, optCpCap, scenCpCap);
+            }, optCpCap, topCap, scenCpCap);
         }
         pack(0);
         pack(1);
         stitch();
     }
-    contract(dag, target, cap, cpCap, [&](auto join) {
-        using Signature = std::tuple<uint8_t, Ids, Ids>;
+    contract(dag, target, cap, cpCap, lockCcd, [&](auto join) {
+        using Signature = std::tuple<uint8_t, std::size_t, std::size_t, Ids, Ids>;
         std::unordered_map<Signature, NodeId, slang::hash<Signature>> siblings;
         for (auto u : dag.order) {
+            const std::size_t ccdKey = lockCcd ? nodes[u].ccd : 0;
+            const std::size_t partKey = lockPart ? nodes[u].part : 0;
             auto [it, fresh] = siblings.try_emplace(
-                Signature{nodes[u].eventClass, nodes[u].pred, nodes[u].succ}, u);
+                Signature{nodes[u].eventClass, ccdKey, partKey, nodes[u].pred, nodes[u].succ}, u);
             if (!fresh && !join(u, it->second))
                 it->second = u;
         }
-    }, optCpCap, scenCpCap);
+    }, optCpCap, topCap, scenCpCap);
     stitch(1);
     spanAudit.push_back(captureSpanAudit("after_initial_sweeps", dag, scenAudit));
-    const auto bucketEqualLevel = [&](uint64_t bucketCap, std::size_t div) {
+    const auto bucketEqualLevel = [&](uint64_t bucketCap, std::size_t div, bool lockBucketPart = true,
+                                      uint64_t maxBucketOptCost = UINT64_MAX / 4,
+                                      bool coldOnlyRelaxSpan = false) {
         uint64_t curMaxOptSpan = 0, curMaxScenSpan = 0;
         for (auto u : dag.order) {
             if (nodes[u].eventClass == EventClass::FastClock) {
@@ -1845,20 +2757,35 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                                           nodes[u].scenDistTop + nodes[u].scenCost + nodes[u].scenDistTail);
             }
         }
-        const auto bucketOptCpCap = (optCpCap >= UINT64_MAX / 8)
+        const auto bucketOptCpCap = (coldOnlyRelaxSpan || optCpCap >= UINT64_MAX / 8)
             ? UINT64_MAX / 4
             : std::max(optCpCap + std::max<uint64_t>(1, optCpCap / 10),
                        curMaxOptSpan + std::max<uint64_t>(1, curMaxOptSpan * 15 / 100));
-        const auto bucketScenCpCap = (scenCpCap >= UINT64_MAX / 8)
+        const auto bucketScenCpCap = (coldOnlyRelaxSpan || scenCpCap >= UINT64_MAX / 8)
             ? UINT64_MAX / 4
             : std::max(scenCpCap + std::max<uint64_t>(1, scenCpCap / 10),
                        curMaxScenSpan + std::max<uint64_t>(1, curMaxScenSpan * 15 / 100));
         const uint64_t maxBucketScenCost = hasScen
             ? std::max<uint64_t>(2048, totalScen / std::max<std::size_t>(1, target / 2))
             : UINT64_MAX / 4;
-        contract(dag, target, bucketCap, UINT64_MAX / 4, [&](auto join) {
+        const uint64_t contractCap = numCcdsHier >= 4 ? (bucketCap * 2) : bucketCap;
+        contract(dag, target, contractCap, UINT64_MAX / 4, lockCcd, [&](auto join) {
             Ids sorted = dag.order;
             if (sorted.empty()) return;
+            std::vector<uint64_t> ccdScalePct(numCcdsHier, 100);
+            if (numCcdsHier >= 4) {
+                std::vector<uint64_t> cStat(numCcdsHier, 0);
+                uint64_t totFastStat = 0;
+                for (auto u : sorted) {
+                    if (nodes[u].eventClass == EventClass::FastClock && nodes[u].ccd < numCcdsHier) {
+                        cStat[nodes[u].ccd] += nodes[u].cost;
+                        totFastStat += nodes[u].cost;
+                    }
+                }
+                const uint64_t meanFastStat = std::max<uint64_t>(1, totFastStat / numCcdsHier);
+                for (std::size_t c = 0; c < numCcdsHier; ++c)
+                    ccdScalePct[c] = std::clamp<uint64_t>((cStat[c] * 100) / meanFastStat, 65, 130);
+            }
             Ids height(nodes.size());
             for (auto it = dag.order.rbegin(); it != dag.order.rend(); ++it)
                 for (auto v : nodes[*it].succ)
@@ -1873,7 +2800,7 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
             for (auto& cost : levelCap)
                 cost = std::min(bucketCap, std::max<uint64_t>(64, cost / div));
             const auto isHotSpan = [&](NodeId u) {
-                if (!large)
+                if (!large || (pinnedTopCcd0 && nodes[u].eventClass == EventClass::Top))
                     return false;
                 if (hasScen && curMaxScenSpan > 0 && nodes[u].scenCost >= 500 &&
                     nodes[u].scenDistTop + nodes[u].scenCost + nodes[u].scenDistTail >= curMaxScenSpan * 92 / 100)
@@ -1889,33 +2816,127 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
                     return 0u;
                 return static_cast<uint32_t>(std::min<uint64_t>(7, (nodes[u].scenDistTop * 8) / curMaxScenSpan));
             };
-            std::ranges::sort(sorted, {}, [&](auto u) {
-                return std::tuple{nodes[u].level, nodes[u].eventClass, nodes[u].part,
-                                  isHotSpan(u), scenTopBand(u), height[u], u};
-            });
-            NodeId root = noNode;
-            std::size_t count = 0;
-            bool rootHot = false;
-            for (auto node : sorted) {
-                const auto level = nodes[node].level;
-                const bool hot = isHotSpan(node);
-                const auto limit = hot ? std::max<uint64_t>(64, levelCap[level] / 4) : levelCap[level];
-                if (root != noNode && nodes[root].level == level && nodes[root].eventClass == nodes[node].eventClass &&
-                    nodes[root].part == nodes[node].part && rootHot == hot &&
-                    (levelCap[level] != 64 || count * div < width[level]) &&
-                    (!hasGuide || nodes[root].optCost + nodes[node].optCost <= UINT64_MAX / 4) &&
-                    (!hasScen || nodes[root].scenCost + nodes[node].scenCost <= maxBucketScenCost) &&
-                    nodes[root].cost + nodes[node].cost <= limit && join(node, root)) {
-                    ++count;
-                } else {
-                    root = node;
-                    rootHot = hot;
-                    count = 1;
+            struct WakeMask {
+                uint64_t lo = 0;
+                uint64_t hi = 0;
+                uint32_t pop = 0;
+            };
+            const bool useWakeCover = lockCcd && hasScen && scenAudit.K >= 2 && !scenAudit.dur.empty();
+            constexpr std::size_t kOpenPool = 2;
+            std::vector<WakeMask> wakeOf;
+            if (useWakeCover) {
+                wakeOf.resize(nodes.size());
+                const std::size_t Kcov = std::min<std::size_t>(scenAudit.K, 128);
+                for (auto u : sorted) {
+                    uint64_t mLo = 0, mHi = 0;
+                    for (auto member : nodes[u].members) {
+                        if (member >= scenAudit.numOrig) continue;
+                        const uint32_t* row = scenAudit.dur.data() + static_cast<std::size_t>(member) * scenAudit.K;
+                        for (std::size_t r = 0; r < Kcov; ++r) {
+                            if (row[r] > 0) {
+                                if (r < 64) mLo |= (uint64_t{1} << r);
+                                else mHi |= (uint64_t{1} << (r - 64));
+                            }
+                        }
+                    }
+                    const uint32_t pop = static_cast<uint32_t>(std::popcount(mLo) + std::popcount(mHi));
+                    wakeOf[u] = {mLo, mHi, pop};
                 }
             }
-        }, bucketOptCpCap, bucketScenCpCap);
+            std::ranges::sort(sorted, {}, [&](auto u) {
+                const uint8_t isDead = useWakeCover ? static_cast<uint8_t>(wakeOf[u].pop == 0 ? 1 : 0) : uint8_t{0};
+                return std::tuple{nodes[u].level, nodes[u].eventClass, nodes[u].ccd,
+                                  lockBucketPart ? nodes[u].part : std::size_t{0},
+                                  isHotSpan(u), scenTopBand(u), isDead, height[u], u};
+            });
+            struct OpenBucket {
+                NodeId root = noNode;
+                bool hot = false;
+                std::size_t count = 0;
+                uint64_t cost = 0;
+                uint64_t optCost = 0;
+                uint64_t scenCost = 0;
+                WakeMask mask{};
+            };
+            std::vector<OpenBucket> pool;
+            pool.reserve(kOpenPool);
+            for (auto u : sorted) {
+                const auto level = nodes[u].level;
+                const bool uHot = isHotSpan(u);
+                if (coldOnlyRelaxSpan && uHot) {
+                    pool.clear();
+                    continue;
+                }
+                const bool isPinnedTop = pinnedTopCcd0 && nodes[u].eventClass == EventClass::Top;
+                const uint64_t scaledLevelCap = (numCcdsHier >= 4 && nodes[u].ccd < numCcdsHier)
+                    ? std::max<uint64_t>(64, (levelCap[level] * ccdScalePct[nodes[u].ccd]) / 100)
+                    : levelCap[level];
+                const auto effCap = isPinnedTop
+                    ? std::min(bucketCap, topCap)
+                    : (uHot ? std::max<uint64_t>(64, scaledLevelCap / 4) : scaledLevelCap);
+                if (!pool.empty()) {
+                    const NodeId ref = pool.front().root;
+                    if (nodes[ref].level != level || nodes[ref].eventClass != nodes[u].eventClass ||
+                        (lockCcd && nodes[ref].ccd != nodes[u].ccd) ||
+                        (lockBucketPart && nodes[ref].part != nodes[u].part) || pool.front().hot != uHot) {
+                        pool.clear();
+                    }
+                }
+                const WakeMask uMask = useWakeCover ? wakeOf[u] : WakeMask{};
+                std::size_t bestIdx = SIZE_MAX;
+                uint64_t bestWaste = UINT64_MAX;
+                for (std::size_t bi = 0; bi < pool.size(); ++bi) {
+                    const auto& b = pool[bi];
+                    const bool full = !isPinnedTop && levelCap[level] == 64 && b.count * div >= width[level];
+                    const bool optFull = !isPinnedTop && hasGuide &&
+                                         b.optCost + nodes[u].optCost > maxBucketOptCost;
+                    const bool scenFull = !isPinnedTop && hasScen &&
+                                          b.scenCost + nodes[u].scenCost > maxBucketScenCost;
+                    if (full || optFull || scenFull || b.cost + nodes[u].cost > effCap) continue;
+                    if (useWakeCover && ((b.mask.pop == 0) != (uMask.pop == 0))) continue;
+                    uint64_t waste = 0;
+                    if (useWakeCover) {
+                        const uint64_t mPop = static_cast<uint64_t>(
+                            std::popcount(b.mask.lo | uMask.lo) + std::popcount(b.mask.hi | uMask.hi));
+                        const uint64_t mergedTerm = mPop * (b.cost + nodes[u].cost);
+                        const uint64_t sepTerm = static_cast<uint64_t>(b.mask.pop) * b.cost +
+                                                 static_cast<uint64_t>(uMask.pop) * nodes[u].cost;
+                        waste = mergedTerm > sepTerm ? (mergedTerm - sepTerm) : 0;
+                    }
+                    if (waste <= bestWaste) {
+                        bestWaste = waste;
+                        bestIdx = bi;
+                    }
+                }
+                bool mergedOk = false;
+                if (bestIdx != SIZE_MAX && join(u, pool[bestIdx].root)) {
+                    auto& b = pool[bestIdx];
+                    ++b.count;
+                    b.cost += nodes[u].cost;
+                    b.optCost += nodes[u].optCost;
+                    b.scenCost += nodes[u].scenCost;
+                    if (useWakeCover) {
+                        b.mask.lo |= uMask.lo;
+                        b.mask.hi |= uMask.hi;
+                        b.mask.pop = static_cast<uint32_t>(std::popcount(b.mask.lo) + std::popcount(b.mask.hi));
+                    }
+                    mergedOk = true;
+                }
+                if (!mergedOk) {
+                    OpenBucket nb{u, uHot, 1, nodes[u].cost, nodes[u].optCost, nodes[u].scenCost, uMask};
+                    if (pool.size() < (useWakeCover ? kOpenPool : std::size_t{1})) {
+                        pool.push_back(nb);
+                    } else {
+                        std::size_t evict = 0;
+                        for (std::size_t bi = 1; bi < pool.size(); ++bi)
+                            if (pool[bi].cost > pool[evict].cost) evict = bi;
+                        pool[evict] = nb;
+                    }
+                }
+            }
+        }, bucketOptCpCap, topCap, bucketScenCpCap);
     };
-    bucketEqualLevel(cap, 2 * schedule.simThreads);
+    bucketEqualLevel(cap, 2 * schedule.simThreads, /*lockBucketPart=*/true);
     if (dbgCoarsen) {
         const auto ml = dag.order.empty() ? 0 : nodes[dag.order.back()].level;
         std::fprintf(stderr, "[mtask-dbg-coarsen] after_bkt1=%zu maxLevel=%zu\n", dag.order.size(), ml);
@@ -1925,6 +2946,44 @@ void coarsen(Dag& dag, const Schedule& schedule, uint64_t total,
     if (dbgCoarsen) {
         const auto ml = dag.order.empty() ? 0 : nodes[dag.order.back()].level;
         std::fprintf(stderr, "[mtask-dbg-coarsen] after_st0=%zu maxLevel=%zu\n", dag.order.size(), ml);
+    }
+    // Extra strictly part-locked & eventClass-locked pass if still above target:
+    // merges tiny same-core same-class boxes without breaking core balance or xCCD%.
+    if (lockPart && dag.order.size() > target) {
+        const auto partCap = std::max(cap * 3 / 2, total / std::max<std::size_t>(1, target));
+        for (bool forward : {false, true}) {
+            contract(dag, target, partCap, cpCap, lockCcd, [&](auto join) {
+                for (std::size_t i = 0; i < dag.order.size(); ++i) {
+                    const auto u = dag.order[forward ? i : dag.order.size() - i - 1];
+                    const auto& neighbors = forward ? nodes[u].pred : nodes[u].succ;
+                    if (neighbors.size() != 1)
+                        continue;
+                    const auto v = neighbors.front();
+                    if (nodes[u].part == nodes[v].part)
+                        join(u, v);
+                }
+            }, optCpCap, topCap, scenCpCap);
+        }
+        const std::size_t bkt2Div = std::max<std::size_t>(1, schedule.simThreads / 4);
+        bucketEqualLevel(partCap, bkt2Div, /*lockBucketPart=*/true);
+        if (dbgCoarsen) {
+            const auto ml = dag.order.empty() ? 0 : nodes[dag.order.back()].level;
+            std::fprintf(stderr, "[mtask-dbg-coarsen] after_bkt2=%zu maxLevel=%zu partCap=%llu\n",
+                         dag.order.size(), ml, static_cast<unsigned long long>(partCap));
+        }
+        stitch(1, partCap);
+        stitch(0, partCap);
+        if (dag.order.size() > std::max<std::size_t>(target * 2, 1024)) {
+            bucketEqualLevel(partCap, std::max<std::size_t>(1, bkt2Div / 2), /*lockBucketPart=*/true,
+                             UINT64_MAX / 4, /*coldOnlyRelaxSpan=*/true);
+            stitch(1, partCap);
+            stitch(0, partCap);
+            if (dbgCoarsen) {
+                const auto ml = dag.order.empty() ? 0 : nodes[dag.order.back()].level;
+                std::fprintf(stderr, "[mtask-dbg-coarsen] after_cold_fallback=%zu maxLevel=%zu\n",
+                             dag.order.size(), ml);
+            }
+        }
     }
 }
 
@@ -2887,8 +3946,9 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
         v050_single::planMTasksSingleCcd(graph, schedule);
         return;
     }
+    PlacementMode placementMode = PlacementMode::HierarchicalKm1;
     MTaskSchedule plan{.simThreads = threads};
-    auto dag = supernodes(graph, schedule, plan, model);
+    auto dag = supernodes(graph, schedule, plan, model, /*includeAllFanoutIncoming=*/true);
     const auto& nodes = dag.nodes;
     const auto n = nodes.size();
 
@@ -2922,7 +3982,11 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
     spanAudit.push_back(captureSpanAudit("pre_coarsen", dag, scenAudit));
 
     const bool hasGuide = model && model->sampleCount() > 0;
-    const auto coarsenThreshold = options.targetTasks > 0 ? options.targetTasks : 32 * threads;
+    const std::size_t coarsenThreshold = options.targetTasks > 0
+        ? options.targetTasks
+        : (dag.order.size() >= 4096
+               ? std::clamp<std::size_t>(96 * threads, 64, 2048)
+               : 32 * threads);
     std::vector<uint32_t> origComputeRank(n, UINT32_MAX);
     for (uint32_t i = 0; i < schedule.compute.size(); ++i)
         if (schedule.compute[i] < n)
@@ -2938,14 +4002,22 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
             origOptCosts.push_back(node.optCost);
             origScenCosts.push_back(node.scenCost);
         }
-        coarsen(dag, schedule, plan.totalCost, model, options, spanAudit, scenAudit);
+        coarsen(graph, dag, schedule, coresPerCcd, coarsenThreshold, plan.totalCost, model, options,
+                placementMode, spanAudit, scenAudit);
         for (auto u : dag.order) {
             std::ranges::sort(dag.nodes[u].members, {}, [&](NodeId m) {
                 return m < origComputeRank.size() ? origComputeRank[m] : static_cast<uint32_t>(m);
             });
         }
         splitWideTasksHierarchical(graph, schedule, dag, origCosts, origOptCosts, origScenCosts, plan.totalCost);
+    } else if (placementMode == PlacementMode::HierarchicalKm1) {
+        if (dag.order.size() < threads ||
+            !placeHierarchicalKm1(graph, schedule, dag, threads, coresPerCcd, model, &scenAudit)) {
+            placementMode = PlacementMode::LegacyFallback;
+        }
     }
+    plan.placementMode = placementMode;
+    const bool usedHierarchical = placementMode == PlacementMode::HierarchicalKm1;
     spanAudit.push_back(captureSpanAudit("post_coarsen", dag, scenAudit));
 
     const std::size_t numTasks = dag.order.size();
@@ -3027,10 +4099,13 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
             priors.edgeLatencyTicks(dist, edgeLinesOf(u, v), /*needsSync=*/true)));
     };
     const auto ccdEdgeLatency = [&](NodeId u, NodeId v) -> uint64_t {
-        if (nodes[u].part == nodes[v].part) return 0;
-        if (!hasGuide) return commIntra;
+        const bool diffCcd = usedHierarchical && (nodes[u].ccd != nodes[v].ccd);
+        const bool diffPart = nodes[u].part != nodes[v].part;
+        if (!diffCcd && !diffPart) return 0;
+        if (!hasGuide) return diffCcd ? commInter : commIntra;
+        const auto dist = diffCcd ? cost::DistanceClass::CrossCcd : cost::DistanceClass::IntraCcd;
         return static_cast<uint64_t>(std::llround(
-            priors.edgeLatencyTicks(cost::DistanceClass::IntraCcd, edgeLinesOf(u, v), true)));
+            priors.edgeLatencyTicks(dist, edgeLinesOf(u, v), /*needsSync=*/true)));
     };
 
     std::vector<uint64_t> bottom(n), commTop(n), commBottom(n), finish(n), available(threads), work(threads);
@@ -3048,21 +4123,33 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
     for (auto it = dag.order.rbegin(); it != dag.order.rend(); ++it) {
         const auto u = *it;
         uint64_t maxCommSucc = 0;
+        std::size_t remoteCcdSuccs = 0;
         std::size_t remoteCoreSuccs = 0;
         for (auto v : nodes[u].succ) {
             bottom[u] = std::max(bottom[u], bottom[v]);
             const uint64_t eComm = ccdEdgeLatency(u, v);
-            if (nodes[u].part != nodes[v].part) ++remoteCoreSuccs;
+            if (usedHierarchical && nodes[u].ccd != nodes[v].ccd) ++remoteCcdSuccs;
+            else if (nodes[u].part != nodes[v].part) ++remoteCoreSuccs;
             maxCommSucc = std::max(maxCommSucc, commBottom[v] + eComm);
         }
         bottom[u] += nodes[u].cost;
-        commBottom[u] = execCostOf(u) + maxCommSucc;
+        const uint64_t xccdFanoutBonus = usedHierarchical
+            ? (uint64_t{370} * std::min<uint64_t>(remoteCcdSuccs, 16))
+            : uint64_t{0};
+        commBottom[u] = execCostOf(u) + maxCommSucc + xccdFanoutBonus;
         const bool coldSink = nodes[u].succ.empty() && nodes[u].coldSystemTask;
         if (coldSink) {
             schedPrio[u] = std::numeric_limits<int64_t>::min() / 2;
         } else {
             int64_t prio = static_cast<int64_t>(commBottom[u]) - static_cast<int64_t>(commTop[u]);
-            if (remoteCoreSuccs > 0) {
+            if (usedHierarchical && numCcds >= 4 && nodes[u].pred.empty() && !nodes[u].succ.empty()) {
+                prio += 4000;
+            }
+            if (remoteCcdSuccs > 0) {
+                prio += static_cast<int64_t>(commInter) + static_cast<int64_t>(xccdFanoutBonus);
+                if (execCostOf(u) <= meanExecCost) prio += static_cast<int64_t>(commInter);
+                if (execCostOf(u) <= 300) prio += 1500;
+            } else if (remoteCoreSuccs > 0) {
                 prio += static_cast<int64_t>(commIntra);
             }
             schedPrio[u] = prio;
@@ -3137,11 +4224,16 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
             }
         }
 
+        const uint32_t tBegin = usedHierarchical ? static_cast<uint32_t>(group.ccd * coresPerCcd) : 0u;
+        const uint32_t tEnd = usedHierarchical
+            ? static_cast<uint32_t>(std::min<std::size_t>(threads, (group.ccd + 1) * coresPerCcd))
+            : static_cast<uint32_t>(threads);
+
         Progress selected, progress;
         std::vector<MTaskWait> waits;
         uint64_t best = UINT64_MAX;
         uint64_t bestStart = 0;
-        for (uint32_t t = 0; t < threads; ++t) {
+        for (uint32_t t = tBegin; t < tEnd; ++t) {
             auto start = available[t];
             for (auto p : group.pred)
                 start = std::max(start, finish[p] + edgeLatency(p, plan.tasks[assigned[p]].thread, u, t));
@@ -3153,7 +4245,9 @@ void planMTasks(const Graph& graph, Schedule& schedule, const guide::Model* mode
                 refill = std::min((localGroup - local[t]) * 4 +
                                   (weight - localGroup) * (4 * options.interCcdLatencyRatio), uExec / 2);
             }
-            const auto home = n <= 32 * threads || group.part == t
+            const auto home = (n <= 32 * threads && !usedHierarchical) ||
+                              (usedHierarchical && group.eventClass == EventClass::Top) ||
+                              group.part == t
                 ? uint64_t{0}
                 : std::min(uExec, commIntra);
 
@@ -3869,28 +4963,128 @@ void planMTasksIsland(
             }
             origSnap.nodeToLocal.emplace(islandNodes[i], i);
         }
-        origSnap.scenProb = {1.0};
-        origSnap.scenWl = {0u};
-        origSnap.origDur.resize(K);
+        const std::size_t rawK = (hasGuide && model->scenarioCount() >= 2) ? model->scenarioCount() : 0;
+        const std::size_t nScen = rawK > 0 ? std::min<std::size_t>(rawK, 48) : 1;
+        origSnap.nScen = nScen;
+        origSnap.scenProb.assign(nScen, 1.0 / double(nScen));
+        origSnap.scenWl.assign(nScen, 0u);
+        origSnap.origDur.resize(K * nScen);
         origSnap.origDurMean.resize(K);
-        for (uint32_t i = 0; i < K; ++i) {
-            const double w = double(std::max<uint64_t>(1, hasGuide ? origSnap.liveCost[i] : origSnap.cost[i]));
-            origSnap.origDur[i] = static_cast<float>(w);
-            origSnap.origDurMean[i] = w;
+        if (rawK > 0) {
+            std::vector<std::size_t> scenIdx(nScen, 0);
+            for (std::size_t r = 0; r < nScen; ++r) scenIdx[r] = (r * rawK) / nScen;
+            const auto wlNames = model->scenarioWorkloads();
+            const auto wlWts = model->scenarioWorkloadWeights();
+            std::unordered_map<std::string, uint8_t> wlMap;
+            double pSum = 0.0;
+            for (std::size_t r = 0; r < nScen; ++r) {
+                const std::size_t k = scenIdx[r];
+                if (k < wlNames.size()) {
+                    auto [it, ins] = wlMap.emplace(
+                        wlNames[k], static_cast<uint8_t>(std::min<std::size_t>(wlMap.size(), 2u)));
+                    origSnap.scenWl[r] = it->second;
+                }
+                const double pw = (k < wlWts.size() && std::isfinite(wlWts[k]) && wlWts[k] > 0.0) ? wlWts[k] : 1.0;
+                origSnap.scenProb[r] = pw;
+                pSum += pw;
+            }
+            if (pSum > 1e-12) {
+                for (double& pr : origSnap.scenProb) pr /= pSum;
+            } else {
+                std::ranges::fill(origSnap.scenProb, 1.0 / double(nScen));
+            }
+            std::vector<uint64_t> tmpScen(rawK);
+            for (uint32_t i = 0; i < K; ++i) {
+                const uint64_t statC = origSnap.cost[i];
+                const uint64_t maxSane = std::max<uint64_t>(statC * 8, 65536);
+                model->nodeScenarioWeights(statC, schedule.nodes[islandNodes[i]].members, tmpScen);
+                double meanW = 0.0;
+                for (std::size_t r = 0; r < nScen; ++r) {
+                    const double w = double(std::clamp<uint64_t>(tmpScen[scenIdx[r]], 1, maxSane));
+                    origSnap.origDur[static_cast<std::size_t>(i) * nScen + r] = static_cast<float>(w);
+                    meanW += origSnap.scenProb[r] * w;
+                }
+                origSnap.origDurMean[i] = std::max(1.0, meanW);
+            }
+        } else {
+            for (uint32_t i = 0; i < K; ++i) {
+                const double w = double(std::max<uint64_t>(1, hasGuide ? origSnap.liveCost[i] : origSnap.cost[i]));
+                origSnap.origDur[i] = static_cast<float>(w);
+                origSnap.origDurMean[i] = w;
+            }
         }
     }
+    // 4. Intra-island B-way core placement (native KM1 hypergraph partitioner on large islands, prefix on tiny islands).
     if (B > 1 && order.size() >= B) {
-        uint64_t prefix = 0;
-        const uint64_t denom = std::max<uint64_t>(1, totalCost);
-        std::unordered_map<uint32_t, uint32_t> compPart;
-        for (auto u : order) {
-            uint32_t p = static_cast<uint32_t>(std::min<uint64_t>(B - 1, prefix * B / denom));
-            if (nodes[u].exportComp != UINT32_MAX) {
-                auto [it, fresh] = compPart.emplace(nodes[u].exportComp, p);
-                p = it->second;
+        bool placedKm1 = false;
+        if (order.size() >= B * 8) {
+            std::unordered_map<uint32_t, uint32_t> compAtom;
+            std::vector<uint32_t> nodeAtom(K, 0);
+            std::size_t numAtoms = 0;
+            for (uint32_t i = 0; i < K; ++i) {
+                if (nodes[i].exportComp != UINT32_MAX) {
+                    auto [it, fresh] = compAtom.emplace(nodes[i].exportComp, static_cast<uint32_t>(numAtoms));
+                    if (fresh) ++numAtoms;
+                    nodeAtom[i] = it->second;
+                } else {
+                    nodeAtom[i] = static_cast<uint32_t>(numAtoms++);
+                }
             }
-            nodes[u].part = p;
-            prefix += nodes[u].cost;
+            if (numAtoms >= B) {
+                std::vector<uint64_t> aLive(numAtoms, 0), aStat(numAtoms, 0);
+                uint64_t sumL = 0, sumS = 0;
+                for (uint32_t i = 0; i < K; ++i) {
+                    aLive[nodeAtom[i]] += nodes[i].liveCost;
+                    aStat[nodeAtom[i]] += nodes[i].cost;
+                    sumL += nodes[i].liveCost;
+                    sumS += nodes[i].cost;
+                }
+                const double sScale = (sumL > 0 && sumS > 0) ? (0.20 * double(sumL) / double(sumS)) : 0.0;
+                std::vector<uint64_t> aRawW(numAtoms, 1);
+                for (std::size_t a = 0; a < numAtoms; ++a)
+                    aRawW[a] = std::max<uint64_t>(1, aLive[a] + static_cast<uint64_t>(std::llround(double(aStat[a]) * sScale)));
+                const auto aVW = quantizePositiveWeights(aRawW, uint64_t{1} << 29);
+
+                std::vector<std::size_t> offs{0};
+                std::vector<uint32_t> pins;
+                std::vector<int32_t> ews;
+                std::vector<uint32_t> tmp;
+                for (uint32_t u = 0; u < K; ++u) {
+                    if (nodes[u].succ.empty()) continue;
+                    tmp.clear();
+                    tmp.push_back(nodeAtom[u]);
+                    for (auto v : nodes[u].succ) tmp.push_back(nodeAtom[v]);
+                    std::ranges::sort(tmp);
+                    tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
+                    if (tmp.size() >= 2 && tmp.size() <= 256) {
+                        pins.insert(pins.end(), tmp.begin(), tmp.end());
+                        offs.push_back(pins.size());
+                        ews.push_back(1);
+                    }
+                }
+                std::string km1Err;
+                if (auto partOpt = partitionHypergraphKm1(
+                        numAtoms, offs, pins, ews, aVW, B, /*imbalance=*/0.05,
+                        /*seed=*/islandId, /*solverThreads=*/4, km1Err)) {
+                    for (uint32_t i = 0; i < K; ++i)
+                        nodes[i].part = (*partOpt)[nodeAtom[i]];
+                    placedKm1 = true;
+                }
+            }
+        }
+        if (!placedKm1) {
+            uint64_t prefix = 0;
+            const uint64_t denom = std::max<uint64_t>(1, totalCost);
+            std::unordered_map<uint32_t, uint32_t> compPart;
+            for (auto u : order) {
+                uint32_t p = static_cast<uint32_t>(std::min<uint64_t>(B - 1, prefix * B / denom));
+                if (nodes[u].exportComp != UINT32_MAX) {
+                    auto [it, fresh] = compPart.emplace(nodes[u].exportComp, p);
+                    p = it->second;
+                }
+                nodes[u].part = p;
+                prefix += nodes[u].cost;
+            }
         }
         // Wave 13 Pillar 1: Spread siblings of the same splitGroup across distinct home lanes.
         std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> splitGrpLane;
@@ -4197,6 +5391,10 @@ void planMTasksIsland(
         }
     }
 
+    const bool bottleneck = std::ranges::any_of(order, [&](auto u) {
+        return nodes[u].splitGroup != 0;
+    });
+
     if (enableEarlyRelease && B > 1 && order.size() >= 8 && origSnap.succ.size() == K) {
         const std::size_t nScenER = origSnap.nScen;
         const auto& erProb = origSnap.scenProb;
@@ -4234,6 +5432,12 @@ void planMTasksIsland(
             for (std::size_t k = 0; k < nScenER; ++k) ftU[k] += dU[k];
         }
 
+        const bool expandRelease = bottleneck;
+        const std::size_t minMembers = expandRelease ? 2 : 4;
+        const auto eligible = [&](uint32_t u) {
+            return nodes[u].members.size() >= minMembers && nodes[u].exportComp == UINT32_MAX &&
+                   !nodes[u].splitGroup && !nodes[u].isolatedTopCall;
+        };
         std::unordered_map<uint64_t, double> critEdgeScore;
         for (std::size_t k = 0; k < nScenER; ++k) {
             double bestEnd = -1.0;
@@ -4252,10 +5456,13 @@ void planMTasksIsland(
                     const double pen = (nodes[p].part != nodes[cur].part) ? erXLanePen : 0.0;
                     const double diff = std::abs(clFT[static_cast<std::size_t>(p) * nScenER + k] + pen - stCur);
                     if (diff < bestDiff) { bestDiff = diff; bestP = p; }
+                    if (expandRelease && eligible(p) && diff < erXLanePen) {
+                        const uint64_t key = (uint64_t{p} << 32) | cur;
+                        critEdgeScore[key] += erProb[k] * (1.0 - diff / erXLanePen);
+                    }
                 }
                 if (bestP == UINT32_MAX || bestDiff > 1e-3) break;
-                if (nodes[bestP].members.size() >= 4 && nodes[bestP].exportComp == UINT32_MAX &&
-                    nodes[bestP].splitGroup == 0 && !nodes[bestP].isolatedTopCall) {
+                if (!expandRelease && eligible(bestP)) {
                     const uint64_t key = (uint64_t{bestP} << 32) | uint64_t{cur};
                     critEdgeScore[key] += erProb[k];
                 }
@@ -4268,7 +5475,7 @@ void planMTasksIsland(
         for (const auto& [ek, sc] : critEdgeScore) rankedEdges.emplace_back(sc, ek);
         std::ranges::stable_sort(rankedEdges, std::greater{}, [](const auto& kv) { return kv.first; });
 
-        std::size_t maxSplits = 16;
+        std::size_t maxSplits = expandRelease ? 32u : (numCcds <= 4u ? 24u : 16u);
         if (const char* v = core::generationOption("early-release-max-splits"); v && v[0] != '\0')
             maxSplits = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 0, 64);
 
@@ -4285,8 +5492,7 @@ void planMTasksIsland(
                 const uint32_t u = static_cast<uint32_t>(ek >> 32);
                 const uint32_t v = static_cast<uint32_t>(ek & 0xffffffffu);
                 if (u >= splitDone.size() || splitDone[u] || v >= nodes.size()) continue;
-                if (nodes[u].members.size() < 4 || nodes[u].exportComp != UINT32_MAX || nodes[u].splitGroup != 0)
-                    continue;
+                if (!eligible(u)) continue;
 
                 bfsQ.clear();
                 for (NodeId m : nodes[u].members)
@@ -4464,6 +5670,16 @@ void planMTasksIsland(
     const uint32_t baseTaskId = static_cast<uint32_t>(outTasks.size());
     const std::size_t baseComputeBegin = outComputeOrder.size();
 
+    // Only the fan-in branches have an outgoing edge within their group.
+    // Reserve distinct actual lanes for these producers. The join remains
+    // free to follow its last arriving input or its export component.
+    std::vector<uint32_t> branchGroup(nodes.size());
+    std::unordered_map<uint32_t, std::vector<uint32_t>> siblingLanes;
+    for (auto u : order) {
+        const auto group = nodes[u].splitGroup;
+        if (group && std::ranges::any_of(nodes[u].succ, [&](auto v) { return nodes[v].splitGroup == group; }))
+            branchGroup[u] = group;
+    }
     auto pickBestLane = [&](uint32_t u) -> uint32_t {
         const uint32_t homeL = static_cast<uint32_t>(nodes[u].part % B);
         const uint64_t uCommit = nodes[u].commitCost;
@@ -4474,6 +5690,10 @@ void planMTasksIsland(
         uint64_t bestScore = UINT64_MAX;
         uint64_t bestProjWork = UINT64_MAX;
         for (uint32_t l = 0; l < B; ++l) {
+            if (branchGroup[u]) {
+                const auto& used = siblingLanes[branchGroup[u]];
+                if (used.size() < B && std::ranges::find(used, l) != used.end()) continue;
+            }
             uint64_t st = available[l];
             for (auto p : nodes[u].pred)
                 st = std::max(st, finishTime[p] + (assignedLane[p] != l ? effXLane : 0u));
@@ -4566,7 +5786,9 @@ void planMTasksIsland(
         task.cost = nodes[u].cost;
         task.bLevel = bottom[u];
         task.hasTop = (nodes[u].eventClass == EventClass::Top);
-        task.fixedWorker = (nodes[u].expWriter != 0);
+        // Keep the separation through stochastic moves and runtime rebalancing.
+        if (branchGroup[u]) siblingLanes[branchGroup[u]].push_back(pickL);
+        task.fixedWorker = nodes[u].expWriter != 0 || branchGroup[u] != 0;
 
         uint64_t* ancU = strictAnc.data() + static_cast<std::size_t>(localIdx) * bitWords;
         std::ranges::fill(baseAnc, 0);
@@ -4629,15 +5851,16 @@ void planMTasksIsland(
         std::vector<std::vector<uint32_t>> semPred(M), semSucc(M);
         std::vector<uint32_t> laneOf(M, 0u);
         std::vector<std::vector<uint32_t>> laneTasks(B);
-        std::vector<uint8_t> taskFixedComp(M, 0u);
+        std::vector<uint8_t> fixedLane(M, 0u);
         std::vector<uint64_t> taskCommit(M, 0u);
         for (uint32_t i = 0; i < M; ++i) {
             const uint32_t u = taskCluster[i];
             laneOf[i] = assignedLane[u];
             laneTasks[laneOf[i]].push_back(i);
             taskCommit[i] = nodes[u].commitCost;
-            if (nodes[u].exportComp != UINT32_MAX && compTaskCount[nodes[u].exportComp] > 1)
-                taskFixedComp[i] = 1u;
+            if (outTasks[baseTaskId + i].fixedWorker ||
+                (nodes[u].exportComp != UINT32_MAX && compTaskCount[nodes[u].exportComp] > 1))
+                fixedLane[i] = 1u;
             semPred[i].reserve(nodes[u].pred.size());
             for (auto p : nodes[u].pred) semPred[i].push_back(assignedLocalIdx[p]);
             semSucc[i].reserve(nodes[u].succ.size());
@@ -4654,7 +5877,11 @@ void planMTasksIsland(
         topoBuf.reserve(M);
         std::vector<double> ft(M * nScen, 0.0);
         std::vector<std::pair<double, double>> scenSort(nScen);
-        std::vector<double> critWeight(M, 0.0), estMean(M, 0.0);
+        // Only update these snapshots for an accepted order. Rejected trials
+        // overwrite ft and lanePrev, including partially evaluated cyclic trials.
+        std::vector<double> critWeight(M), estMean(M), endMean(M);
+        std::vector<double> stallWeight(M), tightWeight(M), producerWeight(M);
+        std::vector<uint32_t> prefix(M * B), earliestPos(M);
 
         auto evalAugDag = [&](bool computeCrit, double& outObj) -> bool {
             std::ranges::fill(lanePrev, UINT32_MAX);
@@ -4708,12 +5935,32 @@ void planMTasksIsland(
             std::array<double, 3> wlSum{0.0, 0.0, 0.0};
             if (computeCrit) {
                 std::ranges::fill(critWeight, 0.0);
+                std::ranges::fill(stallWeight, 0.0);
+                std::ranges::fill(tightWeight, 0.0);
+                std::ranges::fill(producerWeight, 0.0);
+                // Each row records the completed prefix on every lane needed
+                // to reach u. Before merging u's own lane edge, this gives the
+                // earliest legal position for u, including paths via other lanes.
+                for (auto u : topoBuf) {
+                    auto* row = prefix.data() + u * B;
+                    std::fill_n(row, B, 0u);
+                    auto mergePrefix = [&](uint32_t p) {
+                        const auto* from = prefix.data() + p * B;
+                        for (std::size_t l = 0; l < B; ++l) row[l] = std::max(row[l], from[l]);
+                    };
+                    for (auto p : semPred[u]) mergePrefix(p);
+                    earliestPos[u] = row[laneOf[u]];
+                    if (lanePrev[u] != UINT32_MAX) mergePrefix(lanePrev[u]);
+                    ++row[laneOf[u]];
+                }
                 for (uint32_t i = 0; i < M; ++i) {
                     const double* ftI = ft.data() + static_cast<std::size_t>(i) * nScen;
                     const double* dI = dur.data() + static_cast<std::size_t>(i) * nScen;
-                    double acc = 0.0;
-                    for (std::size_t k = 0; k < nScen; ++k) acc += scenProb[k] * (ftI[k] - dI[k]);
-                    estMean[i] = acc;
+                    estMean[i] = endMean[i] = 0;
+                    for (std::size_t k = 0; k < nScen; ++k) {
+                        estMean[i] += scenProb[k] * (ftI[k] - dI[k]);
+                        endMean[i] += scenProb[k] * ftI[k];
+                    }
                 }
             }
             for (std::size_t k = 0; k < nScen; ++k) {
@@ -4735,36 +5982,30 @@ void planMTasksIsland(
                         const double stCur = ft[static_cast<std::size_t>(cur) * nScen + k] -
                                              dur[static_cast<std::size_t>(cur) * nScen + k];
                         if (stCur <= 1e-6) break;
+                        double readyAt = 0;
                         uint32_t bestPrev = UINT32_MAX;
-                        double bestDiff = 1e30;
-                        if (lanePrev[cur] != UINT32_MAX) {
-                            const double diff = std::abs(ft[static_cast<std::size_t>(lanePrev[cur]) * nScen + k] - stCur);
-                            if (diff < bestDiff) { bestDiff = diff; bestPrev = lanePrev[cur]; }
-                        }
                         for (uint32_t p : semPred[cur]) {
-                            const double pen = (laneOf[p] != laneOf[cur]) ? xLanePenD : 0.0;
-                            const double diff = std::abs(ft[static_cast<std::size_t>(p) * nScen + k] + pen - stCur);
-                            if (diff < bestDiff) { bestDiff = diff; bestPrev = p; }
+                            const bool remote = laneOf[p] != laneOf[cur];
+                            const double arrival = ft[p * nScen + k] + (remote ? xLanePenD : 0.0);
+                            if (remote && std::abs(arrival - stCur) <= 1e-3) producerWeight[p] += pr;
+                            if (arrival > readyAt) {
+                                readyAt = arrival;
+                                bestPrev = p;
+                            }
                         }
-                        if (bestPrev == UINT32_MAX || bestDiff > 1e-3) break;
+                        const auto lp = lanePrev[cur];
+                        if (lp != UINT32_MAX && std::abs(ft[lp * nScen + k] - stCur) <= 1e-3) {
+                            tightWeight[cur] += pr;
+                            if (stCur > readyAt + 1e-3) {
+                                stallWeight[cur] += pr * (stCur - readyAt);
+                                bestPrev = lp;
+                            }
+                        }
+                        if (bestPrev == UINT32_MAX) break;
                         cur = bestPrev;
                     }
                 }
             }
-            std::ranges::sort(scenSort, std::greater{}, [](const auto& kv) { return kv.first; });
-            double tailMass = 0.0, tailWeighted = 0.0;
-            constexpr double kTailAlpha = 0.05;
-            for (const auto& [mk, pr] : scenSort) {
-                const double take = std::min(pr, kTailAlpha - tailMass);
-                if (take <= 0.0) break;
-                tailWeighted += take * mk;
-                tailMass += take;
-                if (tailMass >= kTailAlpha - 1e-9) break;
-            }
-            const double cvar95 = tailMass > 1e-9 ? (tailWeighted / tailMass) : eMax;
-            double maxWl = 0.0;
-            for (std::size_t w = 0; w < 3; ++w)
-                if (wlProbSum[w] > 1e-9) maxWl = std::max(maxWl, wlSum[w] / wlProbSum[w]);
             double commitPen = 0.0;
             if (enableP2Balance && totalCommitCost > 0) {
                 uint64_t mxC = 0;
@@ -4772,7 +6013,7 @@ void planMTasksIsland(
                 if (double(mxC) > commitCeiling)
                     commitPen = (double(mxC) - commitCeiling) * commitScale * 2.0;
             }
-            outObj = 0.65 * eMax + 0.25 * cvar95 + 0.10 * maxWl + commitPen;
+            outObj = islandObjective(eMax, wlSum, wlProbSum, scenSort) + commitPen;
             return true;
         };
 
@@ -4780,71 +6021,229 @@ void planMTasksIsland(
         if (evalAugDag(/*computeCrit=*/true, curObj)) {
             const double initObj = curObj;
             std::size_t evalCount = 0, acceptedMoves = 0;
-            constexpr std::size_t kMaxEvals = 600;
+            const std::size_t kMaxEvals = bottleneck ? 2000 : 900;
             const std::size_t maxLaneTasks = std::max<std::size_t>(4, (M * 13 + 10 * B - 1) / (10 * B));
             const std::size_t minLaneTasks = (M * 6) / (10 * B);
             std::vector<uint32_t> critOrder(M);
             std::iota(critOrder.begin(), critOrder.end(), 0u);
-            for (unsigned pass = 0; pass < 4 && evalCount < kMaxEvals; ++pass) {
-                std::ranges::stable_sort(critOrder, std::greater{}, [&](uint32_t i) { return critWeight[i]; });
-                std::size_t passMoves = 0;
-                for (uint32_t idx = 0; idx < M && evalCount < kMaxEvals; ++idx) {
-                    const uint32_t u = critOrder[idx];
-                    if (critWeight[u] <= 1e-4 || taskFixedComp[u]) continue;
-                    const uint32_t curL = laneOf[u];
-                    auto& srcVec = laneTasks[curL];
-                    const auto itPos = std::ranges::find(srcVec, u);
-                    if (itPos == srcVec.end()) continue;
-                    const std::size_t curPos = static_cast<std::size_t>(itPos - srcVec.begin());
+            // Keep augmented ancestors intact for ticket selection even if
+            // every move is rejected. Only semantic reachability is immutable.
+            std::vector<uint64_t> semanticAnc(M * bitWords);
+            for (uint32_t u = 0; u < M; ++u) {
+                auto* row = semanticAnc.data() + u * bitWords;
+                for (auto p : semPred[u]) {
+                    const auto* src = semanticAnc.data() + p * bitWords;
+                    for (std::size_t w = 0; w < bitWords; ++w) row[w] |= src[w];
+                    row[p >> 6] |= uint64_t{1} << (p & 63);
+                }
+            }
+            auto precedes = [&](uint32_t p, uint32_t u) {
+                return (semanticAnc[u * bitWords + (p >> 6)] >> (p & 63)) & 1u;
+            };
+            std::size_t earlyMoves = 0, blockMoves = 0, exchanges = 0, pairMoves = 0;
+            auto improve = [&] {
+                if (evalCount >= kMaxEvals) return false;
+                double trial = 0;
+                ++evalCount;
+                if (!evalAugDag(false, trial) || trial + 1e-3 >= curObj) return false;
+                ++acceptedMoves;
+                evalAugDag(true, curObj);
+                return true;
+            };
+            auto position = [&](uint32_t u) {
+                const auto& lane = laneTasks[laneOf[u]];
+                return std::size_t(std::ranges::find(lane, u) - lane.begin());
+            };
 
-                    // Move C (P12C-2 Astra §3.3): Same-lane non-adjacent priority jump + adjacent bubble-up
-                    // to eliminate multi-task head-of-line blocking on critical lanes in ONE move!
-                    if (curPos > 0) {
-                        std::size_t earliestPos = 0;
-                        for (std::size_t r = curPos; r-- > 0;) {
-                            const uint32_t cand = srcVec[r];
-                            if (std::ranges::find(semPred[u], cand) != semPred[u].end()) {
-                                earliestPos = r + 1;
-                                break;
-                            }
-                        }
-                        bool jumped = false;
-                        if (earliestPos + 1 < curPos) {
-                            // Try jumping directly to earliestPos right after u's latest direct same-lane pred.
-                            srcVec.erase(srcVec.begin() + static_cast<std::ptrdiff_t>(curPos));
-                            srcVec.insert(srcVec.begin() + static_cast<std::ptrdiff_t>(earliestPos), u);
-                            double trialObj = 0.0;
-                            ++evalCount;
-                            if (evalAugDag(false, trialObj) && trialObj + 1e-3 < curObj) {
-                                curObj = trialObj;
-                                ++acceptedMoves;
-                                ++passMoves;
-                                evalAugDag(true, curObj);
-                                jumped = true;
-                            } else {
-                                srcVec.erase(srcVec.begin() + static_cast<std::ptrdiff_t>(earliestPos));
-                                srcVec.insert(srcVec.begin() + static_cast<std::ptrdiff_t>(curPos), u);
-                            }
-                        }
-                        if (jumped) continue;
-                        const uint32_t prev = srcVec[curPos - 1];
-                        if (std::ranges::find(semPred[u], prev) == semPred[u].end()) {
-                            std::swap(srcVec[curPos - 1], srcVec[curPos]);
-                            double trialObj = 0.0;
-                            ++evalCount;
-                            if (evalAugDag(false, trialObj) && trialObj + 1e-3 < curObj) {
-                                curObj = trialObj;
-                                ++acceptedMoves;
-                                ++passMoves;
-                                evalAugDag(true, curObj);
-                                continue;
-                            }
-                            std::swap(srcVec[curPos - 1], srcVec[curPos]);
+            auto moveBlock = [&](uint32_t src, std::size_t first, std::size_t count) {
+                auto& from = laneTasks[src];
+                if (from.size() < minLaneTasks + count) return false;
+                std::array<uint32_t, 3> block{};
+                uint64_t commit = 0;
+                double readyAt = 0, cost = 0;
+                uint32_t producerLane = UINT32_MAX;
+                for (std::size_t j = 0; j < count; ++j) {
+                    const auto u = block[j] = from[first + j];
+                    if (fixedLane[u] || (j && tightWeight[u] <= 1e-4)) return false;
+                    commit += taskCommit[u];
+                    cost += endMean[u] - estMean[u];
+                    for (auto p : semPred[u]) {
+                        if (std::find(block.begin(), block.begin() + j, p) != block.begin() + j) continue;
+                        if (endMean[p] > readyAt) {
+                            readyAt = endMean[p];
+                            producerLane = laneOf[p];
                         }
                     }
+                }
+                struct Gap {
+                    uint32_t lane = UINT32_MAX;
+                    std::size_t pos = 0;
+                    double score = 1e30;
+                };
+                Gap producer, earliest;
+                for (uint32_t l = 0; l < B; ++l) {
+                    const auto& to = laneTasks[l];
+                    if (l == src || to.size() + count > maxLaneTasks) continue;
+                    double release = readyAt + (l == producerLane || readyAt == 0 ? 0 : xLanePenD);
+                    std::size_t r = 0;
+                    while (r < to.size() && estMean[to[r]] < release) ++r;
+                    const double start = r ? std::max(release, endMean[to[r - 1]]) : release;
+                    const double delay = r < to.size() ? std::max(0.0, start + cost - estMean[to[r]]) : 0;
+                    const Gap gap{l, r, start + delay};
+                    if (l == producerLane) producer = gap;
+                    else if (gap.score < earliest.score) earliest = gap;
+                }
+                for (auto gap : {producer, earliest}) {
+                    if (gap.lane == UINT32_MAX || evalCount >= kMaxEvals) continue;
+                    auto& to = laneTasks[gap.lane];
+                    from.erase(from.begin() + static_cast<std::ptrdiff_t>(first),
+                               from.begin() + static_cast<std::ptrdiff_t>(first + count));
+                    to.insert(to.begin() + static_cast<std::ptrdiff_t>(gap.pos),
+                              block.begin(), block.begin() + static_cast<std::ptrdiff_t>(count));
+                    for (std::size_t j = 0; j < count; ++j) laneOf[block[j]] = gap.lane;
+                    laneCommitWork[src] -= commit;
+                    laneCommitWork[gap.lane] += commit;
+                    if (improve()) {
+                        ++blockMoves;
+                        return true;
+                    }
+                    laneCommitWork[gap.lane] -= commit;
+                    laneCommitWork[src] += commit;
+                    for (std::size_t j = 0; j < count; ++j) laneOf[block[j]] = src;
+                    to.erase(to.begin() + static_cast<std::ptrdiff_t>(gap.pos),
+                             to.begin() + static_cast<std::ptrdiff_t>(gap.pos + count));
+                    from.insert(from.begin() + static_cast<std::ptrdiff_t>(first),
+                                block.begin(), block.begin() + static_cast<std::ptrdiff_t>(count));
+                }
+                return false;
+            };
 
-                    // Move A + B: Cross-lane producer/consumer co-location + least-loaded lane offload
-                    // (bounded by per-lane task-count balance guard to prevent 15..75 lane over-packing!).
+            auto exchange = [&](uint32_t u, std::size_t pos) {
+                if (fixedLane[u]) return false;
+                const uint32_t src = laneOf[u];
+                double best = 1e30;
+                uint32_t dst = UINT32_MAX;
+                std::size_t slot = 0;
+                for (uint32_t l = 0; l < B; ++l) {
+                    const auto& to = laneTasks[l];
+                    if (l == src || to.empty()) continue;
+                    for (std::size_t r = 0; r < to.size(); ++r) {
+                        const auto v = to[r];
+                        if (fixedLane[v] || critWeight[v] > 1e-4 || precedes(u, v) || precedes(v, u)) continue;
+                        if (prefix[u * B + l] > r || prefix[v * B + src] > pos) continue;
+                        const double score = std::abs(estMean[u] - estMean[v]) + endMean[v] - estMean[v] +
+                                             0.25 * endMean[to.back()];
+                        if (score < best) {
+                            best = score;
+                            dst = l;
+                            slot = r;
+                        }
+                    }
+                }
+                if (dst == UINT32_MAX) return false;
+                const auto v = laneTasks[dst][slot];
+                auto swapTasks = [&] {
+                    auto& a = laneTasks[src][pos];
+                    auto& b = laneTasks[dst][slot];
+                    laneCommitWork[src] = laneCommitWork[src] - taskCommit[a] + taskCommit[b];
+                    laneCommitWork[dst] = laneCommitWork[dst] - taskCommit[b] + taskCommit[a];
+                    std::swap(a, b);
+                    std::swap(laneOf[u], laneOf[v]);
+                };
+                swapTasks();
+                if (improve()) {
+                    ++exchanges;
+                    return true;
+                }
+                swapTasks();
+                return false;
+            };
+
+            auto advanceTask = [&](uint32_t u) {
+                auto& lane = laneTasks[laneOf[u]];
+                const auto pos = position(u);
+                const std::size_t first = earliestPos[u];
+                if (first >= pos) return false;
+                for (auto r : {first, pos - 1}) {
+                    std::rotate(lane.begin() + static_cast<std::ptrdiff_t>(r),
+                                lane.begin() + static_cast<std::ptrdiff_t>(pos),
+                                lane.begin() + static_cast<std::ptrdiff_t>(pos + 1));
+                    if (improve()) return true;
+                    std::rotate(lane.begin() + static_cast<std::ptrdiff_t>(r),
+                                lane.begin() + static_cast<std::ptrdiff_t>(r + 1),
+                                lane.begin() + static_cast<std::ptrdiff_t>(pos + 1));
+                    if (first == pos - 1) break;
+                }
+                return false;
+            };
+
+            auto advancePair = [&](uint32_t u) {
+                uint32_t v = UINT32_MAX;
+                double best = 0;
+                for (auto w : semSucc[u]) {
+                    if (laneOf[w] == laneOf[u] || critWeight[w] <= 0 || earliestPos[w] >= position(w)) continue;
+                    const double score = critWeight[w] / (1 + std::abs(estMean[w] - endMean[u] - xLanePenD));
+                    if (score > best) { best = score; v = w; }
+                }
+                if (v == UINT32_MAX) return false;
+                const auto pu = position(u), pv = position(v);
+                const auto fu = earliestPos[u], fv = earliestPos[v];
+                if (fu >= pu || fv >= pv) return false;
+                auto& a = laneTasks[laneOf[u]];
+                auto& b = laneTasks[laneOf[v]];
+                std::rotate(a.begin() + static_cast<std::ptrdiff_t>(fu),
+                            a.begin() + static_cast<std::ptrdiff_t>(pu),
+                            a.begin() + static_cast<std::ptrdiff_t>(pu + 1));
+                std::rotate(b.begin() + static_cast<std::ptrdiff_t>(fv),
+                            b.begin() + static_cast<std::ptrdiff_t>(pv),
+                            b.begin() + static_cast<std::ptrdiff_t>(pv + 1));
+                if (improve()) return true;
+                std::rotate(b.begin() + static_cast<std::ptrdiff_t>(fv),
+                            b.begin() + static_cast<std::ptrdiff_t>(fv + 1),
+                            b.begin() + static_cast<std::ptrdiff_t>(pv + 1));
+                std::rotate(a.begin() + static_cast<std::ptrdiff_t>(fu),
+                            a.begin() + static_cast<std::ptrdiff_t>(fu + 1),
+                            a.begin() + static_cast<std::ptrdiff_t>(pu + 1));
+                return false;
+            };
+
+            for (unsigned pass = 0; pass < (bottleneck ? 8u : 4u) && evalCount < kMaxEvals; ++pass) {
+                const auto before = acceptedMoves;
+                std::ranges::stable_sort(critOrder, std::greater{}, [&](auto u) { return producerWeight[u]; });
+                for (auto u : critOrder) {
+                    if (producerWeight[u] <= 1e-4 || evalCount >= kMaxEvals) continue;
+                    if (advanceTask(u)) ++earlyMoves;
+                    else if (bottleneck && advancePair(u)) ++pairMoves;
+                }
+
+                const auto edgeLimit = std::min(kMaxEvals, evalCount + 160);
+                std::ranges::stable_sort(critOrder, std::greater{}, [&](auto u) { return stallWeight[u]; });
+                for (auto u : critOrder) {
+                    if (evalCount >= edgeLimit) break;
+                    if (stallWeight[u] <= 1e-4) continue;
+                    const auto l = laneOf[u];
+                    const auto r = position(u);
+                    if (!r) continue;
+                    const auto& lane = laneTasks[l];
+                    bool moved = false;
+                    for (std::size_t count : {2u, 3u}) {
+                        if ((r + count <= lane.size() && moveBlock(l, r, count)) ||
+                            (r >= count && moveBlock(l, r - count, count))) {
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved && !exchange(lane[r - 1], r - 1)) exchange(u, r);
+                }
+                std::ranges::stable_sort(critOrder, std::greater{}, [&](uint32_t i) { return critWeight[i]; });
+                for (uint32_t idx = 0; idx < M && evalCount < kMaxEvals; ++idx) {
+                    const uint32_t u = critOrder[idx];
+                    if (critWeight[u] <= 1e-4 || fixedLane[u]) continue;
+                    const uint32_t curL = laneOf[u];
+                    auto& srcVec = laneTasks[curL];
+                    const auto curPos = position(u);
+                    if (producerWeight[u] <= 1e-4 && advanceTask(u)) continue;
+
                     if (srcVec.size() <= minLaneTasks) continue;
                     std::vector<uint32_t> candLanes;
                     auto addCand = [&](uint32_t l) {
@@ -4856,21 +6255,15 @@ void planMTasksIsland(
                     };
                     for (uint32_t p : semPred[u]) addCand(laneOf[p]);
                     for (uint32_t v : semSucc[u]) addCand(laneOf[v]);
-                    // Also add the 2 lanes with earliest end-of-lane expected finish time.
                     std::array<std::pair<double, uint32_t>, 2> lightLanes{{{1e30, UINT32_MAX}, {1e30, UINT32_MAX}}};
                     for (uint32_t l = 0; l < B; ++l) {
                         if (l == curL) continue;
-                        double endMean = 0.0;
-                        if (!laneTasks[l].empty()) {
-                            const uint32_t lastT = laneTasks[l].back();
-                            for (std::size_t k = 0; k < nScen; ++k)
-                                endMean += scenProb[k] * ft[static_cast<std::size_t>(lastT) * nScen + k];
-                        }
-                        if (endMean < lightLanes[0].first) {
+                        const double last = laneTasks[l].empty() ? 0.0 : endMean[laneTasks[l].back()];
+                        if (last < lightLanes[0].first) {
                             lightLanes[1] = lightLanes[0];
-                            lightLanes[0] = {endMean, l};
-                        } else if (endMean < lightLanes[1].first) {
-                            lightLanes[1] = {endMean, l};
+                            lightLanes[0] = {last, l};
+                        } else if (last < lightLanes[1].first) {
+                            lightLanes[1] = {last, l};
                         }
                     }
                     if (lightLanes[0].second != UINT32_MAX) addCand(lightLanes[0].second);
@@ -4889,8 +6282,8 @@ void planMTasksIsland(
                         while (ins < dstVec.size() && estMean[dstVec[ins]] < estMean[u]) ++ins;
                         laneOf[u] = dstL;
                         laneCommitWork[dstL] += taskCommit[u];
-                        for (std::size_t tryPos : {ins, ins > 0 ? ins - 1 : ins}) {
-                            if (tryPos == ins - 1 && ins == 0) continue;
+                        for (std::size_t offset = 0; offset <= std::min<std::size_t>(1, ins); ++offset) {
+                            const auto tryPos = ins - offset;
                             if (evalCount >= kMaxEvals) break;
                             dstVec.insert(dstVec.begin() + static_cast<std::ptrdiff_t>(tryPos), u);
                             double trialObj = 0.0;
@@ -4910,7 +6303,6 @@ void planMTasksIsland(
                         laneTasks[bestL].insert(laneTasks[bestL].begin() + static_cast<std::ptrdiff_t>(bestPos), u);
                         curObj = bestObj;
                         ++acceptedMoves;
-                        ++passMoves;
                         evalAugDag(true, curObj);
                     } else {
                         laneOf[u] = curL;
@@ -4918,17 +6310,16 @@ void planMTasksIsland(
                         srcVec.insert(srcVec.begin() + static_cast<std::ptrdiff_t>(curPos), u);
                     }
                 }
-                if (passMoves == 0) break;
+                if (acceptedMoves == before) break;
             }
 
             if (acceptedMoves > 0 && evalAugDag(false, curObj)) {
-                // Rebuild outTasks[baseTaskId .. baseTaskId + M - 1] AND outComputeOrder[baseComputeBegin ..]
-                // in refined topological order with contiguous slotBegin/slotCount and minimal waits.
                 std::vector<MTask> origTasks(outTasks.begin() + static_cast<std::ptrdiff_t>(baseTaskId),
                                              outTasks.begin() + static_cast<std::ptrdiff_t>(baseTaskId + M));
                 std::vector<NodeId> origOrder(outComputeOrder.begin() + static_cast<std::ptrdiff_t>(baseComputeBegin),
                                               outComputeOrder.end());
                 outComputeOrder.resize(baseComputeBegin);
+                const auto oldClusters = taskCluster;
                 std::vector<uint32_t> oldToNew(M, UINT32_MAX);
                 std::ranges::fill(strictAnc, 0);
                 std::ranges::fill(lastTaskOnLane, UINT32_MAX);
@@ -4936,6 +6327,8 @@ void planMTasksIsland(
                 for (uint32_t newIdx = 0; newIdx < M; ++newIdx) {
                     const uint32_t oldIdx = topoBuf[newIdx];
                     oldToNew[oldIdx] = newIdx;
+                    taskCluster[newIdx] = oldClusters[oldIdx];
+                    assignedLocalIdx[taskCluster[newIdx]] = newIdx;
                     const uint32_t l = laneOf[oldIdx];
                     const std::size_t relBegin = origTasks[oldIdx].slotBegin - baseComputeBegin;
                     const std::size_t cnt = origTasks[oldIdx].slotCount;
@@ -4977,12 +6370,60 @@ void planMTasksIsland(
                 }
                 if (core::generationFlag("mtask-debug")) {
                     std::fprintf(stderr,
-                                 "  [isl %u stoch-sched] K=%zu moves=%zu evals=%zu J=%.1f->%.1f (%.2f%%)\n",
-                                 islandId, nScen, acceptedMoves, evalCount, initObj, curObj,
+                                 "  [isl %u stoch-sched] K=%zu moves=%zu early=%zu blocks=%zu swaps=%zu pairs=%zu evals=%zu J=%.1f->%.1f (%.2f%%)\n",
+                                 islandId, nScen, acceptedMoves, earlyMoves, blockMoves, exchanges, pairMoves, evalCount, initObj, curObj,
                                  initObj > 1e-6 ? 100.0 * (curObj - initObj) / initObj : 0.0);
                 }
             }
         }
+    }
+
+    // A ticket only helps if the producer can pass a blocked lane head inside
+    // executeLocal's 12-step lookahead. Use the final order, including indirect
+    // dependencies through other lanes, and rank actual blocking consumer edges.
+    // Must match HierStateCutPlan's fixed-size runtime ticket array.
+    constexpr uint16_t kMaxTicketsPerIsland = 16;
+    if (B > 1 && core::generationFlag("early-tickets", true)) {
+        auto tasks = std::span(outTasks).subspan(baseTaskId);
+        std::vector<std::vector<uint32_t>> byStep(B);
+        std::vector<double> impact(M);
+        std::vector<uint32_t> blocked(B, UINT32_MAX), candidates;
+        for (uint32_t i = 0; i < tasks.size(); ++i) {
+            const auto& task = tasks[i];
+            byStep[task.thread % B].push_back(i);
+            for (const auto& wait : task.waits) {
+                const auto p = byStep[wait.thread % B][wait.step - 1];
+                const auto& consumer = nodes[taskCluster[i]];
+                const auto path = consumer.liveTop + consumer.liveCost + consumer.liveTail;
+                const auto slack = finLiveCP >= path ? (finLiveCP - path) : uint64_t{0};
+                const double urgency = bottleneck
+                    ? (1.0 + 3.0 * double(xLanePen) / double(xLanePen + slack))
+                    : 1.0;
+                impact[p] += urgency * (1.0 + double(task.bLevel));
+            }
+        }
+        for (uint32_t i = 0; i < tasks.size(); ++i) {
+            const auto& task = tasks[i];
+            auto& head = blocked[task.thread % B];
+            if (impact[i] > 0 && head != UINT32_MAX && task.step - tasks[head].step <= 12) {
+                const auto needsHead = [&](uint32_t u) {
+                    const auto p = assignedLocalIdx[u];
+                    return p == head || (strictAnc[p * bitWords + (head >> 6)] & (uint64_t{1} << (head & 63)));
+                };
+                if (std::ranges::none_of(nodes[taskCluster[i]].pred, needsHead))
+                    candidates.push_back(i);
+            }
+            if (!task.waits.empty()) head = i;
+        }
+        std::ranges::stable_sort(candidates, std::greater{}, [&](uint32_t i) { return impact[i]; });
+        if (candidates.size() > kMaxTicketsPerIsland) candidates.resize(kMaxTicketsPerIsland);
+        for (uint16_t slot = 0; slot < candidates.size(); ++slot)
+            tasks[candidates[slot]].earlyTicket = slot;
+        for (auto& task : tasks)
+            for (auto& wait : task.waits)
+                wait.earlyTicket = tasks[byStep[wait.thread % B][wait.step - 1]].earlyTicket;
+        if (core::generationFlag("mtask-debug"))
+            std::fprintf(stderr, "  [isl %u early-tickets] selected=%zu\n", islandId, candidates.size());
     }
 
     if (totalCommitCost > 0 && core::generationFlag("mtask-debug")) {

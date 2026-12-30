@@ -7,6 +7,8 @@
 #include "transform/grhsim-progsynth/p11-wave.hpp"
 #include "transform/grhsim-progsynth/p12-wave.hpp"
 #include "transform/grhsim-progsynth/p13-wave.hpp"
+#include "transform/grhsim-progsynth/p15-wave.hpp"
+#include "transform/grhsim-progsynth/p16-wave.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -2819,35 +2821,63 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         std::size_t uid = 0;
 
         if (isSharedHelper) {
-            // Phase-8 Wave 8.2 + 8.1:
+            // Phase-8 Wave 8.2 + 8.1 + Wave 15B:
             // - Segmented shared helpers (`compute_shared_*_seg_*`) store statements directly in `fn.statements`
-            //   (just like `compute_node_*_segment_*`), so run whole-function P82 + P81 passes!
+            //   (just like `compute_node_*_segment_*`), so run whole-function P82 + P15 + P13 + P81 passes!
             // - Non-segmented shared helpers (`compute_shared_*`, `compute_shared_mask_*`) store the row body
-            //   inside a single multi-line ModelStatement, so split and run per-statement!
+            //   inside a single multi-line ModelStatement, so split (and descend into `if ((pendingByte & K) != 0)`)!
             if (fn.statements.size() >= 16) {
                 if (p82_detail::runP82NodePasses(fn.statements, stats, uid)) touched = true;
+                if (p15_detail::runP15PrePasses(fn.statements, stats, uid, /*allowDeclSweep=*/true)) touched = true;
                 if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
                 if (p9_detail::runP9Passes(fn.statements, stats, uid, true, bytePools)) touched = true;
                 if (p11_detail::runP11Passes(fn.statements, stats, uid, /*isSharedHelper=*/true)) touched = true;
+                if (p15_detail::runP15PostPasses(fn.statements, stats, uid, /*allowDeclSweep=*/true)) touched = true;
                 if (p8_detail::runAffinePredicateVecPass(fn.statements, stats, uid)) touched = true;
                 if (p8_detail::runShiftFreePredicatePass(fn.statements, stats, uid)) touched = true;
                 if (p8_detail::runSparseStructuredWritePass(fn.statements, stats, uid)) touched = true;
+                if (w16_detail::runW16GuardedConePasses(fn.statements, stats, uid)) touched = true;
             } else {
                 for (auto& st : fn.statements) {
                     if (st.code.size() < 256 || st.code.find('\n') == std::string::npos) continue;
+                    if (core::generationFlag("progsynth-p15-slp", true) &&
+                        st.code.find("if ((pendingByte & ") != std::string::npos) {
+                        if (p9_detail::optimizePendingByteArms(st.code, [&](std::vector<emit::ModelStatement>& arm) {
+                                bool c = false;
+                                if (p82_detail::runDotOrAndIndexedSelectPass(arm, stats, uid)) c = true;
+                                if (p82_detail::runPriorityTreePass(arm, stats, uid)) c = true;
+                                if (p82_detail::runAffineCrossbar3Pass(arm, stats, uid)) c = true;
+                                if (p15_detail::runP15PrePasses(arm, stats, uid, /*allowDeclSweep=*/true)) c = true;
+                                if (p13_detail::runP13NodePasses(arm, stats, uid)) c = true;
+                                if (p9_detail::runP9Passes(arm, stats, uid, true, bytePools)) c = true;
+                                if (p11_detail::runP11Passes(arm, stats, uid, /*isSharedHelper=*/true)) c = true;
+                                if (p12_detail::runP12Passes(arm, stats, uid, true, bytePools)) c = true;
+                                if (p15_detail::runP15PostPasses(arm, stats, uid, /*allowDeclSweep=*/true)) c = true;
+                                if (p8_detail::runAffinePredicateVecPass(arm, stats, uid)) c = true;
+                                if (p8_detail::runShiftFreePredicatePass(arm, stats, uid)) c = true;
+                                if (p8_detail::runSparseStructuredWritePass(arm, stats, uid)) c = true;
+                                if (w16_detail::runW16GuardedConePasses(arm, stats, uid)) c = true;
+                                return c;
+                            })) {
+                            touched = true;
+                        }
+                    }
                     auto sub = p8_detail::splitTopLevelStatements(st.code);
                     if (sub.size() < 2) continue;
                     bool subTouched = false;
                     if (p82_detail::runDotOrAndIndexedSelectPass(sub, stats, uid)) subTouched = true;
                     if (p82_detail::runPriorityTreePass(sub, stats, uid)) subTouched = true;
                     if (p82_detail::runAffineCrossbar3Pass(sub, stats, uid)) subTouched = true;
+                    if (p15_detail::runP15PrePasses(sub, stats, uid, /*allowDeclSweep=*/true)) subTouched = true;
                     if (p13_detail::runP13NodePasses(sub, stats, uid)) subTouched = true;
                     if (p9_detail::runP9Passes(sub, stats, uid, true, bytePools)) subTouched = true;
                     if (p11_detail::runP11Passes(sub, stats, uid, /*isSharedHelper=*/true)) subTouched = true;
                     if (p12_detail::runP12Passes(sub, stats, uid, true, bytePools)) subTouched = true;
+                    if (p15_detail::runP15PostPasses(sub, stats, uid, /*allowDeclSweep=*/true)) subTouched = true;
                     if (p8_detail::runAffinePredicateVecPass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runShiftFreePredicatePass(sub, stats, uid)) subTouched = true;
                     if (p8_detail::runSparseStructuredWritePass(sub, stats, uid)) subTouched = true;
+                    if (w16_detail::runW16GuardedConePasses(sub, stats, uid)) subTouched = true;
                     if (subTouched) {
                         st.code = p8_detail::joinStatements(sub);
                         touched = true;
@@ -2860,7 +2890,10 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
 
         bool hasLargeStmt = false;
         if (fn.statements.size() < 16) {
-            const std::size_t minLarge = fn.name.starts_with("p_compute_batch_") ? 384U : 1024U;
+            const std::size_t minLarge =
+                core::generationFlag("progsynth-w16-guarded-cone", true)
+                    ? 256U
+                    : (fn.name.starts_with("p_compute_batch_") ? 384U : 1024U);
             for (const auto& st : fn.statements) {
                 if (st.code.size() >= minLarge) { hasLargeStmt = true; break; }
             }
@@ -2899,6 +2932,8 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                         if (p82_detail::runDotOrAndIndexedSelectPass(arm, stats, uid)) c = true;
                         if (p82_detail::runPriorityTreePass(arm, stats, uid)) c = true;
                         if (p82_detail::runAffineCrossbar3Pass(arm, stats, uid)) c = true;
+                        if (runMaskedWritePass(arm, stats)) c = true;
+                        if (p15_detail::runP15PrePasses(arm, stats, uid, /*allowDeclSweep=*/true)) c = true;
                         if (p13_detail::runP13NodePasses(arm, stats, uid)) c = true;
                         if (p9_detail::runVectorPublishPass(arm, stats, uid, false, bytePools)) c = true;
                         if (p9_detail::runSparseGatedGuardSkipPass(arm, stats, uid)) c = true;
@@ -2909,15 +2944,34 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                         if (p11_detail::runWideVectorPublishPass(arm, stats, uid, /*isSharedHelper=*/false)) c = true;
                         if (p12_detail::runBulkFusePass(arm, stats, uid, false, bytePools)) c = true;
                         if (p12_detail::runBitIntBytePublishPass(arm, stats, uid)) c = true;
+                        if (runWideBitPackPass(arm, stats)) c = true;
+                        if (p15_detail::runP15PostPasses(arm, stats, uid, /*allowDeclSweep=*/true)) c = true;
+                        if (runArrayRevCopyPass(arm, stats)) c = true;
                         if (p8_detail::runAffinePredicateVecPass(arm, stats, uid)) c = true;
                         if (p8_detail::runShiftFreePredicatePass(arm, stats, uid)) c = true;
                         if (p8_detail::runSparseStructuredWritePass(arm, stats, uid)) c = true;
+                        if (w16_detail::runW16GuardedConePasses(arm, stats, uid)) c = true;
+                        if (p15_detail::descendGuardedSubBlocks(arm, stats,
+                                [&](std::vector<emit::ModelStatement>& inner,
+                                    const std::unordered_set<std::string>& liveOutside) {
+                                    bool ic = false;
+                                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside, bytePools)) ic = true;
+                                    if (p9_detail::runVectorPublishPass(inner, stats, uid, false, bytePools)) ic = true;
+                                    if (p11_detail::runWideVectorPublishPass(inner, stats, uid, /*isSharedHelper=*/false)) ic = true;
+                                    if (p12_detail::runBulkFusePass(inner, stats, uid, false, bytePools)) ic = true;
+                                    return ic;
+                                })) {
+                            c = true;
+                        }
                         return c;
                     })) {
                     touched = true;
                 }
             }
         }
+        // Phase-15 Wave 15B Pre-P13 (`P15E-4` Tiled Wide-Byte Copy, `P15E-3b` Record Byte-DAG SLP,
+        // `P15E-1` PLA/Multi-Slice Word Decode, `P15E-2a` Array Priority-Mux Proj, `P15E-2b` Scalar Prio Balance)
+        if (p15_detail::runP15PrePasses(fn.statements, stats, uid, /*allowDeclSweep=*/true, nullptr, bytePools)) touched = true;
         // Phase-13 Wave 13 (`P13E-3a` Decode Multi-Mask Unpack, `P13E-2` CAM Mode A/B, `P13E-4a` Frame Dot-OR; default ON)
         if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
         // Phase-9 Wave 9: Vectorized Contiguous Publish, Sparse Broadcast Guard-Skip, Wide Zero-Fill, Sparse Counter Banks!
@@ -2930,16 +2984,35 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         if (p12_detail::runP12Passes(fn.statements, stats, uid, false, bytePools)) touched = true;
         if (runMemcpyLoopPass(fn.statements, stats)) touched = true;
         if (runWideBitPackPass(fn.statements, stats)) touched = true;
+        if (p15_detail::runP15PostPasses(fn.statements, stats, uid, /*allowDeclSweep=*/true)) touched = true;
         if (runArrayRevCopyPass(fn.statements, stats)) touched = true;
         // Phase-8 Wave 8.1: P8E-1b (inline AVX2 affine byte-OR) -> P8E-1a (shift-free predicate) -> P8E-2 (sparse writes)
         if (p8_detail::runAffinePredicateVecPass(fn.statements, stats, uid)) touched = true;
         if (p8_detail::runShiftFreePredicatePass(fn.statements, stats, uid)) touched = true;
         if (p8_detail::runSparseStructuredWritePass(fn.statements, stats, uid)) touched = true;
+        // Wave 16 Tier 1B-M2 (`-gen-progsynth-w16-guarded-cone`, default ON): Multi-Output Guarded Cones,
+        // High-Fanout `change_bit` Publish Guards, and Same-Predicate `grh_sh_out_` / `if` Fusion!
+        if (w16_detail::runW16GuardedConePasses(fn.statements, stats, uid)) touched = true;
+        // Phase-15 Wave 15B (`P15E-3a`): Descend into top-level pure `if (cond) { ... }` guarded blocks!
+        if (p15_detail::descendGuardedSubBlocks(fn.statements, stats,
+                [&](std::vector<emit::ModelStatement>& inner,
+                    const std::unordered_set<std::string>& liveOutside) {
+                    bool ic = false;
+                    if (runMaskedWritePass(inner, stats)) ic = true;
+                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside, bytePools)) ic = true;
+                    if (p9_detail::runVectorPublishPass(inner, stats, uid, false, bytePools)) ic = true;
+                    if (p11_detail::runWideVectorPublishPass(inner, stats, uid, /*isSharedHelper=*/false)) ic = true;
+                    if (p12_detail::runBulkFusePass(inner, stats, uid, false, bytePools)) ic = true;
+                    return ic;
+                })) {
+            touched = true;
+        }
         if (touched) ++stats.functionsTouched;
     }
 
     if (core::generationFlag("progsynth-array-loop-stats", false) ||
-        core::generationFlag("progsynth-p8-stats", false)) {
+        core::generationFlag("progsynth-p8-stats", false) ||
+        core::generationFlag("progsynth-p15-stats", false)) {
         std::fprintf(stderr,
             "[progsynth-array-loop] fns=%zu rowOr=%zu(%zu rows) mZero=%zu(%zu) mCopy=%zu(%zu) "
             "mMod8=%zu(%zu) mOrPair=%zu(%zu) gZeroK=%zu(%zu) gCopyK=%zu(%zu) pack56=%zu(%zu) "
@@ -2950,7 +3023,9 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             "| P10E: biExt=%zu arrByp=%zu sat2B=%zu(%zu) "
             "| P11E: wVecPub=%zu(%zu) "
             "| P12E: bulkFuse=%zu(%zu) biBytePub=%zu(%zu) "
-            "| P13E: pack72=%zu(%zu) pack56Dpi=%zu decUnp=%zu(%zu) camA=%zu(%zu q) camB=%zu(%zu) fDot=%zu(%zu)\n",
+            "| P13E: pack72=%zu(%zu) pack56Dpi=%zu decUnp=%zu(%zu) camA=%zu(%zu q) camB=%zu(%zu) fDot=%zu(%zu) "
+            "| P15E: plaDec=%zu(%zu) arrMux=%zu(%zu arrs) sPrio=%zu(%zu stg) pwPack=%zu(%zu w) gSub=%zu recSlp=%zu(%zu) tileCp=%zu(%zu)"
+            " | W16M2: cones=%zu(1A=%zu,1B=%zu,%zu out,%zu mffc) fanG=%zu(%zu orB) shFuse=%zu(%zu blk) ifFuse=%zu(%zu blk)\n",
             stats.functionsTouched,
             stats.rowOrRuns, stats.rowOrRows,
             stats.maskedZeroRuns, stats.maskedZeroElems,
@@ -2987,7 +3062,19 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             stats.p13DecodeUnpackRuns, stats.p13DecodeUnpackLanes,
             stats.p13CamModeAGroups, stats.p13CamModeAQueries,
             stats.p13CamModeBRuns, stats.p13CamModeBLanes,
-            stats.p13FrameDotOrTrees, stats.p13FrameDotOrTerms);
+            stats.p13FrameDotOrTrees, stats.p13FrameDotOrTerms,
+            stats.p15PlaDecodeRuns, stats.p15PlaDecodeLanes,
+            stats.p15ArrayMuxChains, stats.p15ArrayMuxArraysElim,
+            stats.p15ScalarPrioTrees, stats.p15ScalarPrioStages,
+            stats.p15PiecewisePackRuns, stats.p15PiecewisePackWords,
+            stats.p15GuardedSubBlocks,
+            stats.p15RecordSlpBatches, stats.p15RecordSlpInstances,
+            stats.p15TiledByteCopyRuns, stats.p15TiledByteCopyElems,
+            stats.w16GuardedCones, stats.w16GuardedMode1A, stats.w16GuardedMode1B,
+            stats.w16GuardedOutputs, stats.w16GuardedMffcStmts,
+            stats.w16FanoutGuards, stats.w16FanoutOrBytes,
+            stats.w16ShannonFusions, stats.w16ShannonBlocksFused,
+            stats.w16IfFusions, stats.w16IfBlocksFused);
     }
     return stats;
 }

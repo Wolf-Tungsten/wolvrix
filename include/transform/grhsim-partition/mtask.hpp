@@ -33,6 +33,7 @@ enum class SelectiveNbaMode : uint8_t {
 struct MTaskWait {
     uint32_t thread = 0;
     uint32_t step = 0;
+    uint16_t earlyTicket = UINT16_MAX;
     bool operator==(const MTaskWait&) const = default;
 };
 
@@ -48,6 +49,7 @@ struct MTask {
     uint64_t bLevel = 0; // Critical-path bottom-level priority (dynamic when guide present).
     bool hasTop = false;
     bool fixedWorker = false; // When true, ComputePlan::schedule() must keep task pinned to `thread`.
+    uint16_t earlyTicket = UINT16_MAX; // Island-local completion slot, independent of lane progress.
     std::vector<MTaskWait> waits;
     bool operator==(const MTask&) const = default;
 };
@@ -138,6 +140,34 @@ void applySelectiveNba(const core::Graph& graph, Schedule& schedule, std::size_t
 void planMTasks(const core::Graph& graph, Schedule& schedule);
 void planMTasks(const core::Graph& graph, Schedule& schedule, const guide::Model* model,
                 const MTaskPlanOptions& options = {});
+
+// Deterministic native KM1 hypergraph partitioner & warm-start V-cycle improver
+// (used by outer C-CCD RepCut, multi-CCD MTask placement, and intra-island k-way cut).
+std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::size_t numBlocks,
+    double imbalance,
+    std::size_t seed,
+    std::size_t solverThreads,
+    std::string& error);
+
+std::optional<std::vector<std::uint32_t>> improvePartitionHypergraphKm1(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::span<const std::uint32_t> initialPartition,
+    std::size_t numBlocks,
+    double imbalance,
+    std::size_t numVcycles,
+    std::size_t seed,
+    std::size_t solverThreads,
+    std::string& error);
 
 // Pre-extracted island-local dependency edges built once in planHierarchicalStateWorkers
 // (avoids O(I * (E + S + N_op)) repeated full-graph rescans inside planMTasksIsland).

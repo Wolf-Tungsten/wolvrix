@@ -63,6 +63,7 @@
   | 内部波形重建 | 独立观察器按依赖顺序执行重建块。每次打开文件后的首帧全量重建。后续采样仅在块的全部外部操作数和读取的持久状态逐字节相同时复用结果。动态索引需比较整个源数组及外部索引依赖。端口刷新、拆分状态拷贝、依赖无法完整比较或比较成本过高的块继续执行。缓存仅属于观察器，不改变模型调度与覆盖率采样。 |
   | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | `-backdoor=1` | 生成 `BackdoorStatus` 和按 `uint32_t state_id` 访问的六个方法。读写 `logic` 用 `uint64_t` 字数组的 span，读写 `real` 用 `double`，`string` 读入调用方字符串，写入时复制 `string_view`。仅在 `eval()` 正常返回后开放，进入下一次 `init()` 或 `eval()` 时关闭。 |
+  | `-gen-emit-state-trace=1` | 生成 `<stem>_state_trace.hpp` 与内建 `grh_state_trace::Writer`，禁用下降沿延后以逐相精确采样，并在 `eval()` 首尾按需捕获 `GrhSrc02` 轨迹（通过 `RuntimeOptions::stateTrace` 或 `+grhsim-state-trace=PATH` 及相关 plusargs 触发，析构时自动落盘）。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |
 - **参数** 在生成模型时分别传入 pass 参数 `-gen-waveform=1`、`-gen-snapshot=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
@@ -777,6 +778,7 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `-gen-hot-min-direct-prob`、`-gen-hot-tage-damp`、`-gen-hot-plain-remote-toggle` | 直接执行概率门槛默认取模型配置和拓扑下限的较大者（单组 0、2～3 组 0.25、至少 4 组 0.48、分层岛 0.55）；分支惩罚衰减 0.85，普通远程存储翻转门槛 0.20。三者范围均为 0～1。 |
 | `-gen-pull-edges`、`-gen-force-pull-lines` | 普通多组热点计划默认允许拉取边。强制生成拉取行默认关，开启后可不要求已有热点计划，但仍要求热点分类和拉取边开关开启。 |
 | `-gen-w13-local-or-direct` | 分层且岛数不少于组数时默认允许直接执行本地 OR，0 关闭。 |
+| `-gen-early-tickets`、`-gen-profile-branch-hints` | 提前票据发射与有活动模型时的静态分支倾向提示选项；不改变求值语义。 |
 | **生成期：代码模式改写** | 下列布尔开关用 0 关闭、1 开启。开启仅允许匹配，不能绕过形状、依赖或代价检查。统计选项不启用改写。 |
 | `-gen-progsynth-log-stats`、`-gen-progsynth-array-loop-stats`、`-gen-progsynth-p8-stats` | 默认关。第一项设为 1 输出优化统计；后两项任一开启即输出数组循环统计。 |
 | `-gen-progsynth-decode-dict`、`-gen-progsynth-decode-dict-min-instances` | 解码字典默认开，最小实例数 3，接受 1～1024。 |
@@ -795,6 +797,8 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `-gen-progsynth-p11-multi-chg`、`-gen-progsynth-p11-wide-vec-pub` | 默认开，控制多值变化检测与宽向量发布。 |
 | `-gen-progsynth-p12-bitint-byte-pub`、`-gen-progsynth-p12-bulk-fuse` | 默认开，控制任意位宽整数按字节发布和批量融合。P9/P12 的字节相等比较、判零和选择条件必须能证明输入可无损表示为字节（字节池、显式字节转换或 0–255 的常量）；结果为字节不代表输入也是字节。例如 `0x79de == 0x29de` 必须保留高位，结果为 0。 |
 | `-gen-progsynth-p13-cam`、`-gen-progsynth-p13-frame-dotor`、`-gen-progsynth-p13-pack72`、`-gen-progsynth-p13-unpack` | 默认开，控制内容寻址匹配、帧内按位或、72 位打包和解包。帧内门控归约先按原宽度判断选择值是否非零，再转为字节；仅连续单字节元素可直接整段复制。 |
+| `-gen-progsynth-p15-pla`、`-gen-progsynth-p15-slp`、`-gen-progsynth-p15-stats` | 前两项默认开，末项默认关；分别控制 SWAR 真值表 PLA 合成、字节通道 SLP 合成与统计日志。布尔非零谓词先按完整输入位宽比较再收缩为单字节掩码。 |
+| `-gen-progsynth-w16-guarded-cone` | 默认开，控制零复制多输出门控锥外提、高扇出 `change_bit` 发布守卫及相邻同谓词 `if` 块融合。 |
 | **生成期：发布与提交** | 生成模型时读取。修改后需要重新生成，不是仿真进程参数。 |
 | `-gen-guard-shared-stores` | 多组且未用分层 State-Cut 时默认 1，其余 0。0 关闭，1 为符合条件的共享写入增加值变化检查，≥ 2 扩展到更多存储块。 |
 | `-gen-route-coalesce` | 默认开，设为 0 关闭。将可合并的连续非原子字节 OR 写入改为宽写入。 |
@@ -812,22 +816,24 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `schedule.dispatch` | 默认 `Local` 按组派发；`Split` 使用分离派发，`Global` 仅在线程池只有一个组时生效。 |
 | `schedule.joinOoo`、`schedule.workerBareSpins` | 默认 1、64。允许线程池在符合规模条件时乱序收集完成信号；后者控制工作线程初始忙等次数。 |
 | `schedule.freeze` | 未指定时继承生成计划，1 禁用基于采样的重调度，0 允许。普通与分层计划均适用；不关闭独立诊断输出。 |
-| `schedule.oooWindow` | 默认 12，上限 12，控制执行时检查后续就绪任务的窗口。 |
+| `schedule.oooWindow` | 未指定时普通计划默认 12、分层计划遵循 `autoOoo`；显式指定时上限 12 且优先覆盖自适应窗口，控制执行时检查后续就绪任务的窗口。 |
 | `schedule.topThreads`、`schedule.sparseThreads` | 默认 `auto`，在串行与第 0 组并行间自适应。1 固定串行，大于 1 且不超过组宽时限单组，否则允许全池；不是精确线程数。 |
 | `schedule.allowCrossCcd`、`schedule.crossCcdPriorityBonus` | 普通计划默认 0、300。局部性有效且无空组时默认禁止跨组迁移；前者非零放宽约束。后者为跨组生产者的优先级加成系数，0 关闭。 |
 | `schedule.fuseNba`、`schedule.sparseInlineMaxLanes` | 默认 1、16。符合条件时合并计算与提交派发。稀疏动态掩码路径最多允许 64 个线程，活动线程数不超过阈值时可内联清空提交队列，阈值 0 关闭；不提前在计算阶段写回状态。 |
 | **运行期：分层 State-Cut** | B1 为计算结束后的同步，B2 为导出提交后的归约。下列策略仅在对应路径生效。 |
 | `schedule.fastDispatch`、`schedule.prefetchIncoming` | 默认 1、0。Fast 模式且线程池满员时允许快速派发；第二项开启入边预取。 |
-| `schedule.barrierBareSpins`、`schedule.localBareSpins` | 默认 64、8，分别控制屏障与本地等待的初始忙等次数。 |
+| `schedule.barrierBareSpins`、`schedule.localBareSpins` | 默认 64、2，分别控制屏障与本地等待的初始忙等次数。 |
+| `schedule.autoOoo`、`schedule.autoOooMinWork`、`schedule.earlyTickets`、`schedule.persistentAsyncP3`、`schedule.ccdWorkDonate`、`schedule.donateMinTicks`、`schedule.donateMaxSlots`、`schedule.warmupSamples` | 分层岛内迟滞自适应乱序窗口（0/4/8）默认开（最小岛工作量阈值默认 15000，显式设置 `oooWindow` 时关闭）；提前完成票据默认跟随工作捐献；跨周期持久异步 P3 影子拉取默认 2（0 关闭）；跨组工作捐献默认关（最小任务代价默认 800，每岛槽位上限默认 6）；热身采样默认 32（最小 4）。 |
 | `schedule.refillPenalty` | 岛内重调度的迁移代价，默认按固定任务占比从 70 增至 120，可指定整数覆盖。 |
-| `schedule.b1LocalOnly` | 默认 1。仅在跨组读均有影子、导出均有锚点、无跨组拉取溢出并满足流式等安全条件时使用局部屏障；设为 0 强制走常规 B1。 |
+| `schedule.b1LocalOnly`、`schedule.b1PrereqMask` | 默认均开。仅在跨组读均有影子、导出均有锚点、无跨组拉取溢出并满足流式等安全条件时使用局部屏障；`b1LocalOnly=0` 强制走常规 B1，`b1PrereqMask` 按静态前驱掩码收窄本地 P1 等待。 |
 | `schedule.b1OooGather` | 默认允许乱序收集；false 强制顺序收集。 |
 | `schedule.b1AllToAll`、`schedule.b1TreeBcast` | 默认全互联。树形广播默认禁用全互联；显式指定全互联时优先。 |
+| `schedule.b2LeaderOnly`、`schedule.b2DstFilter`、`schedule.b2LightLeader`、`schedule.streamingShadowDrain` | 默认前三项开、第四项关。分别控制仅由组领航者收集/发布 B2、按目标 CCD 过滤发送者掩码、热身选择最轻 P2 线程作 B2 领航者，以及按批流式排空影子缓冲。 |
 | `schedule.b2Reduce`、`schedule.streaming` | 默认允许 P2→P3 流式拉取，不能流式时用乱序归约。显式指定 `Central`、`Butterfly` 或 `OutOfOrder` 后默认关闭流式，显式流式设置优先。 |
 | **运行期：诊断** | 仅输出诊断，不提供将文件读回分图的入口。 |
-| `schedule.taskPath`、`schedule.taskWarmup`、`schedule.taskStride` | 路径默认空，预热 0，步长 1（最小 1）。有样本时输出任务耗时 JSON；Fast 用指定路径，其他模式追加 `.modeN`。 |
+| `schedule.taskPath`、`schedule.taskWarmup`、`schedule.taskStride`、`schedule.taskWindow` | 路径默认空，预热 0，步长 1（最小 1），窗口上限默认 0（不拆窗）。有样本时输出任务耗时 JSON；Fast 用指定路径，其他模式追加 `.modeN`。 |
 | `schedule.hierProfile` | 默认 0。开启分层计划的分阶段计时统计。 |
-| `schedule.frontierPath`、`schedule.frontierWarmup`、`schedule.frontierStride`、`schedule.frontierMax` | 路径默认空，预热 0，步长 127，最多 4096 条采样（步长和上限最小 1）。分层计划输出各线程阶段时间戳与等待数据，制表符分隔。 |
+| `schedule.frontierPath`、`schedule.frontierWarmup`、`schedule.frontierStride`、`schedule.frontierMax`、`schedule.frontierDetail`、`schedule.dumpSchedSummary` | 路径默认空，预热 0，步长 127，最多 4096 条采样（步长和上限最小 1），采样粒度 `frontierDetail` 默认 0（可选 0/1/2），调度摘要默认 0。分层计划输出各线程阶段时间戳与等待数据，制表符分隔；Fast 用指定路径，其他模式追加 `.modeN`。 |
 | `-top`、独立 `--top`、`GRHSIM_PIPELINE_TOP`、香山位置参数 `top` | pass 空时按单图 kernel、唯一设计顶层、唯一工作图的顺序选图，否则报错。 |
 | `-threads`、独立 `--threads`、香山 `--flatten-threads`、`XS_FIRRTL_FLATTEN_THREADS`、`GRHSIM_PIPELINE_THREADS` | pass 1，独立与 GRHSIM 包装 4，香山缺省或传 0 用 4，LogPerf 包装用 `LOGPERF_THREADS` 默认 16。作用包括局部计划、形态、校验、骨架和文件发射。 |
 | `-checkpoint`、`--no-checkpoints`、`--[no-]store-grh-checkpoints`、`GRHSIM_PIPELINE_STORE_CHECKPOINTS`、`XS_GRHSIM_STORE_GRH_CHECKPOINTS` | `grhsim-partition-verify-plan` 的路径缺省空。独立入口和香山入口默认写，两个 Make 变量均为 1。香山、ROB 和 LogPerf 生成包装显式关闭。独立驱动默认在阶段输出目录写 `partition-plan.json`。 |

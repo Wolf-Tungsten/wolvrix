@@ -1578,10 +1578,12 @@ public:
             for (uint32_t dst = 0; dst < p; ++dst) {
                 if (dst == src) continue;
                 if (colocMode) {
-                    if (blendP1Of(dst) < std::max(meanBlend * 1.04, srcBlend * 0.94))
+                    if (blendP1Of(dst) < meanBlend * 1.01)
                         candidates |= (uint64_t{1} << dst);
                 } else {
-                    if (blendP1Of(dst) < meanBlend * 1.015 && blendP1Of(dst) < srcBlend * 0.96)
+                    if (initBlendP1[dst] < meanBlend &&
+                        blendP1Of(dst) < meanBlend * 0.995 &&
+                        blendP1Of(dst) < srcBlend * 0.96)
                         candidates |= (uint64_t{1} << dst);
                 }
             }
@@ -1702,13 +1704,13 @@ public:
                         if (newDstP1[w] > std::max(meanW[w] * 1.05, curP1[src][w] - 1.0))
                             overshoot = true;
                     }
-                    const double blendLimit = colocMode ? std::max(meanBlend * 1.045, srcBlend * 0.96)
-                                                        : std::max(meanBlend * 1.03, newSrcBlend);
+                    const double blendLimit = colocMode ? (meanBlend * 1.025)
+                                                        : (meanBlend * 1.03);
                     if (overshoot || newDstBlend > blendLimit) continue;
                     // Large indivisible transfers may fill a cool island to the mean;
                     // keep normal intake damping for incremental moves.
-                    if (!colocMode && initBlendP1[dst] < meanBlend) {
-                        const double gap = meanBlend - initBlendP1[dst];
+                    if (!colocMode) {
+                        const double gap = std::max(0.0, meanBlend - initBlendP1[dst]);
                         const double maxDstIntake = initBlendP1[dst] +
                             std::max(0.04 * meanBlend, hotGroup ? gap : 0.85 * gap);
                         if (newDstBlend > maxDstIntake) continue;

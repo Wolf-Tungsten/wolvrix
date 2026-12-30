@@ -124,7 +124,7 @@ void testGuidePass()
     require(!transform::makePass("grhsim-guide", invalidLayout, layoutError) && !layoutError.empty(),
             "Guide accepted a fractional group width");
     for (std::string_view option : {"-source=profile", "-source=bool-diff", "-sample-signatures=x",
-                                    "-state-trace=x", "-rdtsc-weights=x", "-scenario-weights=x",
+                                    "-rdtsc-weights=x", "-scenario-weights=x",
                                     "-silicon-cal=x", "-allow-cross-topology-tsv"}) {
         std::string error;
         const std::string_view args[]{option};
@@ -3122,6 +3122,173 @@ void testPhase8CalibrationAndJointCover()
             "P8A-3: merged cover must preserve exact bitwise OR hits and inductive min union cap!");
 }
 
+void testGrhSrc02AndBoolDiffPass()
+{
+    using namespace wolvrix::lib::transform::guide;
+    namespace grh = wolvrix::lib::dialect::grh;
+    namespace sim = wolvrix::lib::dialect::grhsim;
+
+    core::Design design;
+    core::Graph& graph = design.createGraph("src02_top");
+    design.markAsTop("src02_top");
+    const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
+    const core::LogicalType byte{core::ValueType::Logic, 8, false, core::LogicDomain::TwoState, {}};
+
+    const auto mkIn = [&](std::string_view name, core::LogicalType ty) {
+        const auto v = graph.createValue(graph.internSymbol(name), ty);
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    // Create 10 inputs so the last two sit beyond the legacy 8-PI GrhSrc01 limit.
+    const auto clk = mkIn("clock", bit);
+    for (int i = 0; i < 7; ++i) (void)mkIn("pad_" + std::to_string(i), bit);
+    const auto hotIn = mkIn("hot_in_late", byte);
+    const auto coldIn = mkIn("cold_in_late", byte);
+
+    const auto posDet = graph.createTemporaryOperation(sim::op::edgeDetect);
+    graph.addOperand(posDet, clk);
+    graph.setAttr(posDet, "edge", std::string("posedge"));
+    const auto posPulse = graph.createTemporaryValue(bit);
+    graph.addResult(posDet, posPulse);
+
+    const auto regHot = graph.createOperation(grh::op::registerDecl, graph.internSymbol("core$reg_hot"));
+    graph.setAttr(regHot, "width", std::int64_t{8});
+    graph.setAttr(regHot, "isSigned", false);
+    const auto regCold = graph.createOperation(grh::op::registerDecl, graph.internSymbol("core$reg_cold"));
+    graph.setAttr(regCold, "width", std::int64_t{8});
+    graph.setAttr(regCold, "isSigned", false);
+
+    const auto hotAdd = graph.createTemporaryOperation(grh::op::add);
+    graph.addOperand(hotAdd, hotIn);
+    graph.addOperand(hotAdd, hotIn);
+    const auto hotAddVal = graph.createTemporaryValue(byte);
+    graph.addResult(hotAdd, hotAddVal);
+
+    const auto coldAdd = graph.createTemporaryOperation(grh::op::add);
+    graph.addOperand(coldAdd, coldIn);
+    graph.addOperand(coldAdd, coldIn);
+    const auto coldAddVal = graph.createTemporaryValue(byte);
+    graph.addResult(coldAdd, coldAddVal);
+
+    const auto wrHot = graph.createTemporaryOperation(sim::op::registerWritePort);
+    graph.addOperand(wrHot, posPulse);
+    graph.addOperand(wrHot, clk);
+    graph.addOperand(wrHot, hotAddVal);
+    graph.setAttr(wrHot, "regSymbol", std::string("core$reg_hot"));
+
+    const auto wrCold = graph.createTemporaryOperation(sim::op::registerWritePort);
+    graph.addOperand(wrCold, posPulse);
+    graph.addOperand(wrCold, clk);
+    graph.addOperand(wrCold, coldAddVal);
+    graph.setAttr(wrCold, "regSymbol", std::string("core$reg_cold"));
+
+    const auto tmpDir = std::filesystem::temp_directory_path() / "grhsim_test_src02";
+    std::filesystem::create_directories(tmpDir);
+    const auto tracePath = tmpDir / "sample.grhsrc";
+    {
+        std::ofstream out(tracePath, std::ios::binary | std::ios::trunc);
+        require(out.good(), "Cannot create GrhSrc02 trace");
+        const auto wU32 = [&](std::uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+        const auto wU64 = [&](std::uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
+        out.write("GrhSrc02", 8);
+        // nFields=2, nInputs=3, nBlocks=1, flags=0, margPhases=64, reserved=0
+        wU32(2); wU32(3); wU32(1); wU32(0); wU32(64); wU32(0);
+        // Input table (named, including >8th input port "hot_in_late" and "cold_in_late")
+        const std::array<std::pair<std::string_view, std::uint32_t>, 3> ins{{
+            {"clock", 1u}, {"hot_in_late", 8u}, {"cold_in_late", 8u}
+        }};
+        for (const auto& [name, w] : ins) {
+            wU32(static_cast<std::uint32_t>(name.size()));
+            wU32(w);
+            out.write(name.data(), static_cast<std::streamsize>(name.size()));
+        }
+        // State table
+        const std::array<std::string_view, 2> sts{"core$reg_hot", "core$reg_cold"};
+        for (const auto name : sts) {
+            wU32(static_cast<std::uint32_t>(name.size()));
+            wU32(8u); wU32(1u); wU32(1u); wU32(0u);
+            out.write(name.data(), static_cast<std::streamsize>(name.size()));
+        }
+        // Marginals: margToggle, margNz
+        wU32(32); wU32(0);
+        wU32(64); wU32(0);
+        // Block 0: 64 phases
+        wU64(0); wU64(64); wU64(0);
+        wU32(0); // nzCnt = 0
+        for (std::uint32_t k = 0; k < 64; ++k) {
+            wU64(k);
+            // piCnt = 2 (clock + hot_in_late)
+            wU32(2);
+            wU32(0); wU64(k & 1u);
+            wU32(1); wU64((k / 2u) & 0xffu);
+            // delta on reg_hot on odd phases
+            if (k & 1u) {
+                wU32(1);
+                wU32(0); wU32(0); wU32(1);
+                const std::uint8_t byteVal = static_cast<std::uint8_t>((k * 3u) & 0xffu);
+                out.write(reinterpret_cast<const char*>(&byteVal), 1);
+            } else {
+                wU32(0);
+            }
+        }
+        require(out.good(), "Failed writing GrhSrc02 trace");
+    }
+
+    // Verify pass CLI accepts -source=bool-diff -state-trace=PATH[:WEIGHT]
+    std::string err;
+    const std::string traceArg1 = "-state-trace=" + tracePath.string() + ":0.7";
+    const std::string traceArg2 = "-state-trace=" + tracePath.string() + ":0.3";
+    const std::array<std::string_view, 7> args{
+        "-top=src02_top", "-source=bool-diff", traceArg1, traceArg2,
+        "-sketch-phases=64", "-cold-floor=0.02", "-guide-use=placement-only"
+    };
+    auto pass = makeGuideModelPass(args, err);
+    require(pass != nullptr && err.empty(), "makeGuideModelPass rejected valid bool-diff args: " + err);
+    core::PassManager pm;
+    pm.addPass(std::move(pass));
+    core::PassDiagnostics diags;
+    const auto res = pm.run(design, diags);
+    require(res.success, "grhsim-guide -source=bool-diff failed to run");
+
+    // Verify invalid argument rejection
+    {
+        std::string badErr;
+        const std::array<std::string_view, 1> noTrace{"-source=bool-diff"};
+        require(makeGuideModelPass(noTrace, badErr) == nullptr, "bool-diff without trace must fail");
+        const std::array<std::string_view, 2> badFloor{"-source=bool-diff", "-cold-floor=1.5"};
+        require(makeGuideModelPass(badFloor, badErr) == nullptr, "out-of-range cold-floor must fail");
+    }
+
+    // Verify direct Model::buildBoolDiff accuracy on >8th input port
+    BoolDiffOptions opts;
+    opts.traces.push_back({tracePath, 1.0});
+    opts.sketchPhases = 64;
+    opts.coldFloor = 0.02;
+    const Model model = GuideModelFixture::buildBoolDiff(graph, opts);
+    require(model.sampleCount() == 64, "GrhSrc02 must report 64 samples");
+    require(model.toggleProb(hotIn) > 0.25, "GrhSrc02 must bind named >8th input port hot_in_late");
+    require(model.toggleProb(coldIn) == 0.0, "GrhSrc02 cold_in_late must stay 0");
+    require(model.stateToggleRatePerCycle(regHot) > 0.2, "GrhSrc02 reg_hot must show active toggle rate");
+    require(model.stateToggleRatePerCycle(regCold) == 0.0, "GrhSrc02 reg_cold must show 0 toggle rate");
+
+    // Verify malformed magic / oversized header throws cleanly
+    const auto badPath = tmpDir / "bad.grhsrc";
+    {
+        std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+        out.write("BadMagic", 8);
+    }
+    bool threw = false;
+    try {
+        BoolDiffOptions badOpts;
+        badOpts.traces.push_back({badPath, 1.0});
+        (void)GuideModelFixture::buildBoolDiff(graph, badOpts);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "Malformed GrhSrc magic must throw runtime_error");
+    std::filesystem::remove_all(tmpDir);
+}
+
 } // namespace
 
 int main()
@@ -3151,6 +3318,7 @@ int main()
         testPhase6RisingCarryAndMultiWriterGuard();
         testPhase7HierRepCutModelApis();
         testPhase8CalibrationAndJointCover();
+        testGrhSrc02AndBoolDiffPass();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

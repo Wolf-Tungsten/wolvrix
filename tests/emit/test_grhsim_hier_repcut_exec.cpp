@@ -795,6 +795,7 @@ struct EmitConfig {
     std::string hierFlag = "-state-cut";
     bool strictHier = true;
     std::vector<std::string> extraGenArgs;
+    std::string stateTracePath;
 };
 
 void emitDesign(
@@ -841,6 +842,14 @@ void emitDesign(
         run(std::string("grhsim-simplify-") + step);
     run("grhsim-partition-decode");
     run("grhsim-simplify-verify");
+
+    if (!cfg.stateTracePath.empty()) {
+        const auto stArg = "-state-trace=" + cfg.stateTracePath;
+        const auto ttArg = "-target-threads=" + std::to_string(threads);
+        const auto ccArg = "-ccd-count=" + std::to_string(cacheGroups);
+        run("grhsim-guide", {"-source=bool-diff", stArg, "-sketch-phases=64", "-cold-floor=0.02",
+                             "-guide-use=placement-only", ttArg, ccArg});
+    }
 
     const auto countArg = "-sim-threads=" + std::to_string(threads);
     const auto groupArg = "-cache-groups=" + std::to_string(cacheGroups);
@@ -1720,6 +1729,187 @@ int main() {
     std::cerr << "[PASS] Wave15RuntimeSuite (StreamingShadowDrain + B2LightLeader + CompactDelta2 + CCDWorkDonate tagged/auto + 3x Fault/Rollback, TSan 0-race)\n";
 }
 
+void runStateTraceAndWarmStartSuite(const fs::path& root, const EmitConfig& cfg) {
+    const fs::path dir = root / "state_trace_warmstart";
+    fs::create_directories(dir);
+    const fs::path svPath = dir / "top.sv";
+    writeFile(svPath, R"SV(
+module top(
+    input  logic        clk,
+    input  logic        reset,
+    input  logic [31:0] din,
+    output logic [31:0] out_a,
+    output logic [31:0] out_b
+);
+    logic [31:0] bank_a [0:15];
+    logic [31:0] bank_b [0:15];
+    for (genvar i = 0; i < 16; i++) begin : ga
+        always @(posedge clk) begin
+            if (reset) bank_a[i] <= 32'h1000 + i;
+            else bank_a[i] <= (bank_a[i] ^ din) + bank_a[(i + 5) % 16] + bank_b[i] + i;
+        end
+    end
+    for (genvar i = 0; i < 16; i++) begin : gb
+        always @(posedge clk) begin
+            if (reset) bank_b[i] <= 32'h2000 + i;
+            else bank_b[i] <= (bank_b[i] + din) ^ bank_b[(i + 3) % 16] ^ bank_a[i] ^ (i * 7);
+        end
+    end
+    assign out_a = bank_a[0] ^ bank_a[5] ^ bank_a[11] ^ bank_a[15];
+    assign out_b = bank_b[0] ^ bank_b[4] ^ bank_b[10] ^ bank_b[15];
+endmodule
+)SV");
+
+    const fs::path driverCpp = dir / "driver.cpp";
+    writeFile(driverCpp, R"CPP(
+#include "grhsim_top.hpp"
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+int main(int argc, char** argv) {
+    GrhSIM_top::RuntimeOptions opts;
+    for (int i = 1; i < argc; ++i)
+        opts.plusargs.emplace_back(argv[i]);
+    auto dut = std::make_unique<GrhSIM_top>(opts);
+    dut->init();
+    dut->reset = 1;
+    dut->din = 0;
+    dut->clk = 0; dut->eval();
+    dut->clk = 1; dut->eval();
+    dut->reset = 0;
+    for (unsigned c = 0; c < 96; ++c) {
+        dut->din = (c + 1u) * 0x01010101u;
+        dut->clk = 0; dut->eval();
+        dut->clk = 1; dut->eval();
+    }
+    std::printf("out_a=%08x out_b=%08x\n", dut->out_a, dut->out_b);
+    return 0;
+}
+)CPP");
+
+    const auto compileDriver = [&](const fs::path& modelDir, const fs::path& binPath, bool useTsan) {
+        const auto& tc = detectTsanToolchain(root);
+        std::string sources;
+        for (const auto& entry : fs::directory_iterator(modelDir)) {
+            if (entry.path().extension() == ".cpp")
+                sources += " \"" + entry.path().string() + "\"";
+        }
+        const std::string cmd = "\"" + tc.cxx + "\" -std=c++20 " + tc.baseFlags +
+                                (useTsan ? (" " + tc.tsanFlags) : "") +
+                                " -DWOLVRIX_GRHSIM_WAVEFORM=0 -I\"" + modelDir.string() +
+                                "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + driverCpp.string() + "\"" +
+                                sources + " \"" WOLVRIX_MT_FST_LIBRARY "\" -lz -pthread -o \"" +
+                                binPath.string() + "\"";
+        require(std::system(cmd.c_str()) == 0, "Failed compiling state-trace/warmstart driver: " + binPath.string());
+    };
+
+    const auto runAndCapture = [&](const fs::path& binPath, const std::string& args) -> std::string {
+        const fs::path outTxt = binPath.string() + ".stdout.txt";
+        const std::string cmd = "TSAN_OPTIONS=halt_on_error=1 \"" + binPath.string() + "\" " + args +
+                                " > \"" + outTxt.string() + "\"";
+        require(std::system(cmd.c_str()) == 0, "Driver execution failed: " + cmd);
+        std::ifstream fin(outTxt);
+        std::string s((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+        return s;
+    };
+
+    // 1. Emit 1T model with built-in StateTraceWriter (-gen-emit-state-trace=1) and capture GrhSrc02 via plusargs.
+    const fs::path dir1t = dir / "m1t";
+    EmitConfig traceCfg = cfg;
+    traceCfg.hierFlag.clear();
+    traceCfg.strictHier = false;
+    traceCfg.extraGenArgs = {"-gen-emit-state-trace=1"};
+    emitDesign(svPath, dir1t, 1, 1, traceCfg, false);
+    const fs::path bin1t = dir / "sim_1t";
+    compileDriver(dir1t, bin1t, false);
+    const fs::path traceFile = dir / "captured.grhsrc";
+    const std::string golden = runAndCapture(
+        bin1t,
+        "+grhsim-state-trace=" + traceFile.string() +
+            " +grhsim-state-trace-start=2 +grhsim-state-trace-blocks=2"
+            " +grhsim-state-trace-length=32 +grhsim-state-trace-stride=32"
+            " +grhsim-state-trace-marginals=64");
+    require(fs::exists(traceFile) && fs::file_size(traceFile) > 64, "Captured GrhSrc02 file missing or empty");
+    {
+        std::ifstream tf(traceFile, std::ios::binary);
+        char magic[8]{};
+        tf.read(magic, 8);
+        require(std::string_view(magic, 8) == "GrhSrc02", "Captured trace magic must be GrhSrc02");
+    }
+
+    // 2. Pass-1 4T (2x2) guided by captured GrhSrc02 + exporting island-assign.tsv & warmstart-dag.json.
+    const fs::path dirP1 = dir / "m4t_p1";
+    const fs::path assignPath = dir / "island-assign.tsv";
+    const fs::path dagPath = dir / "warmstart-dag.json";
+    EmitConfig p1Cfg = cfg;
+    p1Cfg.stateTracePath = traceFile.string();
+    p1Cfg.extraGenArgs = {
+        "-gen-save-island-assign=" + assignPath.string(),
+        "-gen-emit-warmstart-dag=" + dagPath.string(),
+    };
+    emitDesign(svPath, dirP1, 4, 2, p1Cfg, true);
+    require(fs::exists(assignPath) && fs::file_size(assignPath) > 20, "island-assign.tsv not exported");
+    require(fs::exists(dagPath) && fs::file_size(dagPath) > 40, "warmstart-dag.json not exported");
+
+    const fs::path binP1 = dir / "sim_4t_p1";
+    compileDriver(dirP1, binP1, true);
+    const fs::path taskCalPath = dir / "task_cal.json";
+    const std::string outP1 = runAndCapture(
+        binP1,
+        "+grhsim-task-cal=" + taskCalPath.string() + " +grhsim-task-cal-warmup=2 +grhsim-task-cal-stride=1");
+    require(outP1 == golden, "Pass-1 guided 4T output mismatch vs 1T golden: " + outP1 + " vs " + golden);
+    require(fs::exists(taskCalPath) && fs::file_size(taskCalPath) > 40, "task_cal.json not written");
+    {
+        std::ifstream cf(taskCalPath);
+        std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        require(text.find("\"schema\":\"grhsim-task-cal-v1\"") != std::string::npos,
+                "task_cal.json missing schema");
+        require(text.find("\"islands\":[") != std::string::npos,
+                "task_cal.json missing island p1_max summary");
+    }
+
+    // 3. Build a #GrhWarmStartProfile01 TSV using real state symbols from island-assign.tsv
+    //    and intentionally skewed island p1_max so refineWarmStart() exercises boundary migration.
+    const fs::path profilePath = dir / "warmstart-profile.tsv";
+    {
+        std::ifstream af(assignPath);
+        std::ofstream pf(profilePath, std::ios::trunc);
+        pf << "#GrhWarmStartProfile01\n#islands 2\n#workloads 2 0.6 0.4\n";
+        pf << "I\t0\t12000.0\t11000.0\t22000.0\t20000.0\n";
+        pf << "I\t1\t6000.0\t5500.0\t11000.0\t10000.0\n";
+        std::string line;
+        while (std::getline(af, line)) {
+            if (line.empty() || line[0] == '#' || line[0] == '@') continue;
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            const std::string sym = line.substr(0, tab);
+            const std::string isl = line.substr(tab + 1);
+            const double tk = (isl == "0") ? 800.0 : 300.0;
+            pf << "S\t" << sym << "\t" << tk << "\t" << (tk * 0.9) << "\n";
+        }
+    }
+
+    // 4. Pass-2 4T (2x2) with --warmstart-islands + --warmstart-profile + GrhSrc02 bool-diff,
+    //    compiled and verified under TSan for 0-race + bit-exact output parity!
+    const fs::path dirP2 = dir / "m4t_p2";
+    EmitConfig p2Cfg = cfg;
+    p2Cfg.stateTracePath = traceFile.string();
+    p2Cfg.extraGenArgs = {
+        "-gen-warmstart-islands=" + assignPath.string(),
+        "-gen-warmstart-profile=" + profilePath.string(),
+        "-gen-warmstart-max-moves=256",
+        "-gen-warmstart-target-ratio-pct=105",
+    };
+    emitDesign(svPath, dirP2, 4, 2, p2Cfg, true);
+    const fs::path binP2 = dir / "sim_4t_p2";
+    compileDriver(dirP2, binP2, true);
+    const std::string outP2 = runAndCapture(binP2, "");
+    require(outP2 == golden, "Pass-2 warm-start 4T output mismatch vs 1T golden: " + outP2 + " vs " + golden);
+    std::cerr << "[PASS] StateTraceAndWarmStartSuite (GrhSrc02 capture -> bool-diff -> warmstart-dag/task-cal -> refineWarmStart 4T TSan 0-race + bit-exact)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1750,6 +1940,7 @@ int main(int argc, char** argv) {
         runP8NonCanonWidthsSuite(root, cfg, testGeom);
         runSenderMask256UnitTest(root);
         if (cfg.strictHier) runWave15RuntimeSuite(root, cfg);
+        if (cfg.strictHier) runStateTraceAndWarmStartSuite(root, cfg);
         if (cfg.strictHier) {
             // Independent arithmetic chains feed one writer. The self-read
             // requires both data and WAR dependencies to survive the split.

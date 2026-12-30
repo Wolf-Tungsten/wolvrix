@@ -17,7 +17,9 @@
 #include <bit>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -4278,6 +4280,111 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 : "nullptr";
             const std::uint32_t modeCode =
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
+            if (const char* dagPath = core::generationOption("emit-warmstart-dag");
+                dagPath && dagPath[0] != '\0' && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty()))) {
+                std::ofstream df(dagPath, std::ios::trunc);
+                if (!df)
+                    throw std::runtime_error(std::string("Failed to open -gen-emit-warmstart-dag: ") + dagPath);
+                const auto writeJsonStr = [&](std::string_view s) {
+                    df << '"';
+                    for (unsigned char ch : s) {
+                        if (ch == '"' || ch == '\\') { df << '\\' << static_cast<char>(ch); }
+                        else if (ch == '\n') { df << "\\n"; }
+                        else if (ch == '\r') { df << "\\r"; }
+                        else if (ch == '\t') { df << "\\t"; }
+                        else if (ch < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                            df << buf;
+                        } else {
+                            df << static_cast<char>(ch);
+                        }
+                    }
+                    df << '"';
+                };
+                df << "{\n  \"schema\": \"grhsim-warmstart-dag-v1\",\n"
+                   << "  \"mode\": " << modeCode << ",\n"
+                   << "  \"islands\": " << islandCount << ",\n"
+                   << "  \"lanes_per_island\": " << lanesPerIsland << ",\n"
+                   << "  \"tasks\": [\n";
+                bool firstTask = true;
+                for (std::uint32_t c = 0; c < islandCount; ++c) {
+                    const auto begin = cut.islandTaskBegin[c];
+                    const auto end = cut.islandTaskEnd[c];
+                    for (std::uint32_t id = begin; id < end; ++id) {
+                        if (!keep[id]) continue;
+                        const auto& task = tasks[id];
+                        std::map<std::string, std::uint64_t> writtenWeight;
+                        std::set<std::string> readStates;
+                        for (std::size_t slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
+                            const auto nodeId = schedule.compute[slot];
+                            const auto& members = schedule.nodes[nodeId].members;
+                            const std::uint64_t nodeOps = std::max<std::size_t>(1, members.size());
+                            std::vector<std::string> nodeWriters;
+                            for (const auto op : members) {
+                                const auto kind = graph.opKind(op);
+                                if (partition::isWrite(kind)) {
+                                    const auto decl = partition::stateDeclaration(graph, op);
+                                    if (!decl) continue;
+                                    const auto sym = graph.symbolText(graph.operationSymbol(decl));
+                                    if (!sym.empty()) nodeWriters.emplace_back(sym);
+                                } else if (partition::isRead(kind)) {
+                                    const auto decl = partition::stateDeclaration(graph, op);
+                                    if (!decl) continue;
+                                    const auto sym = graph.symbolText(graph.operationSymbol(decl));
+                                    if (!sym.empty()) readStates.emplace(sym);
+                                }
+                            }
+                            if (!nodeWriters.empty()) {
+                                const std::uint64_t perWriter =
+                                    std::max<std::uint64_t>(1, nodeOps / nodeWriters.size());
+                                for (const auto& sym : nodeWriters) writtenWeight[sym] += perWriter;
+                            }
+                        }
+                        if (!firstTask) df << ",\n";
+                        firstTask = false;
+                        df << "    {\"island\": " << c << ", \"task\": " << localIndex[id] << ", \"preds\": [";
+                        bool firstPred = true;
+                        for (auto p : pred[id]) {
+                            if (p < begin || p >= end || localIndex[p] == UINT32_MAX) continue;
+                            if (!firstPred) df << ", ";
+                            firstPred = false;
+                            df << localIndex[p];
+                        }
+                        df << "], \"written_states\": [";
+                        bool firstW = true;
+                        for (const auto& [sym, w] : writtenWeight) {
+                            (void)w;
+                            if (!firstW) df << ", ";
+                            firstW = false;
+                            writeJsonStr(sym);
+                        }
+                        df << "], \"written_weights\": [";
+                        firstW = true;
+                        for (const auto& [sym, w] : writtenWeight) {
+                            (void)sym;
+                            if (!firstW) df << ", ";
+                            firstW = false;
+                            df << w;
+                        }
+                        df << "]";
+                        if (writtenWeight.empty() && !readStates.empty()) {
+                            df << ", \"read_states\": [";
+                            bool firstR = true;
+                            for (const auto& sym : readStates) {
+                                if (!firstR) df << ", ";
+                                firstR = false;
+                                writeJsonStr(sym);
+                            }
+                            df << "]";
+                        }
+                        df << "}";
+                    }
+                }
+                df << "\n  ]\n}\n";
+                if (!df)
+                    throw std::runtime_error(std::string("Failed writing -gen-emit-warmstart-dag: ") + dagPath);
+            }
             const auto balance = skeleton_detail::resolvePullClBalanceMode();
             const bool crossCcdPullSpill = balance == skeleton_detail::PullClBalanceMode::Cap ||
                                            balance == skeleton_detail::PullClBalanceMode::Global;
@@ -6507,7 +6614,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
     }
     const auto& primary = shape.primaryClock;
-    model.deferNegedge = primary && primary->defer;
+    model.deferNegedge = primary && primary->defer && !model.stateTrace;
     if (model.deferNegedge) {
         model.privateMembers.emplace_back("bool deferred_negedge_ = false;");
         init.emplace_back("deferred_negedge_ = false;");
@@ -6551,8 +6658,17 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     const bool skipIdleResample = shape.activity.eventTwoLayer && !shape.activity.observableEventPulses &&
         !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState &&
         shape.allNbaEventGated;
+    if (model.stateTrace) {
+        model.privateMembers.push_back("grh_state_trace::Writer grh_state_trace_;");
+    }
     Code eval;
     if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
+    if (model.stateTrace) {
+        if (model.simThreads > 1)
+            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_before_eval(); }");
+        else
+            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] grh_state_trace_before_eval();");
+    }
     eval.emplace_back("runtime_.beginEval();");
     if (shape.activity.perfCounters) eval.emplace_back("++perf_.evalCount;");
     if (primary) {
@@ -6656,6 +6772,13 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     }
     if (shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.push_back("        observeDynamicCounts();");
+    if (model.stateTrace) {
+        if (model.simThreads > 1)
+            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_after_eval(); }");
+        else
+            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] grh_state_trace_after_eval();");
+        eval.push_back("        if (grh_state_trace_.active()) [[unlikely]] grh_state_trace_.finishEval();");
+    }
     eval.emplace_back("        runtime_.endEval();");
     if (!shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.emplace_back("        observeDynamicCounts();");
@@ -7586,6 +7709,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
             if (member.starts_with("std::array<")) member.insert(0, "alignas(64) ");
     model.sampleState = shape.sampling.has_value();
     model.backdoor = std::move(shape.backdoor);
+    model.stateTrace = std::move(shape.stateTrace);
     if (model.backdoor) {
         const auto& states = model.backdoor->states;
         for (std::size_t i = 0; i < states.size(); ++i) {

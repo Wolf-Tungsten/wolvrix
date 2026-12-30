@@ -92,14 +92,55 @@ struct WaveformOptions {
     const char* (*portName)(const char*) = nullptr;
 };
 
+struct StateTraceOptions {
+    std::string path;
+    std::uint64_t startEval = 0;
+    std::uint32_t blocks = 16;
+    std::uint32_t blockLength = 64;
+    std::uint32_t blockStride = 2000;
+    std::uint32_t marginalPhases = 4096;
+    std::uint32_t maxArraySnapshotBytes = 4096;
+};
+
 struct RuntimeOptions {
     bool hugePages = true;
     ScheduleOptions schedule;
     SampleOptions sample;
     CountOptions counts;
+    StateTraceOptions stateTrace;
     std::string instancePath;
     std::vector<std::string> plusargs;
 };
+
+inline ScheduleOptions applySchedulePlusargs(ScheduleOptions opts, const std::vector<std::string>& plusargs)
+{
+    for (const auto& raw : plusargs) {
+        std::string_view sv = raw;
+        if (!sv.empty() && sv.front() == '+') sv.remove_prefix(1);
+        auto parseU32 = [](std::string_view s, std::uint32_t& out) -> bool {
+            if (s.empty()) return false;
+            std::uint64_t v = 0;
+            for (char ch : s) {
+                if (ch < '0' || ch > '9') return false;
+                v = v * 10ULL + static_cast<std::uint64_t>(ch - '0');
+                if (v > UINT32_MAX) return false;
+            }
+            out = static_cast<std::uint32_t>(v);
+            return true;
+        };
+        std::uint32_t v = 0;
+        if (sv.starts_with("grhsim-task-cal=")) {
+            opts.taskPath = std::string(sv.substr(16));
+        } else if (sv.starts_with("grhsim-task-cal-warmup=") && parseU32(sv.substr(23), v)) {
+            opts.taskWarmup = v;
+        } else if (sv.starts_with("grhsim-task-cal-stride=") && parseU32(sv.substr(23), v) && v > 0) {
+            opts.taskStride = v;
+        } else if (sv.starts_with("grhsim-task-cal-window=") && parseU32(sv.substr(23), v)) {
+            opts.taskWindow = v;
+        }
+    }
+    return opts;
+}
 
 }
 #endif
@@ -2389,6 +2430,8 @@ private:
     std::uint64_t dumpLastEval_ = 0;
     std::uint64_t dumpSchedFingerprint_ = 0;
     std::vector<TaskDumpRecord> dumpRecords_;
+    std::array<std::uint64_t, logicalIslands> dumpIslandP1MaxSum_{};
+    std::uint64_t dumpIslandSamples_ = 0;
 
     bool dumpFrontierEnabled_ = false;
     unsigned frontierDetail_ = 0;
@@ -4930,7 +4973,9 @@ void writeTaskCalibrationJson(const std::string& basePath, const char* planKind,
                               unsigned logicalIslands, unsigned islandLanes,
                               std::uint32_t oooWindow, bool frozen, std::uint64_t invocations,
                               std::uint32_t sampledWindows, std::uint64_t schedFingerprint,
-                              const std::vector<Record>& records)
+                              const std::vector<Record>& records,
+                              std::span<const std::uint64_t> islandP1MaxSum = {},
+                              std::uint64_t islandSamples = 0)
 {
     if (basePath.empty() || records.empty()) return;
     const std::string outPath = (mode == 0U) ? basePath : (basePath + ".mode" + std::to_string(mode));
@@ -4941,11 +4986,23 @@ void writeTaskCalibrationJson(const std::string& basePath, const char* planKind,
         "\"sim_threads\":%u,\"phys_groups\":%u,\"phys_cores\":%u,"
         "\"logical_islands\":%u,\"island_lanes\":%u,\"ooo_window\":%u,"
         "\"frozen\":%s,\"invocations\":%llu,\"sampled_windows\":%u,"
-        "\"schedule_fingerprint\":\"0x%016llx\",\"tasks\":[\n",
+        "\"schedule_fingerprint\":\"0x%016llx\"",
         planKind, mode, simThreads, physGroups, physCores, logicalIslands, islandLanes,
         oooWindow, frozen ? "true" : "false",
         static_cast<unsigned long long>(invocations), sampledWindows,
         static_cast<unsigned long long>(schedFingerprint));
+    if (!islandP1MaxSum.empty() && islandSamples > 0) {
+        std::fprintf(f, ",\"islands\":[\n");
+        for (std::size_t c = 0; c < islandP1MaxSum.size(); ++c) {
+            const double meanP1 = static_cast<double>(islandP1MaxSum[c]) / static_cast<double>(islandSamples);
+            std::fprintf(f, "  {\"island\":%zu,\"samples\":%llu,\"p1_max_ticks\":%llu,\"mean_p1_max\":%.3f}%s\n",
+                         c, static_cast<unsigned long long>(islandSamples),
+                         static_cast<unsigned long long>(islandP1MaxSum[c]), meanP1,
+                         (c + 1 < islandP1MaxSum.size()) ? "," : "");
+        }
+        std::fprintf(f, "]");
+    }
+    std::fprintf(f, ",\"tasks\":[\n");
     for (std::size_t i = 0; i < records.size(); ++i) {
         const auto& r = records[i];
         std::fprintf(f,
@@ -5076,7 +5133,9 @@ HierStateCutPlan::~HierStateCutPlan()
         writeTaskCalibrationJson(
             dumpTasksPath_, "hier", dumpMode_, threads, physGroups, physCores,
             logicalIslands, islandLanes, oooWindow_, frozen_, dumpInvocations_,
-            dumpWindow_, dumpSchedFingerprint_, dumpRecords_);
+            dumpWindow_, dumpSchedFingerprint_, dumpRecords_,
+            std::span<const std::uint64_t>(dumpIslandP1MaxSum_.data(), dumpIslandP1MaxSum_.size()),
+            dumpIslandSamples_);
     }
     if (!profileEnabled_ || !profSampled_) return;
     const double scale = static_cast<double>(profCalls_) / static_cast<double>(profSampled_);
@@ -7294,8 +7353,6 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
         frontierSamples_.size() < dumpFrontierMax_) {
         sampleFrontier = ((dumpFrontierInvocations_++ % dumpFrontierStride_) == 0ULL);
     }
-    const bool sampleProf = (profileEnabled_ && ((profCalls_++ % 127ULL) == 0ULL)) || sampleFrontier;
-    if (sampleProf && profileEnabled_) ++profSampled_;
     bool doDump = false;
     if (dumpTasksEnabled_) {
         ++dumpInvocations_;
@@ -7305,6 +7362,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
             doDump = ((dumpWindowInvocations_++ % dumpStride_) == 0ULL);
         }
     }
+    const bool sampleProf = (profileEnabled_ && ((profCalls_++ % 127ULL) == 0ULL)) || sampleFrontier || doDump;
+    if (sampleProf && profileEnabled_) ++profSampled_;
     b1FirstErr_ = UINT32_MAX;
     b2FirstErr_ = UINT32_MAX;
     b1LocalAborted_ = false;
@@ -7370,7 +7429,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
             (sampleProf ? ThreadPool::kCmdHierProfile : 0U) |
             (doDump ? ThreadPool::kCmdHierDump : 0U) |
             (doWarmupB2 ? ThreadPool::kCmdHierWarmup : 0U);
-        again = pool.runHierFast(flags, asyncP3Mode_);
+        const std::uint8_t runAsyncMode = (sampleProf || doDump) ? 0U : asyncP3Mode_;
+        again = pool.runHierFast(flags, runAsyncMode);
         lastPoolSeq_ = pool.currentEpoch();
     } else {
         pool.quiesceHierFast();
@@ -7416,6 +7476,18 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
             if (lp.curT5 > f5) f5 = lp.curT5;
         }
         if (allDone && r1 >= f5) {
+            if (doDump) {
+                for (unsigned isl = 0; isl < logicalIslands; ++isl) {
+                    std::uint64_t islMax = 0;
+                    for (unsigned il = 0; il < islandLanes; ++il) {
+                        const auto& lp = prof_[isl * islandLanes + il];
+                        const std::uint64_t p1 = (lp.curT1 >= lp.curT0) ? (lp.curT1 - lp.curT0) : 0ULL;
+                        if (p1 > islMax) islMax = p1;
+                    }
+                    dumpIslandP1MaxSum_[isl] += islMax;
+                }
+                ++dumpIslandSamples_;
+            }
             if (profileEnabled_) {
                 if (f1 < f0) f1 = f0;
                 if (f2 < f1) f2 = f1;

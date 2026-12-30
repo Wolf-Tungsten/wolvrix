@@ -2869,11 +2869,18 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     Storage stateStorage(statePrefix);
     std::vector<std::vector<OperationId>> zeroedInitializers;
     std::size_t statePoolCount = 0;
+    const bool emitStateTrace = core::generationFlag("emit-state-trace", false);
     if (backdoor) {
         if (schedule.states.size() > UINT32_MAX)
             throw std::invalid_argument("GRHSIM backdoor state IDs exceed 32 bits");
         auto& plan = shape.backdoor.emplace();
         plan.graph = graph.symbol();
+        plan.states.reserve(schedule.states.size());
+    }
+    if (emitStateTrace) {
+        if (schedule.states.size() > UINT32_MAX)
+            throw std::invalid_argument("GRHSIM state-trace state IDs exceed 32 bits");
+        auto& plan = shape.stateTrace.emplace();
         plan.states.reserve(schedule.states.size());
     }
     std::vector<std::pair<std::size_t, std::size_t>> cells(schedule.states.size());
@@ -2890,8 +2897,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         cells[i] = stateStorage.allocate(storageTypeName, !type.shape.empty() && !smallLeafArray(type));
     }
     const auto logical = graph.metadata("grhsim.bitplane.order");
-    if (logical && (shape.waveform || backdoor || sampleState))
-        throw std::invalid_argument("Disable bitplanes with waveform, backdoor or state sampling");
+    if (logical && (shape.waveform || backdoor || sampleState || emitStateTrace))
+        throw std::invalid_argument("Disable bitplanes with waveform, backdoor, state-trace or state sampling");
     struct View { std::size_t index; unsigned plane; };
     std::unordered_map<std::string, View> views;
     const auto record = [&](const std::string& name, View view) {
@@ -2906,6 +2913,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         const auto [pool, cell] = cells[i];
         if (shape.backdoor)
             shape.backdoor->states.push_back({statePath(graph, declaration), declaration, type, pool, cell});
+        if (shape.stateTrace && type.kind == ValueType::Logic)
+            shape.stateTrace->states.push_back({graph.operationDisplayName(declaration), type, pool, cell});
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
@@ -2942,6 +2951,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         shape.backdoor->poolCount = statePoolCount;
         std::ranges::sort(shape.backdoor->states, {}, [](const auto& state) {
             return std::tie(state.path, state.declaration.index, state.declaration.generation);
+        });
+    }
+    if (shape.stateTrace) {
+        shape.stateTrace->poolCount = statePoolCount;
+        std::ranges::sort(shape.stateTrace->states, {}, [](const auto& state) {
+            return std::tie(state.symbol, state.pool, state.slot);
         });
     }
     if (const auto* path = core::generationOption("bindings")) {
@@ -3016,6 +3031,18 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     std::vector<std::string> inputMembers;
     inputMembers.reserve(inputs.size());
     for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports, true));
+    if (shape.stateTrace) {
+        for (std::size_t idx = 0; idx < inputs.size(); ++idx) {
+            const auto type = graph.valueLogicalType(inputs[idx].value);
+            if (type.kind != ValueType::Logic || !type.shape.empty() || type.width <= 0)
+                continue;
+            shape.stateTrace->inputs.push_back({
+                inputs[idx].name,
+                inputMembers[idx],
+                static_cast<std::uint32_t>(type.width),
+            });
+        }
+    }
 
     OutputPublications publications;
     std::size_t dirtyOutputs = 0;

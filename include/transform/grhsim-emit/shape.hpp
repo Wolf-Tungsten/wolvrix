@@ -376,6 +376,24 @@ struct SamplingShape {
     std::vector<Statement> finalStates;
 };
 
+struct StateTracePlan {
+    struct Input {
+        std::string name;
+        std::string member;
+        std::uint32_t width = 0;
+    };
+    struct State {
+        std::string symbol;
+        core::LogicalType type;
+        std::size_t pool = 0;
+        std::size_t slot = 0;
+    };
+
+    std::vector<Input> inputs;
+    std::vector<State> states;
+    std::size_t poolCount = 0;
+};
+
 struct BackdoorPlan {
     static constexpr std::size_t statesPerShard = 16384;
     struct State {
@@ -540,6 +558,7 @@ struct Shape {
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     std::optional<SamplingShape> sampling;
     std::optional<BackdoorPlan> backdoor;
+    std::optional<StateTracePlan> stateTrace;
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool deferredOutputs = false;

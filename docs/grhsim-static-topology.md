@@ -1,17 +1,15 @@
 # GRHSIM 单次生成与 CCD 识别
 
-## 单次生成边界
+## 单次生成边界与可选画像引导
 
-生成时只使用当前设计、静态代价和目标布局。默认不加载指导数据；
+默认生成时只使用当前设计、静态代价和目标布局，不加载任何外部指导数据；
 `grhsim-guide -source=predefined` 只从当前图构造合成活动记录。
-不对历史画像做版本判断：同版本与跨版本输入均关闭。原有模型读取函数
-只供测试夹具使用，生产 pass 不提供加载入口。
 
 - 生成期只使用内置分图算法，不探测、编译或链接外部划分库。
   分层 State-Cut 外层分岛、多组宏任务与岛内线程分配均使用内置多级 KM1 超图划分（`native-km1`）。
-- 不再接收采样签名、加权状态轨迹、分区执行频率、RDTSC、场景权重或
-  硬件校准文件。旧 pass 参数报错，旧 Warm-Start、岛内场景和校准
-  环境变量不再读取。分岛结果可导出用于检查，但不会被读回。
+- 默认路径不读取外部轨迹、环境变量或历史分图结果。所有可选画像引导必须通过显式 CLI / pass 参数开启，不读取 `std::getenv` 环境变量：
+  - **可选状态轨迹引导（`GrhSrc01` / `GrhSrc02`）**：通过 `grhsim-guide -source=bool-diff -state-trace=PATH[:WEIGHT]`（外层 CLI `--state-trace`）显式提供，按 RTL 规范符号名匹配状态与输入端口，与线程数和拓扑解耦，未命中符号安全回退静态先验。可通过 `-gen-emit-state-trace=1`（外层 CLI `--emit-state-trace`）由内建轻量采集器生成通用 `GrhSrc02` 轨迹。
+  - **可选分层 Warm-Start 引导**：通过 `-gen-warmstart-islands=PATH`（`#GrhIslandAssign01`）与 `-gen-warmstart-profile=PATH`（`#GrhWarmStartProfile01`）显式加载岛归属锚点与实测岛/状态开销，由有界边界微调器在复制率、导出数与远端带宽护栏内优化热点岛均衡。
 - 运行时采样、诊断输出和同一进程内的调度调整不要求二次生成，仍可用。
   显式启用静态分层划分不需要历史数据。
 

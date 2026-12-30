@@ -63,6 +63,7 @@
   | 内部波形重建 | 独立观察器按依赖顺序执行重建块。每次打开文件后的首帧全量重建。后续采样仅在块的全部外部操作数和读取的持久状态逐字节相同时复用结果。动态索引需比较整个源数组及外部索引依赖。端口刷新、拆分状态拷贝、依赖无法完整比较或比较成本过高的块继续执行。缓存仅属于观察器，不改变模型调度与覆盖率采样。 |
   | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | `-backdoor=1` | 生成 `BackdoorStatus` 和按 `uint32_t state_id` 访问的六个方法。读写 `logic` 用 `uint64_t` 字数组的 span，读写 `real` 用 `double`，`string` 读入调用方字符串，写入时复制 `string_view`。仅在 `eval()` 正常返回后开放，进入下一次 `init()` 或 `eval()` 时关闭。 |
+  | `-gen-emit-state-trace=1` | 生成 `<stem>_state_trace.hpp` 与内建 `grh_state_trace::Writer`，禁用下降沿延后以逐相精确采样，并在 `eval()` 首尾按需捕获 `GrhSrc02` 轨迹（通过 `RuntimeOptions::stateTrace` 或 `+grhsim-state-trace=PATH` 及相关 plusargs 触发，析构时自动落盘）。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |
 - **参数** 在生成模型时分别传入 pass 参数 `-gen-waveform=1`、`-gen-snapshot=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。

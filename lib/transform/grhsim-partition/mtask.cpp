@@ -4963,14 +4963,55 @@ void planMTasksIsland(
             }
             origSnap.nodeToLocal.emplace(islandNodes[i], i);
         }
-        origSnap.scenProb = {1.0};
-        origSnap.scenWl = {0u};
-        origSnap.origDur.resize(K);
+        const std::size_t rawK = (hasGuide && model->scenarioCount() >= 2) ? model->scenarioCount() : 0;
+        const std::size_t nScen = rawK > 0 ? std::min<std::size_t>(rawK, 48) : 1;
+        origSnap.nScen = nScen;
+        origSnap.scenProb.assign(nScen, 1.0 / double(nScen));
+        origSnap.scenWl.assign(nScen, 0u);
+        origSnap.origDur.resize(K * nScen);
         origSnap.origDurMean.resize(K);
-        for (uint32_t i = 0; i < K; ++i) {
-            const double w = double(std::max<uint64_t>(1, hasGuide ? origSnap.liveCost[i] : origSnap.cost[i]));
-            origSnap.origDur[i] = static_cast<float>(w);
-            origSnap.origDurMean[i] = w;
+        if (rawK > 0) {
+            std::vector<std::size_t> scenIdx(nScen, 0);
+            for (std::size_t r = 0; r < nScen; ++r) scenIdx[r] = (r * rawK) / nScen;
+            const auto wlNames = model->scenarioWorkloads();
+            const auto wlWts = model->scenarioWorkloadWeights();
+            std::unordered_map<std::string, uint8_t> wlMap;
+            double pSum = 0.0;
+            for (std::size_t r = 0; r < nScen; ++r) {
+                const std::size_t k = scenIdx[r];
+                if (k < wlNames.size()) {
+                    auto [it, ins] = wlMap.emplace(
+                        wlNames[k], static_cast<uint8_t>(std::min<std::size_t>(wlMap.size(), 2u)));
+                    origSnap.scenWl[r] = it->second;
+                }
+                const double pw = (k < wlWts.size() && std::isfinite(wlWts[k]) && wlWts[k] > 0.0) ? wlWts[k] : 1.0;
+                origSnap.scenProb[r] = pw;
+                pSum += pw;
+            }
+            if (pSum > 1e-12) {
+                for (double& pr : origSnap.scenProb) pr /= pSum;
+            } else {
+                std::ranges::fill(origSnap.scenProb, 1.0 / double(nScen));
+            }
+            std::vector<uint64_t> tmpScen(rawK);
+            for (uint32_t i = 0; i < K; ++i) {
+                const uint64_t statC = origSnap.cost[i];
+                const uint64_t maxSane = std::max<uint64_t>(statC * 8, 65536);
+                model->nodeScenarioWeights(statC, schedule.nodes[islandNodes[i]].members, tmpScen);
+                double meanW = 0.0;
+                for (std::size_t r = 0; r < nScen; ++r) {
+                    const double w = double(std::clamp<uint64_t>(tmpScen[scenIdx[r]], 1, maxSane));
+                    origSnap.origDur[static_cast<std::size_t>(i) * nScen + r] = static_cast<float>(w);
+                    meanW += origSnap.scenProb[r] * w;
+                }
+                origSnap.origDurMean[i] = std::max(1.0, meanW);
+            }
+        } else {
+            for (uint32_t i = 0; i < K; ++i) {
+                const double w = double(std::max<uint64_t>(1, hasGuide ? origSnap.liveCost[i] : origSnap.cost[i]));
+                origSnap.origDur[i] = static_cast<float>(w);
+                origSnap.origDurMean[i] = w;
+            }
         }
     }
     // 4. Intra-island B-way core placement (native KM1 hypergraph partitioner on large islands, prefix on tiny islands).

@@ -7,6 +7,7 @@
 #include "packed_logic_text.hpp"
 #include "runtime_text.hpp"
 #include "snapshot_runtime_text.hpp"
+#include "state_trace_runtime_text.hpp"
 #include "waveform_runtime_text.hpp"
 #include "window_runtime_text.hpp"
 #include "core/detail/firrtl_provenance.hpp"
@@ -20,6 +21,7 @@
 #include <array>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -516,6 +518,7 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
     if (model.activityDrivenOutputs) out << "#include <bit>\n";
     if (model.dynamicCounts) out << "#include <string>\n";
     if (model.sampleState) out << "#include \"" << model.fileStem << "_sampling.hpp\"\n";
+    if (model.stateTrace) out << "#include \"" << model.fileStem << "_state_trace.hpp\"\n";
     out << '\n';
 
     for (const auto& declaration : model.declarations)
@@ -546,6 +549,10 @@ void renderInternal(std::ostream& out, const Skeleton& model, std::string_view h
         << ((model.deferNegedge || model.simThreads > 1) ? " " : "") << "}\n";
     if (model.snapshot)
         out << "    void snapshot(const std::function<void(void*, std::size_t)>& transfer, bool loading);\n";
+    if (model.stateTrace) {
+        out << "    void grh_state_trace_before_eval();\n"
+               "    void grh_state_trace_after_eval();\n";
+    }
     out << "    std::size_t grh_mapped_bytes_ = 0;\n";
     out << "};\n";
 }
@@ -744,8 +751,10 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << "& model, [[maybe_unused]] const RuntimeOptions& config) __attribute__((noinline)) {\n"
         << "        return ::new (storage) Impl{.model_ = model";
     if (model.simThreads > 1)
-        out << ", .mt_pool_ = grh_runtime::ThreadPool{" << model.simThreads << ", config.schedule}";
+        out << ", .mt_pool_ = grh_runtime::ThreadPool{" << model.simThreads
+            << ", grh_runtime::applySchedulePlusargs(config.schedule, config.plusargs)}";
     if (model.sampleState) out << ", .grh_sample_ = grh_sampling::Runtime{config.sample}";
+    if (model.stateTrace) out << ", .grh_state_trace_ = grh_state_trace::Writer{config}";
     if (model.dynamicCounts) out << ", .grh_counts_ = config.counts";
     out << "};\n"
         << "    };\n"
@@ -802,6 +811,9 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
         << prefix << '~' << model.className << "()\n{\n";
     if (model.simThreads > 1) {
         out << "    if (impl_) impl_->mt_pool_.quiesceHierFast();\n";
+    }
+    if (model.stateTrace) {
+        out << "    if (impl_) impl_->grh_state_trace_.flush();\n";
     }
     if (model.dynamicCounts) {
         out << R"cpp(    if (impl_) {
@@ -860,6 +872,69 @@ void renderApi(std::ostream& out, const Skeleton& model, std::string_view intern
     }
     if (model.snapshot) renderSnapshot(out, model);
     if (model.backdoor) renderBackdoor(out, model);
+    if (model.stateTrace) {
+        const auto& plan = *model.stateTrace;
+        out << "\nnamespace {\n"
+            << "constinit const grh_state_trace::InputDesc kGrhStateTraceInputs[] = {\n";
+        for (const auto& in : plan.inputs) {
+            out << "    {" << std::quoted(in.name) << ", " << in.width << "u},\n";
+        }
+        if (plan.inputs.empty())
+            out << "    {\"\", 0u},\n";
+        out << "};\n"
+            << "constinit const grh_state_trace::StateDesc kGrhStateTraceStates[] = {\n";
+        for (const auto& st : plan.states) {
+            const std::uint32_t leafW = static_cast<std::uint32_t>(std::max<std::int32_t>(1, st.type.leafWidth()));
+            const std::uint32_t leafCnt = st.type.shape.empty()
+                ? 1u
+                : static_cast<std::uint32_t>(std::max<std::int64_t>(1, st.type.width / leafW));
+            const std::uint32_t leafBytes = (std::min<std::uint32_t>(leafW, 2048u) + 7u) / 8u;
+            out << "    {" << std::quoted(st.symbol) << ", " << st.pool << "u, " << st.slot << "u, "
+                << leafW << "u, " << leafCnt << "u, " << leafBytes << "u, "
+                << (st.type.shape.empty() ? "0u" : "1u") << "},\n";
+        }
+        if (plan.states.empty())
+            out << "    {\"\", 0u, 0u, 0u, 0u, 0u, 0u},\n";
+        out << "};\n\n"
+            << "template<class Impl>\n"
+            << "std::uint64_t grhStateTraceReadInput(const Impl& impl, std::uint32_t idx)\n{\n"
+            << "    switch (idx) {\n";
+        for (std::size_t i = 0; i < plan.inputs.size(); ++i) {
+            out << "    case " << i << "u: return grh_state_trace::readInputLow64(impl."
+                << plan.inputs[i].member << ", " << plan.inputs[i].width << "u);\n";
+        }
+        out << "    default: return 0ULL;\n    }\n}\n\n"
+            << "template<class Impl, class Fn>\n"
+            << "void grhStateTraceVisitState(const Impl& impl, const grh_state_trace::StateDesc& st, Fn&& fn)\n{\n"
+            << "    switch (st.pool) {\n";
+        for (std::size_t pool = 0; pool < plan.poolCount; ++pool) {
+            out << "    case " << pool << "u: grh_state_trace::visitCell(impl.grh_state_" << pool
+                << "[st.slot], st.width, fn); return;\n";
+        }
+        out << "    default: return;\n    }\n}\n"
+            << "} // namespace\n\n"
+            << "void " << prefix << "Impl::grh_state_trace_before_eval()\n{\n"
+            << "    grh_state_trace_.beforeEval(\n"
+            << "        std::span<const grh_state_trace::InputDesc>(kGrhStateTraceInputs, "
+            << plan.inputs.size() << "u),\n"
+            << "        std::span<const grh_state_trace::StateDesc>(kGrhStateTraceStates, "
+            << plan.states.size() << "u),\n"
+            << "        [this](const grh_state_trace::StateDesc& st, auto&& fn) {\n"
+            << "            grhStateTraceVisitState(*this, st, fn);\n"
+            << "        });\n"
+            << "}\n\n"
+            << "void " << prefix << "Impl::grh_state_trace_after_eval()\n{\n"
+            << "    grh_state_trace_.afterEval(\n"
+            << "        std::span<const grh_state_trace::InputDesc>(kGrhStateTraceInputs, "
+            << plan.inputs.size() << "u),\n"
+            << "        std::span<const grh_state_trace::StateDesc>(kGrhStateTraceStates, "
+            << plan.states.size() << "u),\n"
+            << "        [this](std::uint32_t idx) { return grhStateTraceReadInput(*this, idx); },\n"
+            << "        [this](const grh_state_trace::StateDesc& st, auto&& fn) {\n"
+            << "            grhStateTraceVisitState(*this, st, fn);\n"
+            << "        });\n"
+            << "}\n";
+    }
 }
 
 void renderFunctions(std::ostream& out, const Skeleton& model, std::span<const ModelFunction> functions,
@@ -1110,6 +1185,8 @@ void renderManifest(std::ostream& out, const Skeleton& model, std::string_view a
         << "  \"provenance_dispatch\": \"provenance-dispatch.tsv\",\n";
     if (model.sampleState) out
         << "  \"sample_objects\": \"sample-objects.tsv\",\n";
+    if (model.stateTrace) out
+        << "  \"state_trace\": true,\n";
     if (model.backdoor) out
         << "  \"backdoor_index\": \"backdoor-index.tsv\",\n"
         << "  \"backdoor_schema\": \"grhsim-backdoor-v1\",\n"
@@ -1208,7 +1285,16 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
     const auto archive = "lib" + model.fileStem + ".a";
     std::vector<File> headers{{model.fileStem + ".hpp"}, {model.fileStem + "_runtime.hpp"},
                               {model.fileStem + "_internal.hpp"}, {model.fileStem + "_tables.hpp"}};
-    if (model.sampleState) headers.push_back({model.fileStem + "_sampling.hpp"});
+    std::size_t samplingHeaderIdx = std::string::npos;
+    if (model.sampleState) {
+        samplingHeaderIdx = headers.size();
+        headers.push_back({model.fileStem + "_sampling.hpp"});
+    }
+    std::size_t stateTraceHeaderIdx = std::string::npos;
+    if (model.stateTrace) {
+        stateTraceHeaderIdx = headers.size();
+        headers.push_back({model.fileStem + "_state_trace.hpp"});
+    }
     const auto& header = headers[0].path;
     const auto& runtime = headers[1].path;
     const auto& internal = headers[2].path;
@@ -1253,7 +1339,7 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
         writeFile(output, index, [&](auto& out) { indexHash = renderBackdoorIndex(out, *model.backdoor); }, false);
     }
     if (model.sampleState) {
-        writeFile(output, headers.back(), [&](auto& out) { out << runtimeOptions << windowRuntimeText; });
+        writeFile(output, headers[samplingHeaderIdx], [&](auto& out) { out << runtimeOptions << windowRuntimeText; });
         File objects{"sample-objects.tsv"};
         writeFile(output, objects, [&](auto& out) {
             out << "id\tclass\tbits\tleaf_bits\tkey\tname\treason\n";
@@ -1264,6 +1350,11 @@ void writeModel(const Skeleton& model, const std::filesystem::path& output, std:
                 writeField(out, object.name);
                 out << '\t' << object.reason << '\n';
             }
+        });
+    }
+    if (model.stateTrace) {
+        writeFile(output, headers[stateTraceHeaderIdx], [&](auto& out) {
+            out << "// Generated by grhsim-emit.\n#pragma once\n" << stateTraceRuntimeHeader;
         });
     }
 

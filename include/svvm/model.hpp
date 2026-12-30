@@ -47,6 +47,10 @@ using RandomizeInitialX = void (*)(void*);
 // or zero for unknown or inaccessible paths. Null data queries existence.
 using ModelHdl = unsigned (*)(void*, const char*, std::uint64_t* data, bool write);
 
+// Optional svvm_model_xmr_v1. The index is local to the checked partition
+// plan. Words use the Model port layout. Only retained state accepts deposits.
+using ModelXmr = bool (*)(void*, std::size_t index, std::uint64_t* data, std::size_t words, bool write);
+
 struct ModelDebug {
     void (*open)(void*, const char* path, int timescale);
     void (*dump)(void*, std::uint64_t time);

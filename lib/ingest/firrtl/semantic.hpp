@@ -255,7 +255,8 @@ public:
     struct CoverageSite {
         Range range;
         int guard;
-        std::string_view arm;
+        std::string arm;
+        bool condition = false;
     };
     std::vector<CoverageSite> coverageSites;
     std::map<std::string, std::set<uint64_t>> fsmCodes;

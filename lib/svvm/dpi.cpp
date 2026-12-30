@@ -19,6 +19,8 @@ void Runtime::loadLibrary(const char* path) {
         throw std::runtime_error("invalid or duplicate model in " + std::string(path));
     if (auto hdl = reinterpret_cast<ModelHdl>(dlsym(lib, "svvm_model_hdl_v1")))
         modelHdl.emplace(model->module, hdl);
+    if (auto xmr = reinterpret_cast<ModelXmr>(dlsym(lib, "svvm_model_xmr_v1")))
+        modelXmr.emplace(model->module, xmr);
     if (auto getDebug = reinterpret_cast<const ModelDebug* (*)()>(dlsym(lib, "svvm_model_debug_v1"))) {
         auto* debug = getDebug();
         if (!debug || bool(debug->open) != bool(debug->dump))

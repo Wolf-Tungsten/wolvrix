@@ -29,6 +29,7 @@ constexpr Definition definitions[] = {
     {"counts-stride", Kind::Unsigned, {}, 1},
     {"coverage", Kind::Text},
     {"coverage-modules", Kind::Text},
+    {"coverage-skip-module", Kind::Text},
     {"deep-trace", Kind::Boolean},
     {"direct-fast", Kind::Boolean},
     {"dynamic-nba-mask", Kind::Boolean},

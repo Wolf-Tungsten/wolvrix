@@ -596,6 +596,55 @@ std::string Semantics::expressionKey(ExprId id) const {
 void Semantics::statements(std::span<const StmtId> statements, int guard) {
     const auto coverage = summarizing_ ? std::string_view{} : moduleCoverage(body.interface.name);
     const bool branches = coverage.find("branch") != std::string_view::npos;
+    const bool conditions = coverage.find("condition") != std::string_view::npos;
+    auto predicate = [&](ExprId id) {
+        const auto fixed = staticIndex(id);
+        return fixed ? int(*fixed != 0) : guards.variable(expressionKey(id), id);
+    };
+    auto terms = [&](auto&& self, ExprId id, int path) -> void {
+        const auto& expr = body.arena.expressions[id];
+        if (expr.kind != ExprKind::Primitive || expr.operands.size() != 2) return;
+        if (expr.name == "eq" || expr.name == "neq" || expr.name == "lt" || expr.name == "leq" ||
+            expr.name == "gt" || expr.name == "geq") {
+            const auto test = predicate(id);
+            coverageSites.push_back({expr.range, guards.conjunction(path, test), "true", true});
+            coverageSites.push_back({expr.range, guards.conjunction(path, guards.negate(test)), "false", true});
+            return;
+        }
+        if (expr.name != "and" && expr.name != "or" && expr.name != "xor") return;
+        const auto op = expr.name == "and" ? ConditionOp::And :
+                        expr.name == "or" ? ConditionOp::Or : ConditionOp::Parity;
+        std::vector<ExprId> leaves;
+        auto collect = [&](auto&& visit, ExprId child) -> void {
+            if (op == ConditionOp::Parity && leaves.size() > maxParityInputs) return;
+            const auto& term = body.arena.expressions[child];
+            if (term.kind == ExprKind::Primitive && term.name == expr.name && term.operands.size() == 2) {
+                for (auto operand : term.operands) visit(visit, operand);
+            } else leaves.push_back(child);
+        };
+        collect(collect, id);
+        if (op == ConditionOp::Parity && leaves.size() > maxParityInputs)
+            leaves.assign(expr.operands.begin(), expr.operands.end());
+        std::string pattern;
+        for (auto child : leaves) {
+            const auto fixed = staticIndex(child);
+            if (fixed && (op == ConditionOp::And ? !*fixed : op == ConditionOp::Or && *fixed)) return;
+            pattern += fixed ? '-' : '0';
+        }
+        std::vector<int> inputs;
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            if (pattern[i] == '-') continue;
+            const auto child = leaves[i];
+            self(self, child, path);
+            inputs.push_back(predicate(child));
+        }
+        conditionPatterns(op, inputs, std::move(pattern),
+            [&](int a, int b) { return guards.conjunction(a, b); },
+            [&](int a) { return guards.negate(a); },
+            [&](const std::string& pattern, int hit) {
+                coverageSites.push_back({expr.range, guards.conjunction(path, hit), pattern, true});
+            });
+    };
     const bool machines = coverage.find("fsm") != std::string_view::npos;
     auto inspect = [&](auto&& self, ExprId id, int path) -> void {
         const auto& expr = body.arena.expressions[id];
@@ -610,7 +659,7 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
                     fsmCodes[it->second.name].insert(static_cast<uint64_t>(*code));
             }
         }
-        if (!branches || expr.kind != ExprKind::Mux || expr.operands.size() != 3) {
+        if ((!branches && !conditions) || expr.kind != ExprKind::Mux || expr.operands.size() != 3) {
             for (auto child : expr.operands) self(self, child, path);
             return;
         }
@@ -619,15 +668,22 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
         const auto cond = guards.variable(expressionKey(test), test);
         const auto yes = guards.conjunction(path, cond);
         const auto no = guards.conjunction(path, guards.negate(cond));
-        coverageSites.push_back({expr.range, yes, "then"});
-        coverageSites.push_back({expr.range, no, "else"});
+        if (conditions) {
+            coverageSites.push_back({expr.range, yes, "true", true});
+            coverageSites.push_back({expr.range, no, "false", true});
+            terms(terms, test, path);
+        }
+        if (branches) {
+            coverageSites.push_back({expr.range, yes, "then"});
+            coverageSites.push_back({expr.range, no, "else"});
+        }
         self(self, expr.operands[1], yes);
         self(self, expr.operands[2], no);
     };
     for (const auto id : statements) {
         const auto& statement = body.arena.statements[id];
         if (!activeStatements.contains(id)) continue;
-        if ((branches || machines) &&
+        if ((branches || conditions || machines) &&
             (statement.kind == StmtKind::Node || statement.kind == StmtKind::Connect || statement.kind == StmtKind::When))
             for (auto operand : statement.operands) inspect(inspect, operand, guard);
         if (coverage.find("line") != std::string_view::npos) {
@@ -754,7 +810,8 @@ void Semantics::statements(std::span<const StmtId> statements, int guard) {
             const auto fixed = staticIndex(statement.operands[0]);
             const int condition = fixed ? (*fixed != 0) : guards.variable(expressionKey(statement.operands[0]), statement.operands[0]);
             if (!summarizing_) whenPredicates.push_back({statement.operands[0], statement.range, condition});
-            if (coverage.find("branch") != std::string_view::npos) {
+            if (conditions) terms(terms, statement.operands[0], guard);
+            if (branches) {
                 coverageSites.push_back({statement.range, guards.conjunction(guard, condition), "true"});
                 coverageSites.push_back({statement.range, guards.conjunction(guard, guards.negate(condition)), "false"});
             }

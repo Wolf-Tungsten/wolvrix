@@ -282,6 +282,14 @@ void Runtime::startup() {
                             auto& bin = node.as<BinaryExpression>();
                             return self(self, bin.left()) && self(self, bin.right());
                         }
+                        if (node.kind == K::ElementSelect) {
+                            auto& sel = node.as<ElementSelectExpression>();
+                            return sel.value().type->isIntegral() && self(self, sel.value()) && self(self, sel.selector());
+                        }
+                        if (node.kind == K::RangeSelect) {
+                            auto& sel = node.as<RangeSelectExpression>();
+                            return self(self, sel.value()) && self(self, sel.left()) && self(self, sel.right());
+                        }
                         return node.kind == K::NamedValue || node.kind == K::HierarchicalValue ||
                                node.kind == K::IntegerLiteral || node.kind == K::UnbasedUnsizedIntegerLiteral;
                     };
@@ -331,6 +339,11 @@ void Runtime::startup() {
 void Runtime::snapshot() {
     if (!sampled) return;
     if (!sampled.unique()) sampled = std::make_shared<Frame>();
+    // At startup no RTL evaluation has completed. Backdoor access starts
+    // only after the first settle, so use the pre-time-zero default here.
+    for (const auto& [symbol, probe] : xmrs)
+        sampled->slots[symbol] = probe.model && probe.model->evaluations
+            ? accessXmr(*symbol, symbol->location) : initial(symbol->getType());
     for (auto& [symbol, value] : globals) {
         if (symbol->getParentScope()->asSymbol().kind == SymbolKind::InstanceBody && value.isInteger())
             sampled->slots[symbol] = value;

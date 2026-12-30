@@ -1,4 +1,6 @@
 #include "runtime.hpp"
+#include "slang/util/SmallVector.h"
+
 namespace wolvrix::svvm::runtime {
 static logic_t wildcardEqual(const SVInt& lhs, const SVInt& rhs) {
     // A known differing bit decides the result even if another bit is X.
@@ -87,6 +89,8 @@ V* Runtime::ref(const E& e, Env f, bool create) {
         case K::HierarchicalValue: {
             auto& v = e.as<ValueExpressionBase>();
             if (v.virtualInterface) return interfaceMember(*v.virtualInterface, v.symbol, f);
+            if (e.kind == K::HierarchicalValue && xmrs.contains(&v.symbol))
+                fail(e.sourceRange.start(), "DUT XMR cannot alias a TB variable: " + v.symbol.getHierarchicalPath());
             return &slot(v.symbol, f);
         }
         case K::Assignment:
@@ -179,7 +183,51 @@ static bool isUnpackedElement(const E& e) {
     return e.kind == K::ElementSelect && e.as<ElementSelectExpression>().value().type->isUnpackedArray();
 }
 
+V Runtime::accessXmr(const ValueSymbol& sym, SourceLocation loc, const V* write) {
+    auto& probe = xmrs.at(&sym);
+    auto* dut = probe.model;
+    if (!dut) fail(loc, "unbound DUT XMR " + sym.getHierarchicalPath());
+    const auto width = sym.getType().getBitWidth();
+    SmallVector<uint64_t, 4> words;
+    words.resize((width + 63) / 64);
+    if (write) {
+        auto bits = write->convertToInt(width, false, true);
+        if (bits.hasUnknown()) fail(loc, "X/Z deposit on two-state DUT XMR " + sym.getHierarchicalPath());
+        std::copy_n(bits.integer().getRawPtr(), words.size(), words.begin());
+    }
+    if (!modelXmr.at(probe.module)(dut->instance.get(), probe.index, words.data(), words.size(), write != nullptr))
+        fail(loc, std::string(write ? "DUT XMR is not writable: " : "cannot read DUT XMR: ") +
+                  sym.getHierarchicalPath());
+    if (write) {
+        dut->resample = true;
+        return {};
+    }
+    return SVInt(width, std::as_bytes(std::span(words)), sym.getType().isSigned());
+}
+
 void Runtime::store(const E& e, Env f, V v) {
+    if (!xmrs.empty()) {
+        const E* base = &e;
+        if (e.kind == K::ElementSelect) base = &e.as<ElementSelectExpression>().value();
+        if (e.kind == K::RangeSelect) base = &e.as<RangeSelectExpression>().value();
+        auto* target = base->as_if<HierarchicalValueExpression>();
+        if (target && xmrs.contains(&target->symbol)) {
+            auto loc = e.sourceRange.start();
+            if (base != &e) {
+                std::optional<ConstantRange> range;
+                if (e.kind == K::ElementSelect) {
+                    auto& s = e.as<ElementSelectExpression>();
+                    if (auto index = eval(s.selector(), f).integer().as<int32_t>()) range = packedElement(s, *index);
+                } else range = partRange(*this, e.as<RangeSelectExpression>(), f);
+                if (!range) return;
+                auto old = accessXmr(target->symbol, loc);
+                old.integer().set(range->left, range->right, v.integer());
+                v = std::move(old);
+            }
+            accessXmr(target->symbol, loc, &v);
+            return;
+        }
+    }
     if (e.kind == K::Concatenation && e.type->isIntegral() && v.isInteger()) {
         auto high = e.type->getBitWidth();
         for (auto* part : e.as<ConcatenationExpression>().operands()) {
@@ -260,8 +308,15 @@ V Runtime::eval(const E& e, Env f) {
             if (sym.name == "this" || sym.name == "super") return id(f->self);
             return *ref(e, f);
         }
-        case K::HierarchicalValue:
+        case K::HierarchicalValue: {
+            const auto& sym = e.as<HierarchicalValueExpression>().symbol;
+            if (sym.kind == SymbolKind::Parameter) return sym.as<ParameterSymbol>().getValue();
+            if (xmrs.contains(&sym)) {
+                if (auto it = f->slots.find(&sym); it != f->slots.end()) return it->second;
+                return accessXmr(sym, loc);
+            }
             return *ref(e, f);
+        }
         case K::MemberAccess: {
             auto& m = e.as<MemberAccessExpression>();
             if (m.member.kind == SymbolKind::Field && m.value().type->isIntegral()) {

@@ -1575,13 +1575,12 @@ void Lowerer::memories() {
 }
 void Lowerer::effects() {
     const LogicalType bit{core::ValueType::Logic, 1, false};
-    auto record = [&](Range range, ValueId hit, std::string_view arm, ValueId clock) {
+    auto record = [&](Range range, ValueId hit, std::string_view arm, ValueId clock, std::string kind) {
         const auto enabled = number(1, 1, range);
         const auto task = graph_.createOperation(::wolvrix::lib::dialect::grh::op::systemTask);
         nameCoverageSite(graph_, task);
         graph_.addOperand(task, enabled);
         graph_.addOperand(task, hit);
-        const std::string kind = arm == "-" ? "line" : "branch";
         graph_.setAttr(task, "name", "__grh_cov_" + kind + "\t" + std::string(sourceFile_) + ":" +
                        std::to_string(range.line) + ":" + std::to_string(range.column) + "\t" + std::string(arm));
         if (clock) {
@@ -1597,9 +1596,22 @@ void Lowerer::effects() {
     };
     for (const auto& site : semantics_.coverageSites) {
         SemanticScope scope(currentSemantic_, generatedSemantic("coverage@" + std::to_string(site.range.line)));
-        record(site.range, guard(site.guard, site.range), site.arm, {});
+        record(site.range, guard(site.guard, site.range), site.arm, {},
+               site.condition ? "condition" : site.arm == "-" ? "line" : "branch");
     }
     const auto coverage = moduleCoverage(semantics_.body.interface.name);
+    if (coverage.find("toggle") != std::string_view::npos) {
+        std::set<std::string> children;
+        for (const auto& child : semantics_.instances) children.insert(child.name);
+        for (const auto& [key, driver] : drivers_) {
+            if (!driver.value || children.contains(key.first) || semantics_.memories.contains(key.first) ||
+                semantics_.memoryPorts.contains(key.first) || !driver.leaf.shape.empty()) continue;
+            auto name = key.first;
+            for (const auto& field : key.second) name += "." + field;
+            SemanticScope scope(currentSemantic_, generatedSemantic("toggle@" + name));
+            record(driver.range, driver.value, name, {}, "toggle");
+        }
+    }
     for (const auto& effect : semantics_.effects) {
         const auto& statement = semantics_.body.arena.statements[effect.statement];
         SemanticScope scope(currentSemantic_, generatedSemantic(
@@ -1620,7 +1632,7 @@ void Lowerer::effects() {
         auto enable = expression(operands[verification ? 2 : 1]);
         enable = op(::wolvrix::lib::dialect::grh::op::bitAnd, bit, {enable, guard(effect.guard, statement.range)}, statement.range);
         if (coverage.find("line") != std::string_view::npos)
-            record(statement.range, enable, "-", clock);
+            record(statement.range, enable, "-", clock, "line");
         if (verification) {
             auto predicate = expression(operands[1]);
             if (statement.kind != StmtKind::Cover) predicate = op(::wolvrix::lib::dialect::grh::op::bitNot, bit, {predicate}, statement.range);

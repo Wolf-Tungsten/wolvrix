@@ -314,6 +314,11 @@ void Runtime::bindModel(const InstanceSymbol& instance) {
     auto& dut = bound.emplace_back();
     dut.api = &api;
     dut.path = instance.getHierarchicalPath();
+    for (auto& [symbol, probe] : xmrs) {
+        if (probe.module != name) continue;
+        if (!modelXmr.contains(name)) fail(symbol->location, "missing XMR adapter for " + name);
+        probe.model = &dut;
+    }
     if (auto debug = modelDebug.find(name); debug != modelDebug.end())
         dut.debug = debug->second;
     dut.eval4 = it->second.eval4;
@@ -492,6 +497,9 @@ bool Runtime::settleModels() {
             dut.values[offset] = raw;
         }
         if (defer || !changed) continue;
+        // A TB continuous assignment can depend on a hidden DUT signal
+        // even if none of the public outputs changed.
+        if (!continuous.empty() && !xmrs.empty()) published = true;
         dut.resample = false;
         if (dut.eval4)
             dut.eval4(dut.instance.get(), dut.values.data(), dut.masks.data());

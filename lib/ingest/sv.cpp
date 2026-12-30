@@ -54,6 +54,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <memory>
 #include <optional>
@@ -2672,6 +2673,133 @@ struct StmtLowererState {
         recordMessage(std::move(task), kInvalidPlanIndex, where);
     }
 
+    void conditionPair(ExprNodeId value, ExprNodeId parent, slang::SourceLocation loc)
+    {
+        probe("condition", loc, combineGuard(parent, value, loc), "true");
+        probe("condition", loc, combineGuard(parent, makeLogicNot(value, loc), loc), "false");
+    }
+
+    static bool booleanOperator(const ExprNode& node)
+    {
+        namespace op = ::wolvrix::lib::dialect::grh::op;
+        return node.kind == ExprNodeKind::Operation && node.operands.size() == 2 &&
+               (node.op == op::logicAnd || node.op == op::logicOr ||
+                (node.widthHint == 1 && (node.op == op::bitAnd || node.op == op::bitOr ||
+                                         node.op == op::bitXor || node.op == op::bitXnor)));
+    }
+
+    static std::optional<bool> conditionConstant(const slang::ast::Expression& term)
+    {
+        const auto* value = term.getConstant();
+        if (value && value->isInteger() && !value->hasUnknown()) return value->isTrue();
+        if (const auto* literal = term.as_if<slang::ast::IntegerLiteral>())
+        {
+            if (!literal->getValue().hasUnknown()) return literal->getValue().countOnes() != 0;
+        }
+        if (const auto* literal = term.as_if<slang::ast::UnbasedUnsizedIntegerLiteral>())
+        {
+            if (!literal->getValue().hasUnknown()) return literal->getValue().countOnes() != 0;
+        }
+        return std::nullopt;
+    }
+
+    // Only descend through matching source and lowered operators. A substituted
+    // local or synthesized guard must not introduce a second expression site.
+    bool conditionTerms(const slang::ast::Expression& expr, ExprNodeId value, ExprNodeId parent)
+    {
+        namespace op = ::wolvrix::lib::dialect::grh::op;
+        const auto& source = expr.unwrapImplicitConversions();
+        const auto& node = lowering.values.at(value);
+        const auto loc = source.sourceRange.start();
+        if (node.kind != ExprNodeKind::Operation) return false;
+        if ((node.op == op::logicNot || (node.op == op::bitNot && node.widthHint == 1)) &&
+            node.operands.size() == 1)
+        {
+            const auto* unary = source.as_if<slang::ast::UnaryExpression>();
+            const auto arg = node.operands.front();
+            if (!unary || !conditionTerms(unary->operand(), arg, parent)) return false;
+            conditionPair(arg, parent, loc);
+            return true;
+        }
+        const auto* binary = source.as_if<slang::ast::BinaryExpression>();
+        if (!binary || node.operands.size() != 2 || mapBinaryOp(binary->op) != node.op) return false;
+        if (slang::ast::OpInfo::isComparison(binary->op))
+        {
+            conditionPair(value, parent, loc);
+            return true;
+        }
+        if (!booleanOperator(node)) return false;
+
+        const auto kind = node.op;
+        const auto operation = kind == op::logicAnd || kind == op::bitAnd ? ConditionOp::And :
+                               kind == op::logicOr || kind == op::bitOr ? ConditionOp::Or : ConditionOp::Parity;
+        using Input = std::pair<const slang::ast::Expression*, ExprNodeId>;
+        std::vector<Input> leaves;
+        auto collect = [&](auto&& self, const slang::ast::Expression& term, ExprNodeId id) -> void {
+            const auto& child = term.unwrapImplicitConversions();
+            const auto* next = child.as_if<slang::ast::BinaryExpression>();
+            const auto& lowered = lowering.values[id];
+            if (operation == ConditionOp::Parity && leaves.size() > maxParityInputs) return;
+            if (next && mapBinaryOp(next->op) == kind && lowered.op == kind && booleanOperator(lowered))
+            {
+                self(self, next->left(), lowered.operands[0]);
+                self(self, next->right(), lowered.operands[1]);
+            }
+            else leaves.emplace_back(&child, id);
+        };
+        collect(collect, source, value);
+        if (operation == ConditionOp::Parity && leaves.size() > maxParityInputs)
+            leaves = {{&binary->left(), node.operands[0]}, {&binary->right(), node.operands[1]}};
+
+        std::string pattern;
+        for (const auto& leaf : leaves)
+        {
+            const auto fixed = conditionConstant(*leaf.first);
+            if (fixed && (operation == ConditionOp::And ? !*fixed : operation == ConditionOp::Or && *fixed))
+                return false;
+            pattern += fixed ? '-' : '0';
+        }
+        std::vector<ExprNodeId> inputs;
+        for (size_t i = 0; i < leaves.size(); ++i)
+        {
+            if (pattern[i] == '-') continue;
+            auto [term, id] = leaves[i];
+            conditionTerms(*term, id, parent);
+            if (lowering.values[id].widthHint > 1)
+                id = makeOperation(op::reduceOr, {id}, loc);
+            inputs.push_back(id);
+        }
+        conditionPatterns(operation, inputs, std::move(pattern),
+            [&](auto a, auto b) { return makeLogicAnd(a, b, loc); },
+            [&](auto a) { return makeLogicNot(a, loc); },
+            [&](const std::string& pattern, auto hit) {
+                probe("condition", loc, combineGuard(parent, hit, loc), pattern);
+            });
+        return true;
+    }
+
+    void assignedCondition(const slang::ast::Expression& expr, ExprNodeId value)
+    {
+        if (covers("condition") && value != kInvalidPlanIndex)
+            conditionTerms(expr, value, currentGuard(expr.sourceRange.start()));
+    }
+
+    void toggleSignals()
+    {
+        if (!covers("toggle")) return;
+        // Stable declaration order across elaborations, including generate copies.
+        std::map<PlanIndex, slang::SourceLocation> locations;
+        for (const auto& [symbol, id] : plan.signalBySlangSymbol)
+            locations.emplace(id.index, symbol->location);
+        for (const auto& signal : plan.signals)
+        {
+            if (signal.valueType != core::ValueType::Logic || !signal.unpackedDims.empty() ||
+                !locations.contains(signal.symbol.index)) continue;
+            const auto loc = locations.at(signal.symbol.index);
+            probe("toggle", loc, makeSymbolExpr(signal.symbol, loc), plan.symbolTable.text(signal.symbol));
+        }
+    }
+
     void addStateCode(PlanSymbolId symbol, uint32_t width, const slang::ConstantValue& constant)
     {
         if (!symbol.valid() || !width || width > 64 || !constant.isInteger() || constant.integer().hasUnknown())
@@ -3117,6 +3245,19 @@ struct StmtLowererState {
         expr.visit(visitor);
     }
 
+    static bool executableLine(const slang::ast::Statement& stmt)
+    {
+        // A loop variable is bound as a synthetic declaration before the for.
+        // Count the header once, and explicit null statements as actions.
+        if (const auto* decl = stmt.as_if<slang::ast::VariableDeclStatement>())
+        {
+            const auto* syntax = decl->symbol.getSyntax();
+            return decl->symbol.getInitializer() &&
+                   !(syntax && syntax->parent && syntax->parent->kind == slang::syntax::SyntaxKind::ForVariableDeclaration);
+        }
+        return !stmt.as_if<slang::ast::EmptyStatement>() || stmt.syntax;
+    }
+
     void visitStatement(const slang::ast::Statement& stmt)
     {
         if (const auto* list = stmt.as_if<slang::ast::StatementList>())
@@ -3183,7 +3324,7 @@ struct StmtLowererState {
             visitConcurrentAssertion(*assertion);
             return;
         }
-        if (covers("line") && !stmt.as_if<slang::ast::EmptyStatement>())
+        if (covers("line") && executableLine(stmt))
             probe("line", stmt.sourceRange.start(), currentGuard(stmt.sourceRange.start()));
         if (const auto* conditional = stmt.as_if<slang::ast::ConditionalStatement>())
         {
@@ -3819,7 +3960,7 @@ struct StmtLowererState {
         // Parameter checks in initial blocks often contain simulation-only
         // diagnostics. Do not lower the unreachable arm after specialization.
         if (eventContext.procKind == ProcKind::Initial && stmt.conditions.size() == 1 &&
-            !covers("branch"))
+            !covers("branch") && !covers("condition"))
         {
             slang::ast::EvalContext ctx(*plan.body);
             if (auto value = evalConstantBool(*stmt.conditions.front().expr, ctx))
@@ -3847,6 +3988,11 @@ struct StmtLowererState {
                     visitStatement(*stmt.ifFalse);
                 }
                 return;
+            }
+            if (covers("condition"))
+            {
+                const auto loc = cond.expr->sourceRange.start();
+                conditionTerms(*cond.expr, condId, combineGuard(currentGuard(loc), combinedCond, loc));
             }
             if (combinedCond == kInvalidPlanIndex)
             {
@@ -4153,7 +4299,7 @@ struct StmtLowererState {
         }
         const ControlDomain saved = domain;
         domain = ControlDomain::Combinational;
-        if (covers("line")) probe("line", net.location, kInvalidPlanIndex);
+        if (covers("line")) probe("continuous", net.location, kInvalidPlanIndex);
         if (isStructTyped(net.getType()))
         {
             handleStructRootInitializer(lookupPlanSignal(plan, net), net.getType(), *init,
@@ -4174,6 +4320,7 @@ struct StmtLowererState {
         }
         WidthContextScope widthScope(*this, targetWidth);
         ExprNodeId value = lowerExpression(*init);
+        assignedCondition(*init, value);
         if (targetWidth > 0)
         {
             const bool signExtend = net.getType().isSigned();
@@ -5130,6 +5277,7 @@ struct StmtLowererState {
                 initialDpiRead = initialCall;
                 value = lowerExpression(expr.right());
                 initialDpiRead = nullptr;
+                assignedCondition(expr.right(), value);
             }
         }
         if (value == kInvalidPlanIndex)
@@ -12383,18 +12531,28 @@ private:
             {
                 WidthContextScope widthScope(*this, 0);
                 const auto loc = expr.sourceRange.start();
-                if (covers("branch") && condId != kInvalidPlanIndex)
+                if ((covers("branch") || covers("condition")) && condId != kInvalidPlanIndex)
                 {
                     const auto path = currentGuard(loc);
                     const auto yes = combineGuard(path, condId, loc);
                     const auto no = combineGuard(path, makeLogicNot(condId, loc), loc);
-                    probe("branch", loc, yes, "then");
-                    probe("branch", loc, no, "else");
+                    if (covers("condition"))
+                    {
+                        conditionPair(condId, path, loc);
+                        conditionTerms(condExpr, condId, path);
+                    }
+                    if (covers("branch"))
+                    {
+                        probe("branch", loc, yes, "then");
+                        probe("branch", loc, no, "else");
+                    }
                     pushGuard(yes);
                     lhs = lowerExpression(cond->left());
+                    assignedCondition(cond->left(), lhs);
                     popGuard();
                     pushGuard(no);
                     rhs = lowerExpression(cond->right());
+                    assignedCondition(cond->right(), rhs);
                     popGuard();
                 }
                 else
@@ -13454,6 +13612,46 @@ private:
     }
 
 public:
+    // Folded startup code bypasses visitStatement. Trace its straight-line
+    // and conditional paths in an isolated script context. Never replay writes
+    // through the RTL lowerer or change the initialization chosen by slang.
+    void foldedInitialLines(const slang::ast::Statement& body, slang::ast::EvalContext& ctx)
+    {
+        using namespace slang::ast;
+        using Result = Statement::EvalResult;
+        std::vector<std::pair<slang::SourceLocation, bool>> points;
+        auto trace = [&](auto&& self, const Statement& stmt, bool active) -> bool {
+            if (const auto* block = stmt.as_if<BlockStatement>())
+                return self(self, block->body, active);
+            if (const auto* list = stmt.as_if<StatementList>())
+            {
+                for (const auto* item : list->list)
+                    if (!self(self, *item, active)) return false;
+                return true;
+            }
+            if (executableLine(stmt)) points.emplace_back(stmt.sourceRange.start(), active);
+            if (const auto* branch = stmt.as_if<ConditionalStatement>())
+            {
+                bool taken = active;
+                for (const auto& test : branch->conditions)
+                {
+                    if (!taken) break;
+                    if (test.pattern) return false;
+                    const auto value = test.expr->eval(ctx);
+                    if (value.bad()) return false;
+                    taken = value.isTrue();
+                }
+                return self(self, branch->ifTrue, taken) &&
+                       (!branch->ifFalse || self(self, *branch->ifFalse, active && !taken));
+            }
+            // More complex control flow stays opaque to this observer.
+            return !active || stmt.eval(ctx) == Result::Success;
+        };
+        if (!trace(trace, body, true)) return;
+        for (const auto& [loc, hit] : points)
+            probe("line", loc, addConstantLiteral(hit ? "1'b1" : "1'b0", loc));
+    }
+
     bool tryEvaluateInitialBlock(const slang::ast::ProceduralBlockSymbol& block)
     {
         if (eventContext.procKind != ProcKind::Initial)
@@ -13759,6 +13957,7 @@ public:
         ReadmemCollector readmemCollector(*this);
         block.getBody().visit(readmemCollector);
 
+        bool seededReset = false;
         auto inits = collectInits(*ctx);
         if (!inits)
         {
@@ -13767,6 +13966,7 @@ public:
             {
                 return false;
             }
+            seededReset = true;
             seedActiveHighReset(*resetCtx);
             inits = collectInits(*resetCtx);
             if (!inits)
@@ -13775,6 +13975,14 @@ public:
             }
         }
 
+        if (covers("line"))
+        {
+            if (auto traceCtx = initEvalContext())
+            {
+                if (seededReset) seedActiveHighReset(*traceCtx);
+                foldedInitialLines(block.getBody(), *traceCtx);
+            }
+        }
         auto& regInits = inits->first;
         auto& memInits = inits->second;
         if (!regInits.empty())
@@ -13854,7 +14062,7 @@ void lowerStmtContinuousAssign(const slang::ast::ContinuousAssignSymbol& assign,
     const ControlDomain saved = state.domain;
     state.domain = ControlDomain::Combinational;
     if (state.covers("line"))
-        state.probe("line", assign.getAssignment().sourceRange.start(), kInvalidPlanIndex);
+        state.probe("continuous", assign.getAssignment().sourceRange.start(), kInvalidPlanIndex);
     state.scanExpression(assign.getAssignment());
     state.domain = saved;
 }
@@ -15160,6 +15368,7 @@ void StmtLowererPass::lower(ModulePlan& plan, LoweringPlan& lowering)
     lowering.fsmStates.clear();
     StmtLowererState state(plan, context_.diagnostics, lowering,
                            context_.options.maxLoopIterations);
+    state.toggleSignals();
     for (const slang::ast::Symbol& member : plan.body->members())
     {
         lowerStmtMemberSymbol(member, state);

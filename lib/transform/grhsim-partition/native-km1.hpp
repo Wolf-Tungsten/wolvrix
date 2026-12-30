@@ -29,7 +29,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -207,11 +209,69 @@ inline CompactHg buildInitialHg(
     return hg;
 }
 
+template <typename Fn>
+inline void runParallelBounded(std::size_t nThreads, std::size_t count, Fn&& fn) {
+    const std::size_t workers = std::min<std::size_t>(std::max<std::size_t>(1, nThreads), count);
+    if (workers <= 1) {
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    std::mutex errMu;
+    std::exception_ptr firstErr;
+    auto runStripe = [&](std::size_t stripe) {
+        try {
+            for (std::size_t i = stripe; i < count; i += workers) fn(i);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(errMu);
+            if (!firstErr) firstErr = std::current_exception();
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(workers - 1);
+        for (std::size_t t = 1; t < workers; ++t) {
+            pool.emplace_back(runStripe, t);
+        }
+        runStripe(0);
+    }
+    if (firstErr) std::rethrow_exception(firstErr);
+}
+
+inline bool validateNativeKm1Inputs(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::size_t numBlocks,
+    double imbalance,
+    std::string& error) {
+    constexpr std::size_t kMaxDim = std::size_t{1} << 30;
+    constexpr std::size_t kMaxPins = static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max() / 2);
+    if (!std::isfinite(imbalance) ||
+        numBlocks > kMaxDim ||
+        numVertices > kMaxDim ||
+        edgeWeights.size() > kMaxDim ||
+        pins.size() > kMaxPins ||
+        vertexWeights.size() != numVertices ||
+        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
+        hyperedgeOffsets.front() != 0 ||
+        hyperedgeOffsets.back() != pins.size() ||
+        !std::is_sorted(hyperedgeOffsets.begin(), hyperedgeOffsets.end())) {
+        error = "Invalid hypergraph buffer dimensions";
+        return false;
+    }
+    return true;
+}
+
 inline std::uint64_t computeNominalMaxBlockW(std::uint64_t totalW, std::uint32_t k, double imbalance) noexcept {
-    const double eps = std::max(0.0, imbalance);
+    if (k == 0) return totalW;
+    const double eps = (std::isfinite(imbalance) && imbalance > 0.0) ? imbalance : 0.0;
     const std::uint64_t ceilAvg = (totalW + k - 1) / k;
-    const std::uint64_t cap = static_cast<std::uint64_t>(
-        std::floor((1.0 + eps) * static_cast<double>(totalW) / static_cast<double>(k) + 1e-9));
+    const double rawCap = (1.0 + eps) * static_cast<double>(totalW) / static_cast<double>(k) + 1e-9;
+    if (!std::isfinite(rawCap) || rawCap >= static_cast<double>(totalW))
+        return std::max<std::uint64_t>(ceilAvg, totalW);
+    const std::uint64_t cap = static_cast<std::uint64_t>(std::floor(rawCap));
     return std::max<std::uint64_t>(ceilAvg, cap);
 }
 
@@ -266,12 +326,12 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
     std::iota(vComm.begin(), vComm.end(), 0);
     if (nv < 256 || ne == 0) return vComm;
 
-    const std::uint32_t N = nv + ne;
+    const std::size_t N = static_cast<std::size_t>(nv) + static_cast<std::size_t>(ne);
     // Bipartite CSR: nodes [0..nv-1] are vertices, [nv..nv+ne-1] are hyperedges.
-    std::vector<std::uint32_t> adjOff(static_cast<std::size_t>(N) + 1, 0);
+    std::vector<std::size_t> adjOff(N + 1, 0);
     for (std::uint32_t v = 0; v < nv; ++v) adjOff[v + 1] = hg.vOff[v + 1] - hg.vOff[v];
-    for (std::uint32_t e = 0; e < ne; ++e) adjOff[nv + e + 1] = hg.eOff[e + 1] - hg.eOff[e];
-    for (std::uint32_t i = 0; i < N; ++i) adjOff[i + 1] += adjOff[i];
+    for (std::uint32_t e = 0; e < ne; ++e) adjOff[static_cast<std::size_t>(nv) + e + 1] = hg.eOff[e + 1] - hg.eOff[e];
+    for (std::size_t i = 0; i < N; ++i) adjOff[i + 1] += adjOff[i];
 
     const std::size_t totalAdj = adjOff[N];
     std::vector<std::uint32_t> adjNbr(totalAdj);
@@ -287,17 +347,17 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
         // Hybrid weight: ew / |e| gives every hyperedge total incident weight ew[e]
         const double pw = static_cast<double>(hg.ew[e]) / static_cast<double>(std::max<std::uint32_t>(1, sz));
         edgePinW[e] = pw;
-        std::uint32_t pos = adjOff[nv + e];
+        std::size_t pos = adjOff[static_cast<std::size_t>(nv) + e];
         for (std::uint32_t i = hg.eOff[e]; i < hg.eOff[e + 1]; ++i) {
             adjNbr[pos] = hg.ePins[i];
             adjW[pos] = pw;
             ++pos;
         }
-        nodeVol[nv + e] = pw * static_cast<double>(sz);
-        totalVol += nodeVol[nv + e];
+        nodeVol[static_cast<std::size_t>(nv) + e] = pw * static_cast<double>(sz);
+        totalVol += nodeVol[static_cast<std::size_t>(nv) + e];
     }
     for (std::uint32_t v = 0; v < nv; ++v) {
-        std::uint32_t pos = adjOff[v];
+        std::size_t pos = adjOff[v];
         double vol = 0.0;
         for (std::uint32_t ie = hg.vOff[v]; ie < hg.vOff[v + 1]; ++ie) {
             const std::uint32_t e = hg.vEdges[ie];
@@ -314,8 +374,8 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
 
     const std::uint64_t maxCommW = std::max<std::uint64_t>(1, maxBlockW * 2 / 3);
 
-    auto runLouvainLevel = [&](std::uint32_t curN,
-                               const std::vector<std::uint32_t>& off,
+    auto runLouvainLevel = [&](std::size_t curN,
+                               const std::vector<std::size_t>& off,
                                const std::vector<std::uint32_t>& nbr,
                                const std::vector<double>& w,
                                const std::vector<double>& vol,
@@ -350,7 +410,7 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
                     stamp = 1;
                 }
                 touched.clear();
-                for (std::uint32_t i = off[u]; i < off[u + 1]; ++i) {
+                for (std::size_t i = off[u]; i < off[u + 1]; ++i) {
                     const std::uint32_t v = nbr[i];
                     if (v == u) continue;
                     const std::uint32_t c = comm[v];
@@ -416,7 +476,7 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
         std::vector<std::vector<std::uint32_t>> members(nC1);
         for (std::uint32_t u = 0; u < N; ++u) members[comm0[u]].push_back(u);
 
-        std::vector<std::uint32_t> off1(static_cast<std::size_t>(nC1) + 1, 0);
+        std::vector<std::size_t> off1(static_cast<std::size_t>(nC1) + 1, 0);
         std::vector<std::uint32_t> nbr1;
         std::vector<double> w1;
         nbr1.reserve(totalAdj / 2 + 64);
@@ -433,7 +493,7 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
             }
             touched.clear();
             for (std::uint32_t u : members[c]) {
-                for (std::uint32_t i = adjOff[u]; i < adjOff[u + 1]; ++i) {
+                for (std::size_t i = adjOff[u]; i < adjOff[u + 1]; ++i) {
                     const std::uint32_t d = comm0[adjNbr[i]];
                     if (d == c) continue;
                     if (seen[d] != stamp) {
@@ -448,7 +508,7 @@ inline std::vector<std::uint32_t> detectBipartiteLouvainCommunities(const Compac
                 nbr1.push_back(d);
                 w1.push_back(accW[d]);
             }
-            off1[c + 1] = static_cast<std::uint32_t>(nbr1.size());
+            off1[c + 1] = nbr1.size();
         }
 
         const auto comm1 = runLouvainLevel(nC1, off1, nbr1, w1, vol1, vw1, totalVol, 3);
@@ -2099,19 +2159,7 @@ inline std::vector<std::uint32_t> partitionCoarsest(const CompactHg& hg,
     const std::size_t nThreads = std::min<std::size_t>(
         std::max<std::size_t>(1, solverThreads),
         hg.nv >= 48 ? kTotalStarts : 1);
-
-    if (nThreads <= 1) {
-        for (std::size_t i = 0; i < kTotalStarts; ++i) evalOne(i);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(nThreads);
-        for (std::size_t t = 0; t < nThreads; ++t) {
-            workers.emplace_back([&, t]() {
-                for (std::size_t i = t; i < kTotalStarts; i += nThreads) evalOne(i);
-            });
-        }
-        for (auto& th : workers) th.join();
-    }
+    runParallelBounded(nThreads, kTotalStarts, evalOne);
 
     // Deep-polish the top 4 candidates with full JET + PairwiseFM + k-way FM!
     std::vector<std::size_t> rank(kTotalStarts);
@@ -2138,14 +2186,7 @@ inline std::vector<std::uint32_t> partitionCoarsest(const CompactHg& hg,
         results[idx].feasible = ref.isBalanced();
         results[idx].part = std::move(ref.part);
     };
-    if (nThreads <= 1) {
-        for (std::size_t r = 0; r < topK; ++r) deepPolish(r);
-    } else {
-        std::vector<std::thread> workers;
-        workers.reserve(topK);
-        for (std::size_t r = 0; r < topK; ++r) workers.emplace_back(deepPolish, r);
-        for (auto& th : workers) th.join();
-    }
+    runParallelBounded(nThreads, topK, deepPolish);
 
     std::size_t bestIdx = rank[0];
     for (std::size_t r = 1; r < topK; ++r) {
@@ -2305,11 +2346,9 @@ inline std::optional<std::vector<std::uint32_t>> nativePartitionHypergraphKm1(
         return std::vector<std::uint32_t>{};
     if (numBlocks <= 1)
         return std::vector<std::uint32_t>(numVertices, 0);
-    if (vertexWeights.size() != numVertices ||
-        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
-        hyperedgeOffsets.front() != 0 ||
-        hyperedgeOffsets.back() != pins.size()) {
-        error = "Invalid hypergraph buffer dimensions";
+    if (!detail_native_km1::validateNativeKm1Inputs(
+            numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+            numBlocks, imbalance, error)) {
         return std::nullopt;
     }
     if (numVertices < numBlocks || edgeWeights.empty()) {
@@ -2320,13 +2359,57 @@ inline std::optional<std::vector<std::uint32_t>> nativePartitionHypergraphKm1(
         });
         std::vector<std::uint64_t> load(numBlocks, 0);
         std::vector<std::uint32_t> part(numVertices, 0);
+        std::uint64_t totalW = 0;
         for (std::size_t v : order) {
             std::size_t best = 0;
             for (std::size_t b = 1; b < numBlocks; ++b) {
                 if (load[b] < load[best]) best = b;
             }
+            const std::uint64_t w = static_cast<std::uint64_t>(std::max<std::int32_t>(1, vertexWeights[v]));
             part[v] = static_cast<std::uint32_t>(best);
-            load[best] += static_cast<std::uint64_t>(std::max<std::int32_t>(1, vertexWeights[v]));
+            load[best] += w;
+            totalW += w;
+        }
+        const auto kNoEdge = static_cast<std::uint32_t>(numBlocks);
+        const std::uint64_t capNoEdge = detail_native_km1::computeNominalMaxBlockW(totalW, kNoEdge, imbalance);
+        if (numVertices >= numBlocks && *std::max_element(load.begin(), load.end()) > capNoEdge) {
+            detail_native_km1::CompactHg emptyHg;
+            emptyHg.nv = static_cast<std::uint32_t>(numVertices);
+            emptyHg.totalW = totalW;
+            emptyHg.vw.resize(numVertices);
+            for (std::size_t v = 0; v < numVertices; ++v)
+                emptyHg.vw[v] = static_cast<std::uint64_t>(std::max<std::int32_t>(1, vertexWeights[v]));
+            emptyHg.eOff.assign(1, 0);
+            emptyHg.vOff.assign(numVertices + 1, 0);
+            detail_native_km1::SplitMix64 rng(static_cast<std::uint64_t>(seed) ^ 0x7a2f1c9b4e8d3065ULL);
+            detail_native_km1::KWayRefiner ref(emptyHg, kNoEdge, capNoEdge, std::move(part));
+            ref.repairBalance(rng);
+            for (int pass = 0; pass < 8 && !ref.isBalanced(); ++pass) {
+                bool swapped = false;
+                for (std::uint32_t a = 0; a < emptyHg.nv && !swapped; ++a) {
+                    const std::uint32_t ba = ref.part[a];
+                    if (ref.blockW[ba] <= capNoEdge) continue;
+                    for (std::uint32_t b = 0; b < emptyHg.nv; ++b) {
+                        const std::uint32_t bb = ref.part[b];
+                        if (bb == ba || ref.blockW[bb] >= ref.blockW[ba]) continue;
+                        const std::uint64_t wa = emptyHg.vw[a];
+                        const std::uint64_t wb = emptyHg.vw[b];
+                        if (wa <= wb) continue;
+                        const std::uint64_t na = ref.blockW[ba] - wa + wb;
+                        const std::uint64_t nb = ref.blockW[bb] - wb + wa;
+                        if (std::max(na, nb) < std::max(ref.blockW[ba], ref.blockW[bb])) {
+                            ref.part[a] = bb;
+                            ref.part[b] = ba;
+                            ref.blockW[ba] = na;
+                            ref.blockW[bb] = nb;
+                            swapped = true;
+                            break;
+                        }
+                    }
+                }
+                if (!swapped) break;
+            }
+            part = std::move(ref.part);
         }
         return part;
     }
@@ -2380,7 +2463,8 @@ inline std::optional<std::vector<std::uint32_t>> nativePartitionHypergraphKm1(
         std::array<std::vector<std::uint32_t>, kNumInitCycles> cParts;
         std::array<std::uint64_t, kNumInitCycles> cKm1s{UINT64_MAX, UINT64_MAX};
         std::array<std::uint64_t, kNumInitCycles> cMaxW{UINT64_MAX, UINT64_MAX};
-        const std::size_t innerThreads = std::max<std::size_t>(1, solverThreads / kNumInitCycles);
+        const std::size_t outerThreads = (solverThreads >= 2 && solveHg->nv >= 256) ? kNumInitCycles : 1;
+        const std::size_t innerThreads = std::max<std::size_t>(1, solverThreads / outerThreads);
         auto runInitCycle = [&](std::size_t ci) {
             const std::uint64_t s = baseSeed ^ (0x94d049bb133111ebULL * static_cast<std::uint64_t>(ci));
             cParts[ci] = runMultilevelCycle(*solveHg, k, maxBlockW, nullptr, s, innerThreads);
@@ -2389,14 +2473,7 @@ inline std::optional<std::vector<std::uint32_t>> nativePartitionHypergraphKm1(
             for (std::uint32_t v = 0; v < solveHg->nv; ++v) bw[cParts[ci][v]] += solveHg->vw[v];
             cMaxW[ci] = *std::max_element(bw.begin(), bw.end());
         };
-        if (solverThreads >= 2 && solveHg->nv >= 256) {
-            std::thread t1(runInitCycle, 1);
-            runInitCycle(0);
-            t1.join();
-        } else {
-            runInitCycle(0);
-            runInitCycle(1);
-        }
+        runParallelBounded(outerThreads, kNumInitCycles, runInitCycle);
         const bool feas0 = (cMaxW[0] <= maxBlockW);
         const bool feas1 = (cMaxW[1] <= maxBlockW);
         const std::size_t winC =
@@ -2405,18 +2482,34 @@ inline std::optional<std::vector<std::uint32_t>> nativePartitionHypergraphKm1(
             ? 1u : 0u;
         bestActPart = std::move(cParts[winC]);
         std::uint64_t bestKm1 = cKm1s[winC];
+        auto isActFeas = [&](const std::vector<std::uint32_t>& p) {
+            std::vector<std::uint64_t> bw(k, 0);
+            std::vector<std::uint32_t> bc(k, 0);
+            for (std::uint32_t v = 0; v < solveHg->nv; ++v) {
+                bw[p[v]] += solveHg->vw[v];
+                ++bc[p[v]];
+            }
+            for (std::uint32_t b = 0; b < k; ++b) {
+                if (bw[b] > maxBlockW && bc[b] > 1) return false;
+            }
+            return true;
+        };
+        bool bestActFeas = isActFeas(bestActPart);
 
-        // Up to 2 constrained V-cycles (strictly non-increasing KM1 cut!)
+        // Up to 2 constrained V-cycles (feasibility-first, strictly non-increasing KM1 cut!)
         for (int vc = 0; vc < 2; ++vc) {
             const std::uint64_t vcSeed = baseSeed ^ (0xd1b54a32d192ed03ULL * static_cast<std::uint64_t>(vc + 1));
             auto nextPart = runMultilevelCycle(*solveHg, k, maxBlockW, &bestActPart, vcSeed, solverThreads);
+            const bool nextFeas = isActFeas(nextPart);
             const std::uint64_t nextKm1 = evaluateKm1(*solveHg, nextPart, k);
-            if (nextKm1 < bestKm1) {
-                const std::uint64_t gain = bestKm1 - nextKm1;
+            if ((nextFeas && !bestActFeas) || (nextFeas == bestActFeas && nextKm1 < bestKm1)) {
+                const std::uint64_t gain = (bestKm1 > nextKm1) ? (bestKm1 - nextKm1) : 0;
+                const bool improvedFeas = (nextFeas && !bestActFeas);
                 bestActPart = std::move(nextPart);
                 bestKm1 = nextKm1;
-                if (bestKm1 > 0 && gain * 1000 < bestKm1) break;
-            } else {
+                bestActFeas = nextFeas;
+                if (!improvedFeas && bestKm1 > 0 && gain * 1000 < bestKm1) break;
+            } else if (bestActFeas) {
                 break;
             }
         }
@@ -2512,10 +2605,9 @@ inline std::optional<std::vector<std::uint32_t>> nativeImprovePartitionHypergrap
     if (numBlocks <= 1 || numVertices == 0)
         return std::vector<std::uint32_t>(initialPartition.begin(), initialPartition.end());
     if (initialPartition.size() != numVertices ||
-        vertexWeights.size() != numVertices ||
-        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
-        hyperedgeOffsets.front() != 0 ||
-        hyperedgeOffsets.back() != pins.size()) {
+        !detail_native_km1::validateNativeKm1Inputs(
+            numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+            numBlocks, imbalance, error)) {
         error = "Invalid warm-start hypergraph buffer dimensions";
         return std::nullopt;
     }

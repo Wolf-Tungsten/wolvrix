@@ -2955,7 +2955,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                                 [&](std::vector<emit::ModelStatement>& inner,
                                     const std::unordered_set<std::string>& liveOutside) {
                                     bool ic = false;
-                                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside)) ic = true;
+                                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside, bytePools)) ic = true;
                                     if (p9_detail::runVectorPublishPass(inner, stats, uid, false, bytePools)) ic = true;
                                     if (p11_detail::runWideVectorPublishPass(inner, stats, uid, /*isSharedHelper=*/false)) ic = true;
                                     if (p12_detail::runBulkFusePass(inner, stats, uid, false, bytePools)) ic = true;
@@ -2971,7 +2971,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
         }
         // Phase-15 Wave 15B Pre-P13 (`P15E-4` Tiled Wide-Byte Copy, `P15E-3b` Record Byte-DAG SLP,
         // `P15E-1` PLA/Multi-Slice Word Decode, `P15E-2a` Array Priority-Mux Proj, `P15E-2b` Scalar Prio Balance)
-        if (p15_detail::runP15PrePasses(fn.statements, stats, uid, /*allowDeclSweep=*/true)) touched = true;
+        if (p15_detail::runP15PrePasses(fn.statements, stats, uid, /*allowDeclSweep=*/true, nullptr, bytePools)) touched = true;
         // Phase-13 Wave 13 (`P13E-3a` Decode Multi-Mask Unpack, `P13E-2` CAM Mode A/B, `P13E-4a` Frame Dot-OR; default ON)
         if (p13_detail::runP13NodePasses(fn.statements, stats, uid)) touched = true;
         // Phase-9 Wave 9: Vectorized Contiguous Publish, Sparse Broadcast Guard-Skip, Wide Zero-Fill, Sparse Counter Banks!
@@ -2999,7 +2999,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                     const std::unordered_set<std::string>& liveOutside) {
                     bool ic = false;
                     if (runMaskedWritePass(inner, stats)) ic = true;
-                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside)) ic = true;
+                    if (p15_detail::runP15PrePasses(inner, stats, uid, /*allowDeclSweep=*/false, &liveOutside, bytePools)) ic = true;
                     if (p9_detail::runVectorPublishPass(inner, stats, uid, false, bytePools)) ic = true;
                     if (p11_detail::runWideVectorPublishPass(inner, stats, uid, /*isSharedHelper=*/false)) ic = true;
                     if (p12_detail::runBulkFusePass(inner, stats, uid, false, bytePools)) ic = true;

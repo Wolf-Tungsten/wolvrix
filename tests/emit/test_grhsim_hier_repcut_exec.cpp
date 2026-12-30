@@ -1672,6 +1672,35 @@ void runCase(bool tagged) {
                 assert(m.val[isl][6] == (m.val[isl][1] ^ m.val[isl][2]));
         }
     }
+    // Verify explicit oooWindow = 0 overrides autoOoo = true and frontier dump uses .modeN for non-zero mode.
+    if (!tagged) {
+        std::remove("w15_frontier_test.tsv");
+        std::remove("w15_frontier_test.tsv.mode1");
+        ScheduleOptions oooOpts{};
+        oooOpts.autoOoo = true;
+        oooOpts.oooWindow = 0U;
+        oooOpts.frontierPath = "w15_frontier_test.tsv";
+        oooOpts.frontierStride = 1U;
+        oooOpts.frontierMax = 4U;
+        ThreadPool oooPool(16, oooOpts);
+        Runtime oooRt("w15_ooo");
+        {
+            HierStateCutPlan oooPlan;
+            for (std::uint64_t ep = 1; ep <= 4; ++ep) {
+                m.epoch = ep;
+                (void)oooPlan.run(oooPool, oooRt, &m, ep, islands, /*freeze=*/true, nullptr,
+                    [](void* p, std::uint32_t t, SenderMask& mk) { std::uint16_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
+                    [](void* p, std::uint32_t t, SenderMask mk) { static_cast<W15Model*>(p)->pullDefer(t, mk, nullptr); },
+                    nullptr, [](void*, std::uint32_t) noexcept { return true; }, /*mode=*/1U);
+            }
+        }
+        std::FILE* fMode1 = std::fopen("w15_frontier_test.tsv.mode1", "r");
+        assert(fMode1 != nullptr);
+        std::fclose(fMode1);
+        std::FILE* fBase = std::fopen("w15_frontier_test.tsv", "r");
+        assert(fBase == nullptr);
+        std::remove("w15_frontier_test.tsv.mode1");
+    }
 }
 
 int main() {

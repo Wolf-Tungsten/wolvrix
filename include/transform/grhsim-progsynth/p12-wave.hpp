@@ -234,7 +234,8 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 if (rhs.starts_with("static_cast<std::uint8_t>(") && rhs.ends_with(")")) {
                     const auto inner = stripOuterParens(rhs.substr(26, rhs.size() - 27));
                     if (auto ref = parseAffineByteRef(inner)) {
-                        loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
+                        if (p9_detail::isByteRef(*ref, bytePools))
+                            loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
                     }
                 } else if (auto ref = parseAffineByteRef(rhs)) {
                     loadMap[std::string(lhs)] = LoadDef{i, std::move(*ref)};
@@ -252,13 +253,23 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
 
     auto parseOp = [&](std::string_view tok, std::size_t curStmt,
                        std::unordered_map<std::string, std::size_t>& blockUses) -> ByteOperand {
-        tok = unwrapStaticCast(tok);
+        tok = stripOuterParens(tok);
+        bool narrowedToU8 = false;
+        constexpr std::string_view kU8Cast = "static_cast<std::uint8_t>(";
+        if (tok.starts_with(kU8Cast) && tok.ends_with(')')) {
+            const auto inner = stripOuterParens(tok.substr(kU8Cast.size(), tok.size() - kU8Cast.size() - 1));
+            if (inner.starts_with("static_cast<")) return {};
+            narrowedToU8 = true;
+            tok = inner;
+        } else {
+            tok = unwrapStaticCast(tok);
+        }
         if (auto lit = parseUintLit(tok)) {
             if (*lit > 0xFFULL) return {};
-            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit)};
+            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit), false};
         }
         if (auto ref = parseAffineByteRef(tok)) {
-            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0};
+            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0, narrowedToU8};
         }
         if (isValidIdentSv(tok)) {
             const std::string v(tok);
@@ -268,11 +279,11 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                     if (sameBlockScope(lit->second.stmtIdx, curStmt, depths[curStmt]) &&
                         !writeIdx.hasWriteInRange(lit->second.ref.arrayPrefix, lit->second.stmtIdx, curStmt)) {
                         ++blockUses[v];
-                        return ByteOperand{ByteOperand::Kind::Ref, lit->second.ref, v, 0};
+                        return ByteOperand{ByteOperand::Kind::Ref, lit->second.ref, v, 0, narrowedToU8};
                     }
                 }
             }
-            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, v, 0};
+            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, v, 0, narrowedToU8};
         }
         return {};
     };
@@ -434,7 +445,7 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
     // Parse fused publish tail statements after `grh_bulk_values[N-1]`:
     //   `chgVar |= static_cast<std::uint8_t>(std::memcmp(&dstRef, grh_bulk_values, sizeof(grh_bulk_values)) != 0);`
     //   `std::memcpy(&dstRef, grh_bulk_values, sizeof(grh_bulk_values));`
-    auto parseMemcmpLine = [](std::string_view s, std::size_t N, std::string& chgVar, AffineByteRef& dstRef) -> bool {
+    auto parseMemcmpLine = [&](std::string_view s, std::size_t N, std::string& chgVar, AffineByteRef& dstRef) -> bool {
         constexpr std::string_view kMid = " |= static_cast<std::uint8_t>(std::memcmp(&";
         const auto pos = s.find(kMid);
         if (pos == std::string_view::npos) return false;
@@ -450,14 +461,15 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         else if (rest.ends_with(suf3)) dstStr = rest.substr(0, rest.size() - suf3.size());
         else return false;
         auto dr = parseAffineByteRef(trimSv(dstStr));
-        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_"))
+        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_") ||
+            !p9_detail::isByteRef(*dr, bytePools))
             return false;
         chgVar = std::string(cv);
         dstRef = std::move(*dr);
         return true;
     };
 
-    auto parseMemcpyLine = [](std::string_view s, std::size_t N, AffineByteRef& dstRef) -> bool {
+    auto parseMemcpyLine = [&](std::string_view s, std::size_t N, AffineByteRef& dstRef) -> bool {
         constexpr std::string_view kPfx = "std::memcpy(&";
         if (!s.starts_with(kPfx)) return false;
         const auto rest = s.substr(kPfx.size());
@@ -470,7 +482,8 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         else if (rest.ends_with(suf3)) dstStr = rest.substr(0, rest.size() - suf3.size());
         else return false;
         auto dr = parseAffineByteRef(trimSv(dstStr));
-        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_"))
+        if (!dr || dr->arrayPrefix.starts_with("grh_shadow_") || dr->arrayPrefix.starts_with("grh_ps_snap_") ||
+            !p9_detail::isByteRef(*dr, bytePools))
             return false;
         dstRef = std::move(*dr);
         return true;
@@ -686,9 +699,9 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
         auto emitRawScalarExpr = [](const ByteOperand& op) -> std::string {
             if (op.kind == ByteOperand::Kind::ConstByte)
                 return "static_cast<std::uint8_t>(" + std::to_string(op.constVal) + "U)";
-            if (op.kind == ByteOperand::Kind::ScalarIdent)
-                return op.ident;
-            return "(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
+            const std::string expr = (op.kind == ByteOperand::Kind::ScalarIdent)
+                ? op.ident : ("(*(" + op.ref.emitPtrAt(op.ref.offset) + "))");
+            return op.narrowedToU8 ? ("static_cast<std::uint8_t>(" + expr + ")") : expr;
         };
 
         auto emitPlanHoist = [&](const BulkOpPlan& pl, const std::string& tag) {
@@ -878,21 +891,22 @@ inline bool runBulkFusePass(std::vector<emit::ModelStatement>& stmts,
                 break;
             case BulkOpPlan::Mode::ScalarIdent:
             case BulkOpPlan::Mode::ScalarRef:
-                cond += " && sizeof(" + pfx + "_" + tag + "s) == 1U";
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s)>, std::uint8_t>";
                 break;
             case BulkOpPlan::Mode::PairScalar:
-                cond += " && sizeof(" + pfx + "_" + tag + "s0) == 1U && sizeof(" + pfx + "_" + tag + "s1) == 1U";
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s0)>, std::uint8_t>"
+                        " && std::is_same_v<std::remove_cvref_t<decltype(" + pfx + "_" + tag + "s1)>, std::uint8_t>";
                 break;
             case BulkOpPlan::Mode::VecFwd1:
             case BulkOpPlan::Mode::VecRev1:
             case BulkOpPlan::Mode::VecDup2Fwd:
             case BulkOpPlan::Mode::VecDup2Rev:
-                cond += " && sizeof(*" + pfx + "_" + tag + ") == 1U";
+                cond += " && std::is_same_v<std::remove_cvref_t<decltype(*" + pfx + "_" + tag + ")>, std::uint8_t>";
                 break;
             }
         };
 
-        std::string fastCond = "sizeof(*" + pfx + "_d) == 1U";
+        std::string fastCond = "std::is_same_v<std::remove_cvref_t<decltype(*" + pfx + "_d)>, std::uint8_t>";
         if (op0 == BulkLane::Op::EqByte) {
             appendByteWidthGuard(*planA, "a", fastCond);
             appendByteWidthGuard(*planB, "b", fastCond);

@@ -101,7 +101,13 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     const auto depths = computeBraceDepths(stmts);
     const bool allowMultiChg = core::generationFlag("progsynth-p11-multi-chg", true);
 
-    auto parseWideOp = [](std::string_view tok) -> WideOperand {
+    auto parseWideOp = [](std::string_view tok, bool allowCast = true) -> WideOperand {
+        const auto raw = stripOuterParens(tok);
+        if (raw.starts_with("static_cast<")) {
+            if (!allowCast) return {};
+            // Never strip semantically necessary narrowing or signed conversions.
+            if (!raw.starts_with("static_cast<std::uint64_t>(")) return {};
+        }
         tok = unwrapStaticCast(tok);
         if (auto lit = parseUintLit(tok)) {
             return WideOperand{WideOperand::Kind::ConstVal, {}, "", *lit};
@@ -189,7 +195,7 @@ inline bool runWideVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                 const auto rest = rhsRaw.substr(qm + kMuxMid.size());
                 const auto col = rest.find(" : ");
                 if (col != std::string_view::npos) {
-                    auto opC = parseWideOp(selTok);
+                    auto opC = parseWideOp(selTok, /*allowCast=*/false);
                     auto opT = parseWideOp(trimSv(rest.substr(0, col)));
                     auto opF = parseWideOp(trimSv(rest.substr(col + 3)));
                     if (opC.kind != WideOperand::Kind::None &&

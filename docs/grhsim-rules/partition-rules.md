@@ -901,7 +901,7 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | `-gen-island-scenario-sched`、`-gen-early-release-split`、`-gen-early-release-max-splits` | 场景调度默认关；提前释放拆分默认跟随场景调度，可单独覆盖。拆分上限默认 16（0～64）。 |
 | `-gen-p10-cp-squeeze`、`-gen-island-tasks-per-core` | 关键路径压缩默认关。组数 ≤2、3～4、≥5 时每核目标分别为 64、52、48，开启压缩后为 64、44、32。显式目标限制到 8～96。 |
 | `-gen-p2-commit-balance` | 第二阶段提交均衡默认开，0 关闭。 |
-| `-gen-w13-tree-split`、`-gen-w13-tree-min-ticks`、`-gen-w13-tree-max-values`、`-gen-w13-tree-max-bytes` | 分层树拆分默认 0，小于 2 不拆。代价下限 1500，跨界值数上限 8（1～32），字节上限 128（1～2048）。 |
+| `-gen-w13-tree-split`、`-gen-w13-tree-min-ticks`、`-gen-w13-tree-max-values`、`-gen-w13-tree-max-bytes` | 分层树拆分默认 0，小于 2 不拆，路数上限 4。代价下限常规默认 1400（热点回退默认 600），跨界值数上限默认 16（上限 16），字节上限默认 256（上限 256）。 |
 | `-gen-w15-sink-split`、`-gen-w15-tree-r2-split`、`-gen-w15-post-b1-split` | 分层汇聚锥拆分默认开，二轮树拆分与 B1 后再拆分默认关。 |
 | `-gen-save-island-assign`、`-gen-emit-cal-map` | 默认空。非空路径分别用于导出分层状态的岛归属和任务校准映射；只输出，不作为下一次生成的输入。 |
 | **生成期：状态提交** | 以下开关决定布局和依赖处理，不改变仿真线程池大小。 |

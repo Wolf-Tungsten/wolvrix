@@ -512,6 +512,8 @@ struct PlaDecodeContext {
                         v->truncateToWidth(16U);
                     } else if (ty == "std::uint32_t" || ty == "uint32_t") {
                         v->upperBitsZero = true;
+                    } else if (ty == "std::uint64_t" || ty == "uint64_t") {
+                        // Widening to unsigned 64-bit preserves low 32 bits and upperBitsZero flag.
                     } else if (ty == "bool") {
                         if (v->validMask != 0xFFFFFFFFU || !v->upperBitsZero) return std::nullopt;
                         BoolSop any = BoolSop::makeFalse();
@@ -525,6 +527,9 @@ struct PlaDecodeContext {
                         bv.validMask = 0xFFFFFFFFU;
                         bv.upperBitsZero = true;
                         return bv;
+                    } else {
+                        // Reject signed casts (`int8_t`/`int16_t`/`int32_t`/`int64_t`) and `_BitInt`.
+                        return std::nullopt;
                     }
                     return v;
                 }
@@ -937,11 +942,22 @@ inline std::optional<PlaPubStmt> parseGeneralPubStmt(const emit::ModelStatement&
     return pub;
 }
 
+inline bool isBytePoolPrefix(std::string_view prefix,
+                             const std::unordered_set<std::string>& bytePools) {
+    if (bytePools.empty()) return false;
+    const auto row = prefix.find('[');
+    if (row == std::string_view::npos)
+        return bytePools.contains(std::string(prefix)) || prefix.starts_with("grh_ps_snap_");
+    return prefix.ends_with(']') && prefix.find('[', row + 1) == std::string_view::npos &&
+           bytePools.contains(std::string(prefix.substr(0, row)) + "[]");
+}
+
 inline bool runPlaMultiSliceDecodePass(std::vector<emit::ModelStatement>& stmts,
                                        ArrayLoopOptStats& stats,
                                        std::size_t& uid,
                                        bool allowDeclSweep = true,
-                                       const std::unordered_set<std::string>* liveOutsideVars = nullptr) {
+                                       const std::unordered_set<std::string>* liveOutsideVars = nullptr,
+                                       const std::unordered_set<std::string>& bytePools = {}) {
     if (!core::generationFlag("progsynth-p15-pla", true)) return false;
     if (stmts.size() < 12) return false;
 
@@ -1017,7 +1033,7 @@ inline bool runPlaMultiSliceDecodePass(std::vector<emit::ModelStatement>& stmts,
     while (i < stmts.size()) {
         if (depths[i] != 0 || stmts[i].code.empty()) { ++i; continue; }
         auto firstPub = parseGeneralPubStmt(stmts[i], i);
-        if (!firstPub || !firstPub->isU8) { ++i; continue; }
+        if (!firstPub || !firstPub->isU8 || !isBytePoolPrefix(firstPub->dstPrefix, bytePools)) { ++i; continue; }
 
         PlaDecodeContext ctx;
         // Pre-seed if `firstPub->nextRhs` starts from a known `~baseVar` alias, or a known <=32-bit local var!
@@ -2071,6 +2087,19 @@ struct ScalarMuxStage {
     std::string falseExpr;
 };
 
+inline bool isSafeUnconditionalScalarExpr(std::string_view sv) noexcept {
+    if (!p8_detail::isPureSimpleExpr(sv)) return false;
+    // Never hoist division/modulo/shift-UB/indexing/pointer ops out of a conditional arm.
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
+        if (c == '/' || c == '%' || c == '[' || c == ']') return false;
+        if (c == '<' && i + 1 < sv.size() && sv[i + 1] == '<') return false;
+        if (c == '>' && i + 1 < sv.size() && sv[i + 1] == '>') return false;
+        if (c == '-' && i + 1 < sv.size() && sv[i + 1] == '>') return false;
+    }
+    return true;
+}
+
 inline std::optional<ScalarMuxStage> parseScalarUnpredMuxStmt(const emit::ModelStatement& st, std::size_t stmtIdx) {
     if (st.code.find(" ? ") == std::string::npos) return std::nullopt;
     const auto lines = splitLinesTrimmed(st.code);
@@ -2106,7 +2135,7 @@ inline std::optional<ScalarMuxStage> parseScalarUnpredMuxStmt(const emit::ModelS
     }
     const auto tSv = stripOuterParens(inner.substr(qPos + 3, cPos));
     const auto fSv = stripOuterParens(inner.substr(qPos + 3 + cPos + 3));
-    if (!p8_detail::isPureSimpleExpr(condSv) || !p8_detail::isPureSimpleExpr(tSv) || !p8_detail::isPureSimpleExpr(fSv))
+    if (!p8_detail::isPureSimpleExpr(condSv) || !isSafeUnconditionalScalarExpr(tSv) || !isSafeUnconditionalScalarExpr(fSv))
         return std::nullopt;
 
     return ScalarMuxStage{
@@ -2365,6 +2394,7 @@ inline bool runPiecewiseBitPackPass(std::vector<emit::ModelStatement>& stmts,
             std::string rawExpr;
             std::optional<IndexedArrayRef> resolvedRef;
             std::string ssaLoadVar;
+            bool narrowedU8 = false;
         };
         struct WordBlock {
             std::array<BitSrc, 64> bits;
@@ -2396,6 +2426,7 @@ inline bool runPiecewiseBitPackPass(std::vector<emit::ModelStatement>& stmts,
                         !writeIdx.hasWriteInOpenRange(itL->second.ref.prefix, itL->second.stmtIdx, sIdx)) {
                         bs.resolvedRef = itL->second.ref;
                         bs.ssaLoadVar = v;
+                        bs.narrowedU8 = true;
                     }
                 }
                 words[w].bits[k] = std::move(bs);
@@ -2505,9 +2536,13 @@ inline bool runPiecewiseBitPackPass(std::vector<emit::ModelStatement>& stmts,
                         rebuilt += "#endif\n";
                         rebuilt += "} else {\n";
                         for (unsigned q = 0; q < 16U; ++q) {
-                            rebuilt += wordVar + " |= static_cast<std::uint64_t>(" + rStart.prefix + "[" +
-                                       std::to_string(step == 1 ? (rStart.index + q) : (rStart.index - q)) +
-                                       "]) << " + std::to_string(kBase + q) + "U;\n";
+                            const std::string elem = rStart.prefix + "[" +
+                                std::to_string(step == 1 ? (rStart.index + q) : (rStart.index - q)) + "]";
+                            const std::string valExpr = words[w].bits[kBase + q].narrowedU8
+                                ? ("static_cast<std::uint8_t>(" + elem + ")")
+                                : elem;
+                            rebuilt += wordVar + " |= static_cast<std::uint64_t>(" + valExpr +
+                                       ") << " + std::to_string(kBase + q) + "U;\n";
                         }
                         rebuilt += "}\n}\n";
 
@@ -2875,12 +2910,12 @@ inline bool runRecordBitPlaneSlpPass(std::vector<emit::ModelStatement>& stmts,
                 std::string_view lhs, rhs;
                 if (parseSimpleAssign(lines[0], lhs, rhs) && isValidIdentSv(lhs)) {
                     ++defCount[std::string(lhs)];
-                }
-            } else if (lines.size() == 1 && lines[0].starts_with("const auto ")) {
-                const auto eq = lines[0].find(" = ");
-                if (eq != std::string_view::npos) {
-                    const auto v = trimSv(lines[0].substr(11, eq - 11));
-                    if (isValidIdentSv(v)) ++defCount[std::string(v)];
+                } else if (lines[0].starts_with("const auto ")) {
+                    const auto eq = lines[0].find(" = ");
+                    if (eq != std::string_view::npos) {
+                        const auto v = trimSv(lines[0].substr(11, eq - 11));
+                        if (isValidIdentSv(v)) ++defCount[std::string(v)];
+                    }
                 }
             }
         }
@@ -3311,7 +3346,8 @@ inline bool runTiledWideByteMaskedCopyPass(std::vector<emit::ModelStatement>& st
                                            ArrayLoopOptStats& stats,
                                            std::size_t& uid,
                                            bool allowDeclSweep = true,
-                                           const std::unordered_set<std::string>* liveOutsideVars = nullptr) {
+                                           const std::unordered_set<std::string>* liveOutsideVars = nullptr,
+                                           const std::unordered_set<std::string>& bytePools = {}) {
     if (!core::generationFlag("progsynth-p15-slp", true)) return false;
     if (stmts.size() < 64) return false;
 
@@ -3528,13 +3564,25 @@ inline bool runTiledWideByteMaskedCopyPass(std::vector<emit::ModelStatement>& st
         wt.lastStmt = cur - 1U;
 
         // Soundness invariant: For every guarded byte extract `b = 1 .. W-1`, if `laneGuards[b]` is non-empty,
-        // verify it covers `(enPrefix[enBase + r * W + b] != 0)` for ALL `r = 0 .. wt.repeats - 1`!
+        // verify it is a pure top-level `||`-disjunction covering `(enPrefix[enBase + r * W + b] != 0)` for ALL `r`!
+        auto guardDisjunctionCovers = [](std::string_view guard, std::string_view reqTerm) -> bool {
+            std::string_view rest = stripOuterParens(guard);
+            if (findTopLevelSep(rest, " && ") != std::string_view::npos) return false;
+            while (!rest.empty()) {
+                const auto pos = findTopLevelSep(rest, " || ");
+                const std::string_view part = stripOuterParens(pos == std::string_view::npos ? rest : rest.substr(0, pos));
+                if (part == reqTerm) return true;
+                if (pos == std::string_view::npos) break;
+                rest = rest.substr(pos + 4);
+            }
+            return false;
+        };
         for (std::size_t b = 1; b < W; ++b) {
             if (laneGuards[b].empty()) continue;
             for (std::size_t r = 0; r < wt.repeats; ++r) {
                 const std::string reqTerm =
                     wt.enPrefix + "[" + std::to_string(wt.enBase + r * W + b) + "] != 0";
-                if (laneGuards[b].find(reqTerm) == std::string::npos) {
+                if (!guardDisjunctionCovers(laneGuards[b], reqTerm)) {
                     return std::nullopt;
                 }
             }
@@ -3547,8 +3595,16 @@ inline bool runTiledWideByteMaskedCopyPass(std::vector<emit::ModelStatement>& st
             const auto it = idCounts.find(bv);
             if (it == idCounts.end() || it->second != (1U + declCnt + wt.repeats)) return std::nullopt;
         }
-        // Disjointness: `dstPrefix` must differ from `enPrefix` and `widePrefix`!
+        // Require certified byte storage for both enable and destination arrays!
+        if (!isBytePoolPrefix(wt.enPrefix, bytePools) || !isBytePoolPrefix(wt.dstPrefix, bytePools))
+            return std::nullopt;
+        // Disjointness: `dstPrefix` must differ from `enPrefix`, `widePrefix`, AND must NOT appear in `byte0Expr`
+        // (nor may `byte0Expr` reference any mutable array base that could alias `dstPrefix` or `chgVar`)!
         if (wt.dstPrefix == wt.enPrefix || wt.dstPrefix == wt.widePrefix) return std::nullopt;
+        const std::string dstBase = wt.dstPrefix.substr(0, wt.dstPrefix.find('['));
+        if (wt.byte0Expr.find(dstBase) != std::string::npos ||
+            wt.byte0Expr.find(wt.chgVar) != std::string::npos)
+            return std::nullopt;
         return wt;
     };
 
@@ -3834,11 +3890,12 @@ inline bool runP15PrePasses(std::vector<emit::ModelStatement>& stmts,
                             ArrayLoopOptStats& stats,
                             std::size_t& uid,
                             bool allowDeclSweep = true,
-                            const std::unordered_set<std::string>* liveOutsideVars = nullptr) {
+                            const std::unordered_set<std::string>* liveOutsideVars = nullptr,
+                            const std::unordered_set<std::string>& bytePools = {}) {
     bool changed = false;
-    if (runTiledWideByteMaskedCopyPass(stmts, stats, uid, allowDeclSweep, liveOutsideVars)) changed = true;
+    if (runTiledWideByteMaskedCopyPass(stmts, stats, uid, allowDeclSweep, liveOutsideVars, bytePools)) changed = true;
     if (runRecordBitPlaneSlpPass(stmts, stats, uid, allowDeclSweep, liveOutsideVars)) changed = true;
-    if (runPlaMultiSliceDecodePass(stmts, stats, uid, allowDeclSweep, liveOutsideVars)) changed = true;
+    if (runPlaMultiSliceDecodePass(stmts, stats, uid, allowDeclSweep, liveOutsideVars, bytePools)) changed = true;
     if (runArrayPriorityMuxProjPass(stmts, stats, uid, allowDeclSweep, liveOutsideVars)) changed = true;
     if (runScalarPriorityMuxBalancePass(stmts, stats, uid, allowDeclSweep, liveOutsideVars)) changed = true;
     return changed;

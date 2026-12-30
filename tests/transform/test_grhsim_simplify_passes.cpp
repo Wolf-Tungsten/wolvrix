@@ -835,6 +835,50 @@ void checkBitplanesExtended()
     }
 }
 
+void checkBitplaneMixedSortAndRepeatStateFreeze()
+{
+    // Regression for Astra P0-03 (strict weak ordering when mixing indexed and unindexed
+    // 1-bit registers in the same scope) and P1-04 (second grhsim-simplify-state invocation
+    // must not remove/orphan logical states recorded in grhsim.bitplane.order).
+    Design design;
+    StateFixture f(design);
+    auto& g = f.graph;
+    const auto clk = f.input("clk"), en = f.input("en");
+    const auto zero = f.literal("zero", f.bit, "1'b0");
+    // Mix indexed (r_0..r_9) and unindexed (alpha, beta, gamma) registers, plus an unused
+    // register that a second simplify-state pass would try to delete if unguarded.
+    const std::vector<std::string> names = {
+        "r_0", "alpha", "r_1", "beta", "r_2", "gamma", "r_3", "r_4",
+        "r_5", "delta", "r_6", "r_7", "r_8", "r_9", "eps", "zeta"
+    };
+    for (std::size_t idx = 0; idx < names.size(); ++idx) {
+        const auto& name = names[idx];
+        f.reg(name, "1'b0", f.bit);
+        const auto q = g.createTemporaryValue(f.bit);
+        g.setAttr(f.op(grh::op::registerReadPort, "rd_" + name, {}, q), "regSymbol", name);
+        const auto d = g.createTemporaryValue(f.bit);
+        f.op(grh::op::bitNot, "inv_" + name, {q}, d);
+        f.write("wr_" + name, name, 0, {en, d, clk});
+        if (idx % 2 == 0) g.bindOutputPort("o_" + name, q);
+    }
+    // Add an extra constant-driven 1-bit state that would be folded on a second pass if not frozen.
+    f.reg("const_orphan", "1'b0", f.bit);
+    const auto cq = g.createTemporaryValue(f.bit);
+    g.setAttr(f.op(grh::op::registerReadPort, "rd_const_orphan", {}, cq), "regSymbol", "const_orphan");
+    f.write("wr_const_orphan", "const_orphan", 0, {en, zero, clk});
+    g.bindOutputPort("o_const_orphan", cq);
+
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+        "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+        "-unread=0", "-groups=0"}, 1, false);
+    require(g.metadata("grhsim.bitplane.order").has_value(), "Expected grhsim.bitplane.order metadata");
+    // Re-running grhsim-simplify-state with all state rewrites enabled must keep grhsim.bitplane.order valid.
+    run(design, "grhsim-simplify-state", {"-bitplanes=1"}, 1, false);
+    run(design, "grhsim-simplify-verify");
+}
+
 void checkLocalBitplaneRecovery()
 {
     // Static reader-boundary isolation (internal vs output-cone vs event-clock gate)
@@ -2887,6 +2931,7 @@ int main()
         checkPackedRegisters();
         checkBitplanes();
         checkBitplanesExtended();
+        checkBitplaneMixedSortAndRepeatStateFreeze();
         checkLocalBitplaneRecovery();
         checkBooleanMux();
         checkDecoderReductions();

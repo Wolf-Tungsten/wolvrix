@@ -100,6 +100,37 @@ void testEdgeCasesAndErrors() {
         auto r = nativePartitionHypergraphKm1(2, badOffs, pins, ew, vw, 2, 0.03, 0, 1, err);
         require(!r.has_value() && !err.empty(), "invalid buffer check failed");
     }
+    // Malformed non-monotonic interior CSR offsets (P0-01)
+    {
+        std::vector<std::size_t> badInterior{0, 3, 2};
+        std::vector<std::uint32_t> pins{0, 1};
+        std::vector<std::int32_t> ew{1, 1}, vw{1, 1};
+        auto r1 = nativePartitionHypergraphKm1(2, badInterior, pins, ew, vw, 2, 0.03, 0, 1, err);
+        require(!r1.has_value() && !err.empty(), "malformed interior CSR offsets cold-start not rejected");
+        std::vector<std::uint32_t> initP{0, 1};
+        auto r2 = nativeImprovePartitionHypergraphKm1(2, badInterior, pins, ew, vw, initP, 2, 0.03, 1, 0, 1, err);
+        require(!r2.has_value() && !err.empty(), "malformed interior CSR offsets warm-start not rejected");
+    }
+    // Overflowing numBlocks / non-finite imbalance (P0-02)
+    {
+        std::vector<std::size_t> offs{0, 2};
+        std::vector<std::uint32_t> pins{0, 1};
+        std::vector<std::int32_t> ew{1}, vw{1, 1};
+        auto r1 = nativePartitionHypergraphKm1(2, offs, pins, ew, vw, std::size_t{1} << 32, 0.03, 0, 1, err);
+        require(!r1.has_value() && !err.empty(), "overflowing numBlocks not rejected");
+        auto r2 = nativePartitionHypergraphKm1(2, offs, pins, ew, vw, 2, std::numeric_limits<double>::infinity(), 0, 1, err);
+        require(!r2.has_value() && !err.empty(), "non-finite imbalance not rejected");
+    }
+    // No-edge balance repair on LPT-suboptimal weights [3, 3, 2, 2, 2], k=2, eps=0 (P1-02)
+    {
+        std::vector<std::size_t> offs{0};
+        std::vector<std::uint32_t> pins;
+        std::vector<std::int32_t> ew;
+        std::vector<std::int32_t> vw{3, 3, 2, 2, 2};
+        auto r = nativePartitionHypergraphKm1(5, offs, pins, ew, vw, 2, 0.0, 0, 1, err);
+        require(r && r->size() == 5, "no-edge LPT balance partition failed");
+        verifyBalance(vw, *r, 2, 0.0, "no_edge_exact_6_6");
+    }
     // Degenerate all-single-pin edges + clamped non-positive weights
     {
         std::vector<std::int32_t> vw{0, -5, 10, 10, 10, 5, 5, 5};

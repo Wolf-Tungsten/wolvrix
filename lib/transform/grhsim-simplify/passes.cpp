@@ -205,31 +205,41 @@ RoundProtection roundProtection(const Graph& graph)
 
 bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& options)
 {
-    if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return options.*flag.second; })) return false;
+    StateOptions effective = options;
+    if (graph.metadata("grhsim.bitplane.order").has_value()) {
+        // Logical dump order is frozen after bitplane transposition; disallow subsequent
+        // state-removing or state-splitting rewrites that would orphan recorded logical names.
+        for (const auto& [key, member] : stateFlags) {
+            (void)key;
+            if (member == &StateOptions::groups) continue;
+            effective.*member = false;
+        }
+    }
+    if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return effective.*flag.second; })) return false;
     const auto before = countState(graph, threads);
     StateStats stats;
     bool changed = false;
     for (unsigned round = 0; round < 16; ++round) {
-        const bool split = splitStateArrays(graph, options, stats, threads);
-        const auto protect = (options.coalesce || options.unread) ? roundProtection(graph) : RoundProtection{};
+        const bool split = splitStateArrays(graph, effective, stats, threads);
+        const auto protect = (effective.coalesce || effective.unread) ? roundProtection(graph) : RoundProtection{};
         // None of the state rewrites can introduce a latch declaration.
-        const bool gates = before.hasLatch && foldClockGates(graph, options, stats);
-        const bool writes = optimizeStateWrites(graph, threads, options, protect.coalescing, stats);
-        const bool declarations = optimizeStateDeclarations(graph, threads, options, protect.unread, stats);
+        const bool gates = before.hasLatch && foldClockGates(graph, effective, stats);
+        const bool writes = optimizeStateWrites(graph, threads, effective, protect.coalescing, stats);
+        const bool declarations = optimizeStateDeclarations(graph, threads, effective, protect.unread, stats);
         changed |= split || gates || writes || declarations;
         if (!split && !gates && !declarations) break;
         // A deep gate tree can outlive the general state iteration budget.
         // Each extra step removes at least one latch and creates none.
         if (round == 15 && gates) {
-            while (foldClockGates(graph, options, stats)) {}
+            while (foldClockGates(graph, effective, stats)) {}
         }
     }
-    if (options.bitplanes && !before.hasLatch && !roundProtection(graph).unread)
-        changed |= transposeBitPlanes(graph, threads, options.keepDeclared);
-    if (options.packNarrow)
-        changed |= packNarrowStates(graph, threads, options.keepDeclared);
+    if (effective.bitplanes && !before.hasLatch && !roundProtection(graph).unread)
+        changed |= transposeBitPlanes(graph, threads, effective.keepDeclared);
+    if (effective.packNarrow)
+        changed |= packNarrowStates(graph, threads, effective.keepDeclared);
     const auto after = changed ? countState(graph, threads) : before;
-    changed |= annotateWriteGroups(graph, threads, options.groups, stats);
+    changed |= annotateWriteGroups(graph, threads, effective.groups, stats);
     publishStateCounts(graph, "before", before);
     publishStateCounts(graph, "after", after);
     for (const auto& [name, member] : stateCounters) {

@@ -1494,6 +1494,9 @@ inline std::optional<CamBinOp> parseU8BinOpStmt(const emit::ModelStatement& st, 
         const auto a = trimSv(inner.substr(kU32.size(), m - kU32.size()));
         const auto b = trimSv(inner.substr(m + sep.size(), inner.size() - m - sep.size() - 1));
         if (a.empty() || b.empty()) return std::nullopt;
+        if (op == '=' && (a.find("static_cast<") != std::string_view::npos ||
+                          b.find("static_cast<") != std::string_view::npos))
+            return std::nullopt;
         return CamBinOp{std::string(lhs), std::string(a), std::string(b), op, stmtIdx};
     };
     if (auto r = trySplit(") == static_cast<std::uint32_t>(", '=')) return r;
@@ -1909,12 +1912,12 @@ inline bool runCamModeAPass(std::vector<emit::ModelStatement>& stmts,
             std::string rep;
             rep.reserve(512);
             rep += "{\n";
-            rep += "if constexpr (sizeof(" + q.queryExpr + ") == 1U";
+            rep += "if constexpr (std::is_same_v<std::remove_cvref_t<decltype(" + q.queryExpr + ")>, std::uint8_t>";
             if (contigTags) {
-                rep += " && sizeof(" + tags[0] + ") == 1U";
+                rep += " && std::is_same_v<std::remove_cvref_t<decltype(" + tags[0] + ")>, std::uint8_t>";
             } else {
                 for (std::size_t p = 0; p < P; ++p) {
-                    rep += " && sizeof(" + tags[p] + ") == 1U";
+                    rep += " && std::is_same_v<std::remove_cvref_t<decltype(" + tags[p] + ")>, std::uint8_t>";
                 }
             }
             rep += ") {\n";
@@ -2169,13 +2172,13 @@ inline bool runCamModeBPass(std::vector<emit::ModelStatement>& stmts,
             const std::size_t cid = uid++;
 
             out += "{\n";
-            out += "if constexpr (sizeof(grh_ps_cb_dst[0]) == 1U";
+            out += "if constexpr (std::is_same_v<std::remove_cvref_t<decltype(grh_ps_cb_dst[0])>, std::uint8_t>";
             std::unordered_set<std::string> checkedSizes;
             for (std::size_t k = 0; k < chunkW; ++k) {
                 if (checkedSizes.insert(run[off + k].tagExpr).second)
-                    out += " && sizeof(" + run[off + k].tagExpr + ") == 1U";
+                    out += " && std::is_same_v<std::remove_cvref_t<decltype(" + run[off + k].tagExpr + ")>, std::uint8_t>";
                 if (checkedSizes.insert(run[off + k].queryExpr).second)
-                    out += " && sizeof(" + run[off + k].queryExpr + ") == 1U";
+                    out += " && std::is_same_v<std::remove_cvref_t<decltype(" + run[off + k].queryExpr + ")>, std::uint8_t>";
             }
             out += ") {\n";
             out += "using V = std::uint8_t __attribute__((vector_size(" + std::to_string(vecW) + ")));\n";

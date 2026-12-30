@@ -28,7 +28,7 @@ struct ScheduleOptions {
     Dispatch dispatch = Dispatch::Local;
     std::uint32_t workerBareSpins = 64;
     std::uint32_t sparseInlineMaxLanes = 16;
-    std::uint32_t oooWindow = 12;
+    std::optional<std::uint32_t> oooWindow;
     std::uint32_t barrierBareSpins = 64;
     std::uint32_t localBareSpins = 2;
     std::uint32_t persistentAsyncP3 = 2;
@@ -2081,12 +2081,14 @@ private:
             return waitLocal(wait, epochShift, known, bareSpins);
         }
         bool reachedNoTicketMasked(std::uint16_t want, std::uint8_t wl, std::uint64_t epochShift,
-                                   std::uint32_t& known, std::uint32_t& polledMask,
+                                   std::uint32_t& known, std::uint64_t& polledMask,
                                    bool& cancelled) const noexcept {
             if (known >= want) return true;
-            const auto lbit = 1U << wl;
-            if (polledMask & lbit) return false;
-            polledMask |= lbit;
+            if (wl < 64U) {
+                const auto lbit = UINT64_C(1) << wl;
+                if (polledMask & lbit) return false;
+                polledMask |= lbit;
+            }
             const auto raw = progress_[wl].step.load(std::memory_order_acquire);
             if ((raw & ~UINT64_C(0xffffffff)) != epochShift) return false;
             const auto cur = static_cast<std::uint32_t>(raw);
@@ -2098,7 +2100,7 @@ private:
             return cur >= want;
         }
         bool reachedMasked(LocalWait wait, std::uint64_t epochShift,
-                           std::uint32_t& known, std::uint32_t& polledMask,
+                           std::uint32_t& known, std::uint64_t& polledMask,
                            bool& cancelled) const noexcept {
             if (wait.earlyTicket != kNoTicket)
                 return tickets_[wait.earlyTicket].step.load(std::memory_order_acquire) == (epochShift | 1ULL);
@@ -2418,7 +2420,7 @@ private:
                      ReplayGateFn replayGate, RoundDirtyFn roundDirty,
                      const ShadowHooks& shadowHooks,
                      bool sampleProfile, bool dumpTasks, bool warmupCal, std::uint32_t t,
-                     bool waitPrevP3 = false);
+                     std::uint64_t prevAsyncSeq = 0ULL);
     template<bool Sample>
     static bool executeHierarchical(void* ptr, std::uint32_t t);
     static bool executeFastEntry(void* desc, std::uint32_t t, std::uint64_t seq, std::uint8_t flags);
@@ -4482,8 +4484,9 @@ bool ThreadPool::runHierFast(std::uint8_t flags, std::uint8_t asyncMode)
     if (topology_.ccdCount <= 1U) {
         bool again = false;
         std::uint32_t firstErr = UINT32_MAX;
-        const auto matchHierDone = [seq](std::uint64_t raw) noexcept {
-            return (raw >> 32) == seq && (static_cast<std::uint32_t>(raw) & ~3U) == kHierDoneBase;
+        const auto seqLo = seq & UINT64_C(0xffffffff);
+        const auto matchHierDone = [seqLo](std::uint64_t raw) noexcept {
+            return (raw >> 32) == seqLo && (static_cast<std::uint32_t>(raw) & ~3U) == kHierDoneBase;
         };
         const auto raw0 = progress_[0].step.load(std::memory_order_relaxed);
         again = (raw0 & kHierDoneAgain) != 0ULL;
@@ -5033,7 +5036,9 @@ HierStateCutPlan::~HierStateCutPlan()
         }
     }
     if (dumpFrontierEnabled_ && !frontierSamples_.empty()) {
-        if (auto* f = std::fopen(dumpFrontierPath_.c_str(), "w")) {
+        const std::string outPath = (dumpMode_ == 0U)
+            ? dumpFrontierPath_ : (dumpFrontierPath_ + ".mode" + std::to_string(dumpMode_));
+        if (auto* f = std::fopen(outPath.c_str(), "w")) {
             std::fprintf(f, "#GrhFrontierSamples01\tthreads=%u\tislands=%u\tlanes=%u\tphys_ccds=%u\tmode=%u%s\n",
                          threads, logicalIslands, islandLanes, physGroups, dumpMode_,
                          frontierDetail_ == 0 ? "\tdetail=0" : frontierDetail_ == 2 ? "\tdetail=2" : "");
@@ -5147,8 +5152,9 @@ void HierStateCutPlan::initPolicy(const ScheduleOptions& options, bool freezeSch
     deferBufs_ = std::make_unique<ShadowDeferBuf[]>(threads);
     frozen_ = options.freeze.value_or(freezeSchedule);
     if (frozen_) nextSample_ = UINT64_MAX;
-    autoOoo_ = options.autoOoo;
-    oooWindow_ = autoOoo_ ? 0U : std::min(12U, options.oooWindow);
+    const bool hasExplicitOoo = options.oooWindow.has_value();
+    autoOoo_ = !hasExplicitOoo && options.autoOoo;
+    oooWindow_ = hasExplicitOoo ? std::min(12U, *options.oooWindow) : (autoOoo_ ? 0U : 12U);
     autoOooMinWork_ = options.autoOooMinWork;
     barrierBareSpins_ = options.barrierBareSpins;
     localBareSpins_ = options.localBareSpins;
@@ -5203,9 +5209,10 @@ void HierStateCutPlan::initPolicy(const ScheduleOptions& options, bool freezeSch
 bool HierStateCutPlan::IslandLocalPlan::scheduleLocal(const IslandSpec& spec, std::uint32_t samples, unsigned dstBuf, const ScheduleOptions& options)
 {
     using Id = std::uint32_t;
-    const bool autoOoo = options.autoOoo;
+    const bool hasExplicitOoo = options.oooWindow.has_value();
+    const bool autoOoo = !hasExplicitOoo && options.autoOoo;
     const std::uint64_t autoOooMinWork = options.autoOooMinWork;
-    const std::uint32_t explicitOooWindow = std::min(12U, options.oooWindow);
+    const std::uint32_t explicitOooWindow = hasExplicitOoo ? std::min(12U, *options.oooWindow) : 12U;
     const bool enableTickets = options.earlyTickets.value_or(options.ccdWorkDonate);
     const auto tasks = spec.tasks;
     const auto predecessors = spec.preds;
@@ -5734,7 +5741,7 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooNoTicket(
                     }
                 }
                 const auto stop = std::min(i + 1 + static_cast<std::size_t>(oooWindow), nSteps);
-                std::uint32_t polledMask = 1U << wl;
+                std::uint64_t polledMask = (wl < 64U) ? (UINT64_C(1) << wl) : 0ULL;
                 bool waitReady = false;
                 for (auto j = i + 1; j < stop; ++j) {
                     const auto bit = 1U << (j - i);
@@ -5771,7 +5778,7 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooNoTicket(
                             break;
                         }
                     }
-                    polledMask = 1U << wl;
+                    polledMask = (wl < 64U) ? (UINT64_C(1) << wl) : 0ULL;
                 }
                 if (!waitReady) {
                     if (__builtin_expect(!waitLocalSlowNoTicket(wait.step, wl, epochShift, known[wl], localBareSpins), 0)) {
@@ -5828,7 +5835,8 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooTickets(
                 bool waitReady = false;
                 if (oooWindow) {
                     const auto stop = std::min(i + 1 + static_cast<std::size_t>(oooWindow), nSteps);
-                    std::uint32_t polledMask = (wait.earlyTicket == kNoTicket) ? (1U << wait.lane) : 0U;
+                    std::uint64_t polledMask = (wait.earlyTicket == kNoTicket && wait.lane < 64U)
+                        ? (UINT64_C(1) << wait.lane) : 0ULL;
                     for (auto j = i + 1; j < stop; ++j) {
                         const auto bit = 1U << (j - i);
                         if (completed & bit) continue;
@@ -5859,7 +5867,8 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooTickets(
                             waitReady = true;
                             break;
                         }
-                        polledMask = (wait.earlyTicket == kNoTicket) ? (1U << wait.lane) : 0U;
+                        polledMask = (wait.earlyTicket == kNoTicket && wait.lane < 64U)
+                            ? (UINT64_C(1) << wait.lane) : 0ULL;
                     }
                 }
                 if (!waitReady) {
@@ -5993,7 +6002,8 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                         const auto body0 = detail ? p1Stats->bodyTicks : 0;
                         const auto scan0 = detail ? sampleTicks() : 0;
                         const auto stop = std::min(i + 1 + static_cast<std::size_t>(effOooWindow), lane.steps.size());
-                        std::uint32_t polledMask = (wait.earlyTicket == kNoTicket) ? (1U << wait.lane) : 0U;
+                        std::uint64_t polledMask = (wait.earlyTicket == kNoTicket && wait.lane < 64U)
+                            ? (UINT64_C(1) << wait.lane) : 0ULL;
                         for (auto j = i + 1; j < stop; ++j) {
                             const auto bit = 1U << (j - i);
                             if (completed & bit) continue;
@@ -6038,7 +6048,8 @@ bool HierStateCutPlan::IslandLocalPlan::executeLocal(void* self, std::uint32_t l
                                 waitReady = true;
                                 break;
                             }
-                            polledMask = (wait.earlyTicket == kNoTicket) ? (1U << wait.lane) : 0U;
+                            polledMask = (wait.earlyTicket == kNoTicket && wait.lane < 64U)
+                                ? (UINT64_C(1) << wait.lane) : 0ULL;
                         }
                         if (detail) {
                             const auto elapsed = sampleTicks() - scan0;
@@ -6162,8 +6173,9 @@ HierStateCutPlan::B1Decision HierStateCutPlan::gatherReplayRelease(
     std::uint32_t firstErr = b1Lane_[t].error ? t : UINT32_MAX;
     const auto base = c * physCores;
     const auto end = std::min<std::uint32_t>(base + physCores, threads);
-    if (b1OooGather_ && (end - base) > 2U && (end - base) <= 64U) {
-        std::uint64_t pending = ((UINT64_C(1) << (end - base)) - 1ULL) & ~UINT64_C(1);
+    const auto span = end - base;
+    if (b1OooGather_ && span > 2U && span <= 64U) {
+        std::uint64_t pending = ((span >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << span) - 1ULL)) & ~UINT64_C(1);
         std::uint32_t wakeSpins = 0;
         unsigned spins = 0;
         while (pending) {
@@ -6398,8 +6410,9 @@ bool HierStateCutPlan::gatherOrRelease(
     const auto base = c * physCores;
     const auto end = std::min<std::uint32_t>(base + physCores, threads);
     if (__builtin_expect(packSummary, 0)) b2Summaries_[base] = localSummary0;
-    if (b2ReduceMode_ != 0U && (end - base) > 2U && (end - base) <= 64U) {
-        std::uint64_t pending = ((UINT64_C(1) << (end - base)) - 1ULL) & ~UINT64_C(1);
+    const auto span = end - base;
+    if (b2ReduceMode_ != 0U && span > 2U && span <= 64U) {
+        std::uint64_t pending = ((span >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << span) - 1ULL)) & ~UINT64_C(1);
         unsigned spins = 0;
         while (pending) {
             std::uint64_t scan = pending;
@@ -6549,7 +6562,7 @@ bool HierStateCutPlan::executeCore(
     ReplayGateFn replayGate, RoundDirtyFn roundDirty,
     const ShadowHooks& shadowHooks,
     bool sampleProfile, bool dumpTasks, bool warmupCal, std::uint32_t t,
-    bool waitPrevP3)
+    std::uint64_t prevAsyncSeq)
 {
     const auto isl = t / islandLanes;
     const auto il = t % islandLanes;
@@ -6658,10 +6671,10 @@ bool HierStateCutPlan::executeCore(
                 }
             }
             const bool localOk = (localP1Err == UINT32_MAX) && !localP1Exit;
-            if (waitPrevP3) {
+            if (prevAsyncSeq != 0ULL) {
                 // Mode 2 cross-cycle safety: ensure ALL remote CCDs finished P3(seq-1) reading
                 // canonical srcPools and exported_changed_ BEFORE any lane commits P2(seq)!
-                pool.waitHierFastSeqDone(seq - 1ULL, barrierBareSpins);
+                pool.waitHierFastSeqDone(prevAsyncSeq, barrierBareSpins);
             }
             const auto t2 = prof ? sampleTicks() : 0;
 
@@ -7014,8 +7027,8 @@ bool HierStateCutPlan::executeCore(
         }
     }
 
-    if (waitPrevP3) {
-        pool.waitHierFastSeqDone(seq - 1ULL, barrierBareSpins);
+    if (prevAsyncSeq != 0ULL) {
+        pool.waitHierFastSeqDone(prevAsyncSeq, barrierBareSpins);
     }
     const auto decision = gatherReplayRelease(pool, runtime, self, replayGate, seq, barrierBareSpins, t, c, l);
     const auto t2 = prof ? sampleTicks() : 0;
@@ -7228,25 +7241,27 @@ bool HierStateCutPlan::executeHierarchical(void* ptr, std::uint32_t t)
 bool HierStateCutPlan::executeFastEntry(void* descPtr, std::uint32_t t, std::uint64_t seq, std::uint8_t flags)
 {
     const auto& d = *static_cast<const FastDescriptor*>(descPtr);
-    const auto localEpochShift = (seq & UINT64_C(0xffffffff)) << 32;
+    const auto barSeq = seq & UINT64_C(0xffffffff);
+    const auto localEpochShift = barSeq << 32;
     const bool sampleProf = (flags & ThreadPool::kCmdHierProfile) != 0U;
     const bool doDump = (flags & ThreadPool::kCmdHierDump) != 0U;
     const bool warmupCal = (flags & ThreadPool::kCmdHierWarmup) != 0U;
-    const bool waitPrevP3 = (flags & ThreadPool::kCmdHierPrevAsync) != 0U;
+    const std::uint64_t prevAsyncSeq =
+        ((flags & ThreadPool::kCmdHierPrevAsync) != 0U) ? (seq - 1ULL) : 0ULL;
     if (__builtin_expect((flags & ThreadPool::kCmdHierSample) == 0U, 1)) {
         return d.plan->template executeCore<false>(
-            *d.pool, *d.runtime, d.self, seq, localEpochShift,
+            *d.pool, *d.runtime, d.self, barSeq, localEpochShift,
             d.oooWindow, d.barrierBareSpins, d.localBareSpins,
             d.commitLocalNba, d.commitExports, d.commitExportsSummary,
             d.pullTargets, d.pullTargetsSummary,
-            d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, warmupCal, t, waitPrevP3);
+            d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, warmupCal, t, prevAsyncSeq);
     }
     return d.plan->template executeCore<true>(
-        *d.pool, *d.runtime, d.self, seq, localEpochShift,
+        *d.pool, *d.runtime, d.self, barSeq, localEpochShift,
         d.oooWindow, d.barrierBareSpins, d.localBareSpins,
         d.commitLocalNba, d.commitExports, d.commitExportsSummary,
         d.pullTargets, d.pullTargetsSummary,
-        d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, warmupCal, t, waitPrevP3);
+        d.replayGate, d.roundDirty, d.shadowHooks, sampleProf, doDump, warmupCal, t, prevAsyncSeq);
 }
 
 bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::uint64_t eval,
@@ -7319,8 +7334,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
         const auto curPoolEpoch = pool.currentEpoch();
         const auto curPoolGen = pool.generation();
         if (__builtin_expect(curPoolGen != lastPoolGen_ || curPoolEpoch < lastPoolSeq_ ||
-                             (curPoolEpoch & UINT64_C(0xffffffff)) >= UINT64_C(0xfffffffe) ||
-                             curPoolEpoch >= (UINT64_C(1) << 44), 0)) {
+                             (curPoolEpoch >> 32) != (lastPoolSeq_ >> 32) ||
+                             static_cast<std::uint32_t>(curPoolEpoch) == UINT32_MAX, 0)) {
             pool.quiesceHierFast();
             resetBarriersAndProgress();
             lastPoolGen_ = curPoolGen;
@@ -7593,7 +7608,7 @@ void ComputePlan::initPolicy(const ThreadPool& pool, Mode mode, bool freezeSched
     frozenPolicy_ = options.freeze.value_or(freezeSchedule);
     if (frozenPolicy_) nextSample_ = UINT64_MAX;
     fuseNba_ = options.fuseNba;
-    oooWindow_ = std::min(12U, options.oooWindow);
+    oooWindow_ = std::min(12U, options.oooWindow.value_or(12U));
     xccdPriorityBonus_ = options.crossCcdPriorityBonus;
     dumpMode_ = mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
     if (!options.taskPath.empty()) {

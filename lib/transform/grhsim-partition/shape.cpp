@@ -3453,7 +3453,15 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     continue;
                 }
                 const uint64_t rawBytes = storageBytesOf(st.type);
-                const uint32_t trueBytes = static_cast<uint32_t>(std::min<uint64_t>(rawBytes, UINT32_MAX));
+                // ShadowCopyDesc::bytesAndFlags encodes byte length in the low 31 bits (bit 31 is kAnchorBit).
+                // Exclude zero-sized or >= 2 GiB states from the shadow plan so their byte count never truncates.
+                constexpr uint64_t kMaxShadowCopyBytes = 0x7fffffffULL;
+                if (rawBytes == 0 || rawBytes > kMaxShadowCopyBytes) {
+                    allShadowed = false;
+                    if (!ports[i].empty()) allAnchors = false;
+                    continue;
+                }
+                const uint32_t trueBytes = static_cast<uint32_t>(rawBytes);
                 const double tr = hasShadowGuide ? guideModel->stateToggleRatePerCycle(row.declaration) : 0.05;
                 // Cycle-equivalent pull weight: dynamic memcpy + descriptor cost + static footprint/scan floor.
                 const double physW = tr * (12.0 + double(trueBytes) / 16.0) + 1.5 + double(trueBytes) / 1024.0;

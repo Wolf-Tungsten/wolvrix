@@ -1687,8 +1687,8 @@ struct WakeHintPlan {
     }
 
     // Returns {pHotEstimate, pColdUpperBound} across compute slot span [slotBegin, slotEnd).
-    // Uses Frechet-bounded correlated union so correlated low-prob slots do not false-promote to hot,
-    // while pColdUpperBound is an upper bound across all workloads so multi-WL hot spans never false-cold.
+    // Uses a max/independence blend for pHotEstimate and an independence union across max workload
+    // wake probabilities for pColdUpperBound so multi-WL hot spans avoid false-cold classification.
     std::pair<float, float> spanProbs(std::size_t slotBegin, std::size_t slotEnd) const noexcept {
         if (!enabled || slotBegin >= computeSlots.size()) return {0.0f, 1.0f};
         slotEnd = std::min(slotEnd, computeSlots.size());
@@ -6597,8 +6597,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         eval.insert(eval.end(), {
             "    if (need_event_) {",
             "        need_event_ = false;",
-            "        has_event = p_event();",
         });
+        if (model.simThreads > 1)
+            eval.emplace_back("        mt_pool_.quiesceHierFast();");
+        eval.emplace_back("        has_event = p_event();");
         if (model.hasStateShadows && shape.activity.transfers &&
             shape.activity.transfers->shadowPlan.eventWritesShadowed) {
             eval.emplace_back("        sync_shadows();");

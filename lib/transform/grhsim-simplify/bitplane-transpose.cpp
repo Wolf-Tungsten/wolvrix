@@ -2218,14 +2218,15 @@ bool transposeBitPlanes(Graph& graph, std::size_t threads, bool keepDeclared)
                     }
                 }
                 if (finalRest.size() >= minLanes) {
-                    // Sort deterministically by (numeric index hint, symbol name, decl index)
-                    // so entries_0..63 pack in natural index order.
+                    // Sort deterministically by (has numeric hint, numeric index hint, symbol name, decl index)
+                    // with a strict weak ordering so entries_0..63 pack in natural index order.
                     std::ranges::sort(finalRest, [&](std::size_t a, std::size_t b) {
                         const auto ia = extractTrailingIndexHint(states[candidates[a].stateIdx].name);
                         const auto ib = extractTrailingIndexHint(states[candidates[b].stateIdx].name);
-                        if (ia >= 0 && ib >= 0 && ia != ib) return ia < ib;
-                        return std::tie(states[candidates[a].stateIdx].name, candidates[a].decl.index) <
-                               std::tie(states[candidates[b].stateIdx].name, candidates[b].decl.index);
+                        return std::tuple{ia < 0, ia, std::string_view(states[candidates[a].stateIdx].name),
+                                          candidates[a].decl.index} <
+                               std::tuple{ib < 0, ib, std::string_view(states[candidates[b].stateIdx].name),
+                                          candidates[b].decl.index};
                     });
                     buckets.push_back({std::move(finalRest), false});
                 }

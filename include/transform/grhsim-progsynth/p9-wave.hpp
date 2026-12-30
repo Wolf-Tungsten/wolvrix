@@ -100,6 +100,7 @@ struct ByteOperand {
     AffineByteRef ref;
     std::string ident;
     std::uint8_t constVal = 0;
+    bool narrowedToU8 = false;
 
     bool isScalar() const noexcept { return kind == Kind::ScalarIdent || kind == Kind::ConstByte; }
 };
@@ -119,7 +120,14 @@ inline bool isBytePredicateOperand(std::string_view token, const ByteOperand& op
     constexpr std::string_view byteCast = "static_cast<std::uint8_t>(";
     if (token.starts_with(byteCast) && token.ends_with(')')) {
         const auto inner = stripOuterParens(token.substr(byteCast.size(), token.size() - byteCast.size() - 1));
-        return !inner.starts_with("static_cast<");
+        if (inner.starts_with("static_cast<")) return false;
+        if (operand.kind == ByteOperand::Kind::Ref) return isByteRef(operand.ref, bytePools);
+        if (operand.kind == ByteOperand::Kind::ScalarIdent) return operand.narrowedToU8;
+        if (operand.kind == ByteOperand::Kind::ConstByte) {
+            const auto value = parseUintLit(inner);
+            return value && *value <= 0xffU;
+        }
+        return false;
     }
     if (token.starts_with("static_cast<")) return false;
     if (operand.kind == ByteOperand::Kind::Ref) return isByteRef(operand.ref, bytePools);
@@ -246,7 +254,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         if (!rhs.starts_with("static_cast<std::uint8_t>(")) continue;
         auto inner = unwrapStaticCast(rhs);
         if (auto ref = parseAffineByteRef(inner)) {
-            loadMap[lhsStr] = LoadDef{std::move(*ref), i};
+            if (isByteRef(*ref, bytePools)) loadMap[lhsStr] = LoadDef{std::move(*ref), i};
             continue;
         }
         // `(~(v)) & 0x1ULL`
@@ -300,13 +308,23 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                                 std::vector<std::size_t>& ownedS,
                                 std::vector<std::string>& ownedV,
                                 bool resolveLoadToRef) -> ByteOperand {
-        tok = unwrapStaticCast(tok);
+        tok = stripOuterParens(tok);
+        bool narrowedToU8 = false;
+        constexpr std::string_view kU8Cast = "static_cast<std::uint8_t>(";
+        if (tok.starts_with(kU8Cast) && tok.ends_with(')')) {
+            const auto inner = stripOuterParens(tok.substr(kU8Cast.size(), tok.size() - kU8Cast.size() - 1));
+            if (inner.starts_with("static_cast<")) return {};
+            narrowedToU8 = true;
+            tok = inner;
+        } else {
+            tok = unwrapStaticCast(tok);
+        }
         if (auto lit = parseUintLit(tok)) {
             if (*lit > 0xFFULL) return {};
-            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit)};
+            return ByteOperand{ByteOperand::Kind::ConstByte, {}, "", static_cast<std::uint8_t>(*lit), false};
         }
         if (auto ref = parseAffineByteRef(tok)) {
-            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0};
+            return ByteOperand{ByteOperand::Kind::Ref, std::move(*ref), "", 0, narrowedToU8};
         }
         if (isValidIdentSv(tok)) {
             const std::string s(tok);
@@ -318,11 +336,11 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
                             ownedS.push_back(it->second.stmtIdx);
                             ownedV.push_back(s);
                         }
-                        return ByteOperand{ByteOperand::Kind::Ref, it->second.ref, s, 0};
+                        return ByteOperand{ByteOperand::Kind::Ref, it->second.ref, s, 0, narrowedToU8};
                     }
                 }
             }
-            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, s, 0};
+            return ByteOperand{ByteOperand::Kind::ScalarIdent, {}, s, 0, narrowedToU8};
         }
         return {};
     };
@@ -596,16 +614,18 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
 
         // 4. Unary `!= 0` / `== 0`
         if (rhsRaw.ends_with(" != 0")) {
-            auto opA = parseByteOperand(rhsRaw.substr(0, rhsRaw.size() - 5), i, lane.ownedStmts, lane.ownedVars, true);
-            if (opA.kind == ByteOperand::Kind::Ref) {
+            const auto argTok = trimSv(rhsRaw.substr(0, rhsRaw.size() - 5));
+            auto opA = parseByteOperand(argTok, i, lane.ownedStmts, lane.ownedVars, true);
+            if (opA.kind == ByteOperand::Kind::Ref && isBytePredicateOperand(argTok, opA, bytePools)) {
                 lane.op = ParsedPubLane::Op::NeZero;
                 lane.a = std::move(opA);
                 return lane;
             }
         }
         if (rhsRaw.ends_with(" == 0")) {
-            auto opA = parseByteOperand(rhsRaw.substr(0, rhsRaw.size() - 5), i, lane.ownedStmts, lane.ownedVars, true);
-            if (opA.kind == ByteOperand::Kind::Ref) {
+            const auto argTok = trimSv(rhsRaw.substr(0, rhsRaw.size() - 5));
+            auto opA = parseByteOperand(argTok, i, lane.ownedStmts, lane.ownedVars, true);
+            if (opA.kind == ByteOperand::Kind::Ref && isBytePredicateOperand(argTok, opA, bytePools)) {
                 lane.op = ParsedPubLane::Op::EqZero;
                 lane.a = std::move(opA);
                 return lane;
@@ -829,9 +849,9 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
     auto emitRawScalarVal = [](const ByteOperand& op) -> std::string {
         if (op.kind == ByteOperand::Kind::ConstByte)
             return "static_cast<std::uint8_t>(" + std::to_string(op.constVal) + "U)";
-        if (op.kind == ByteOperand::Kind::ScalarIdent)
-            return op.ident;
-        return "(*(" + op.ref.emitPtrAt(op.ref.offset) + "))";
+        const std::string expr = (op.kind == ByteOperand::Kind::ScalarIdent)
+            ? op.ident : ("(*(" + op.ref.emitPtrAt(op.ref.offset) + "))");
+        return op.narrowedToU8 ? ("static_cast<std::uint8_t>(" + expr + ")") : expr;
     };
 
     std::unordered_set<std::string> deadVars;
@@ -1024,7 +1044,7 @@ inline bool runVectorPublishPass(std::vector<emit::ModelStatement>& stmts,
         auto addVpScalarCheck = [&](bool isVec, const ByteOperand& op, const std::string& sName) {
             if (!isVec && (op.kind == ByteOperand::Kind::ScalarIdent || op.kind == ByteOperand::Kind::Ref)) {
                 if (!vpWidthCond.empty()) vpWidthCond += " && ";
-                vpWidthCond += "sizeof(" + sName + ") == 1U";
+                vpWidthCond += "std::is_same_v<std::remove_cvref_t<decltype(" + sName + ")>, std::uint8_t>";
             }
         };
         if (f.op == ParsedPubLane::Op::EqByte) {

@@ -56,7 +56,7 @@ inline int stmtBraceDelta(std::string_view sv) noexcept {
 inline bool isMemoryPrefix(std::string_view tok) noexcept {
     return tok.starts_with("grh_storage_") || tok.starts_with("grh_state_") ||
            tok.starts_with("grh_shadow_") || tok == "active_" || tok == "grh_incoming_" ||
-           tok.starts_with("grh_bulk_") || tok == "frame" ||
+           tok.starts_with("grh_bulk_") || tok == "frame" || tok.starts_with("frame.") ||
            tok.starts_with("grh_pending_") || tok.starts_with("grh_log_") ||
            tok.starts_with("grh_dirty_") || tok.starts_with("grh_locals_");
 }
@@ -342,6 +342,12 @@ struct MemFootprint {
         return (lb == std::string_view::npos) ? exactRef : exactRef.substr(0, lb);
     }
 
+    static std::string_view rootOf(std::string_view ref) noexcept {
+        const auto b = baseOf(ref);
+        const auto dot = b.find('.');
+        return (dot == std::string_view::npos) ? b : b.substr(0, dot);
+    }
+
     void addExact(const std::string& ref) { exact.insert(ref); }
     void addWild(const std::string& base) { wild.insert(base); }
 
@@ -356,13 +362,23 @@ struct MemFootprint {
         if (allMem || o.allMem) return true;
         for (const auto& w : wild) {
             if (o.wild.contains(w)) return true;
+            const auto rw = rootOf(w);
+            if (rw != w && o.wild.contains(std::string(rw))) return true;
+        }
+        for (const auto& ow : o.wild) {
+            const auto rw = rootOf(ow);
+            if (rw != ow && wild.contains(std::string(rw))) return true;
         }
         for (const auto& e : exact) {
             if (o.exact.contains(e)) return true;
             if (o.wild.contains(std::string(baseOf(e)))) return true;
+            const auto re = rootOf(e);
+            if (o.wild.contains(std::string(re))) return true;
         }
         for (const auto& e : o.exact) {
             if (wild.contains(std::string(baseOf(e)))) return true;
+            const auto re = rootOf(e);
+            if (wild.contains(std::string(re))) return true;
         }
         return false;
     }
@@ -638,8 +654,16 @@ inline std::vector<std::string_view> splitAtomicClauses(std::string_view code) {
 
 inline StmtFootprint analyzeStatement(const emit::ModelStatement& st, int entryDepth) {
     StmtFootprint fp;
-    if (entryDepth != 0 || st.code.empty()) return fp;
-    if (stmtBraceDelta(st.code) != 0) return fp;
+    if (st.code.empty()) return fp;
+    if (entryDepth != 0 || stmtBraceDelta(st.code) != 0) {
+        // Non-top-level or brace-unbalanced statements are full movement barriers and
+        // must still record local variable reads so upstream SSA liveness is preserved.
+        fp.hasOpaqueEffect = true;
+        fp.memWrites.allMem = true;
+        fp.memReads.allMem = true;
+        collectExprReads(st.code, fp.localReads, fp.accumHardOps, fp.memReads);
+        return fp;
+    }
     fp.balanced = true;
 
     std::vector<std::string> emptyDecls;
@@ -652,6 +676,7 @@ inline StmtFootprint analyzeStatement(const emit::ModelStatement& st, int entryD
         fp.hasOpaqueEffect = true;
         fp.memWrites.allMem = true;
         fp.memReads.allMem = true;
+        collectExprReads(st.code, fp.localReads, fp.accumHardOps, fp.memReads);
         return fp;
     }
 
@@ -967,8 +992,10 @@ inline StmtFootprint analyzeStatement(const emit::ModelStatement& st, int entryD
             } else if (isFunctionLocalPrefix(lhsBase) && !blockDeclaredVars.contains(std::string(lhsBase))) {
                 fp.localWrites.emplace(lhsBase);
                 if (asgn->op != "=") fp.localReads.emplace(lhsBase);
-            } else {
-                if (!isOuterBlock) allLinesUnderstoodForPurity = false;
+            } else if (!blockDeclaredVars.contains(std::string(lhsBase))) {
+                allLinesUnderstoodForPurity = false;
+                fp.hasOpaqueEffect = true;
+                fp.memWrites.allMem = true;
             }
             continue;
         }
@@ -1165,25 +1192,49 @@ struct ParsedBitAndCand {
     std::string_view coneExpr;
 };
 
+inline bool isNonTrappingBitAndCone(std::string_view sv) noexcept {
+    // Mode 1B evaluates the root `gate & cone` unconditionally even when gated local defs are skipped
+    // (staying zero-initialized), so never allow division/modulo/shift/indexing in `cone`.
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
+        if (c == '/' || c == '%' || c == '[' || c == ']') return false;
+        if (c == '<' && i + 1 < sv.size() && sv[i + 1] == '<') return false;
+        if (c == '>' && i + 1 < sv.size() && sv[i + 1] == '>') return false;
+        if (c == '-' && i + 1 < sv.size() && sv[i + 1] == '>') return false;
+    }
+    return true;
+}
+
 inline std::vector<ParsedBitAndCand> parseTopBitAnd(std::string_view expr) {
     std::vector<ParsedBitAndCand> out;
     expr = unwrapUintCastW16(expr);
 
-    // Strip optional outer `((...) & <constMask>)`.
+    // Strip optional outer `((...) & <constMask>)`, verifying `&` is genuinely the root
+    // operator (no lower-precedence `|`, `^`, `||`, `&&`, `?:`, `,` at paren depth 0).
     auto splitTopAmp = [](std::string_view s) -> std::optional<std::pair<std::string_view, std::string_view>> {
         int par = 0;
         std::size_t ampPos = std::string_view::npos;
         std::size_t count = 0;
-        for (std::size_t i = 0; i + 2 < s.size(); ++i) {
-            if (s[i] == '(') ++par;
-            else if (s[i] == ')') --par;
-            else if (par == 0 && s.substr(i, 3) == " & ") {
-                ampPos = i;
-                ++count;
-                i += 2;
+        for (std::size_t i = 0; i < s.size(); ++i) {
+            const char c = s[i];
+            if (c == '(' || c == '[') ++par;
+            else if (c == ')' || c == ']') {
+                if (--par < 0) return std::nullopt;
+            } else if (par == 0) {
+                if (c == '|' || c == '^' || c == '?' || c == ':' || c == ',')
+                    return std::nullopt;
+                if (c == '&') {
+                    if (i + 1 < s.size() && s[i + 1] == '&') return std::nullopt;
+                    if (i > 0 && i + 2 < s.size() && s[i - 1] == ' ' && s[i + 1] == ' ') {
+                        ampPos = i - 1;
+                        ++count;
+                    } else {
+                        return std::nullopt;
+                    }
+                }
             }
         }
-        if (count != 1U || ampPos == std::string_view::npos) return std::nullopt;
+        if (par != 0 || count != 1U || ampPos == std::string_view::npos) return std::nullopt;
         return std::make_pair(stripOuterParens(s.substr(0, ampPos)), stripOuterParens(s.substr(ampPos + 3)));
     };
 
@@ -1415,6 +1466,7 @@ inline void extractGatedRoots(std::size_t idx,
         // Kind 3 (local): `grh_l_Y = P & cone;`
         if (rhs.find(" & ") != std::string_view::npos) {
             for (const auto& cand : parseTopBitAnd(rhs)) {
+                if (!isNonTrappingBitAndCone(cand.coneExpr)) continue;
                 GatedRoot r;
                 r.stmtIdx = idx;
                 r.kind = GatedRootKind::LocalBitAnd;
@@ -1539,6 +1591,7 @@ inline void extractGatedRoots(std::size_t idx,
             const bool isZeroPub = tailLocals.empty() &&
                 parseZeroIdempotentPublishTail(lines, dstRef, skipCost, dummy);
             for (const auto& cand : parseTopBitAnd(nextRhs)) {
+                if (!isNonTrappingBitAndCone(cand.coneExpr)) continue;
                 GatedRoot r;
                 r.stmtIdx = idx;
                 r.predAtom = cand.predAtom;

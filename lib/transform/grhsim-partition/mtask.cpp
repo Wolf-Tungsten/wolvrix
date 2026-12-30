@@ -38,6 +38,31 @@
 
 namespace wolvrix::lib::transform::partition {
 
+static bool validateKm1Inputs(
+    std::size_t numVertices,
+    std::span<const std::size_t> hyperedgeOffsets,
+    std::span<const std::uint32_t> pins,
+    std::span<const std::int32_t> edgeWeights,
+    std::span<const std::int32_t> vertexWeights,
+    std::size_t numBlocks,
+    double imbalance,
+    std::string& error) {
+    if (!std::isfinite(imbalance) ||
+        numBlocks > (std::size_t{1} << 30) ||
+        numVertices > (std::size_t{1} << 30) ||
+        edgeWeights.size() > (std::size_t{1} << 30) ||
+        pins.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max() / 2) ||
+        vertexWeights.size() != numVertices ||
+        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
+        hyperedgeOffsets.front() != 0 ||
+        hyperedgeOffsets.back() != pins.size() ||
+        !std::ranges::is_sorted(hyperedgeOffsets)) {
+        error = "Invalid hypergraph buffer dimensions";
+        return false;
+    }
+    return true;
+}
+
 std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
     std::size_t numVertices,
     std::span<const std::size_t> hyperedgeOffsets,
@@ -54,34 +79,14 @@ std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
         return std::vector<std::uint32_t>{};
     if (numBlocks <= 1)
         return std::vector<std::uint32_t>(numVertices, 0);
-    if (numVertices < numBlocks || edgeWeights.empty()) {
-        if (vertexWeights.size() != numVertices) {
-            error = "Invalid hypergraph buffer dimensions";
-            return std::nullopt;
-        }
-        std::vector<std::size_t> order(numVertices);
-        std::iota(order.begin(), order.end(), 0);
-        std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
-            return vertexWeights[a] > vertexWeights[b];
-        });
-        std::vector<std::uint64_t> load(numBlocks, 0);
-        std::vector<std::uint32_t> part(numVertices, 0);
-        for (auto v : order) {
-            std::size_t best = 0;
-            for (std::size_t b = 1; b < numBlocks; ++b)
-                if (load[b] < load[best])
-                    best = b;
-            part[v] = static_cast<std::uint32_t>(best);
-            load[best] += static_cast<std::uint64_t>(std::max<std::int32_t>(1, vertexWeights[v]));
-        }
-        return part;
-    }
-    if (hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
-        hyperedgeOffsets.front() != 0 ||
-        hyperedgeOffsets.back() != pins.size() ||
-        vertexWeights.size() != numVertices) {
-        error = "Invalid hypergraph buffer dimensions";
+    if (!validateKm1Inputs(numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+                           numBlocks, imbalance, error)) {
         return std::nullopt;
+    }
+    if (numVertices < numBlocks || edgeWeights.empty()) {
+        return nativePartitionHypergraphKm1(
+            numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+            numBlocks, imbalance, seed, solverThreads, error);
     }
     if (core::generationFlag("mtask-debug")) {
         std::fprintf(stderr, "[mtask-dbg-km1] backend=native nv=%zu ne=%zu pins=%zu k=%zu eps=%.4f seed=%zu\n",
@@ -109,10 +114,8 @@ std::optional<std::vector<std::uint32_t>> improvePartitionHypergraphKm1(
     if (numBlocks <= 1 || numVertices == 0)
         return std::vector<std::uint32_t>(numVertices, 0);
     if (initialPartition.size() != numVertices ||
-        hyperedgeOffsets.size() != edgeWeights.size() + 1 ||
-        hyperedgeOffsets.front() != 0 ||
-        hyperedgeOffsets.back() != pins.size() ||
-        vertexWeights.size() != numVertices) {
+        !validateKm1Inputs(numVertices, hyperedgeOffsets, pins, edgeWeights, vertexWeights,
+                           numBlocks, imbalance, error)) {
         error = "Invalid warm-start hypergraph buffer dimensions";
         return std::nullopt;
     }

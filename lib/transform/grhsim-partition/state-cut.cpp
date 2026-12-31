@@ -2578,38 +2578,16 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     const bool staticL2 = staticL1 && core::generationFlag("static-predef-l2", true);
     const bool useLegacyGuideCosts = useGuide && !staticL1;
     std::shared_ptr<StaticPredefModel> staticModel;
-    std::shared_ptr<StaticPredefModel> observer;
-    if (wantHier && core::generationFlag("static-predef-observe")) {
-        observer = std::make_shared<StaticPredefModel>();
-        observer->w2Activity = true;
-        observer->shared.resize(size);
-        observer->uncertain.resize(size);
-        observer->observedDepth.resize(size);
-        auto observed = buildStaticFeatures(graph, schedule, size, *observer);
-        evaluateStaticActivity(graph, schedule, size, observed, *observer);
-    }
     StaticPlacement placement;
     if (staticL1) {
         staticModel = std::make_shared<StaticPredefModel>();
-        const bool w2 = staticL2 && !core::generationOption("warmstart-allow-coloc") &&
+        // Explicit warm-start tuning retains the original activity-based refinement.
+        staticModel->liveFirst = staticL2 && !core::generationOption("warmstart-allow-coloc") &&
             !core::generationOption("warmstart-max-export-growth") && !core::generationOption("warmstart-max-moves") &&
             !core::generationOption("warmstart-max-oprep-growth") && !core::generationOption("warmstart-max-rbits-growth") &&
             !core::generationOption("warmstart-target-ratio-pct");
-        // Activity and live-first refinement remain opt-in until the
-        // traffic and peak-commit promotion checks pass across cuts.
-        staticModel->w2Activity = w2 && core::generationFlag("static-predef-w2-activity", false);
-        staticModel->w2Refine = w2 && core::generationFlag("static-predef-w2-refine", false);
-        staticModel->w2Split = w2 && core::generationFlag("static-predef-w2-split", false);
         placement.features = buildStaticFeatures(graph, schedule, size, *staticModel);
         if (staticL2) evaluateStaticActivity(graph, schedule, size, placement.features, *staticModel);
-        if (staticModel->w2Split) {
-            uint64_t body = 0, live = 0;
-            for (auto op : units) {
-                body += staticModel->bodyQ[op.index];
-                live += staticModel->liveQ[op.index];
-            }
-            staticModel->splitScale = std::clamp(double(live) / std::max<uint64_t>(1, body), 0.125, 1.0);
-        }
         placement.readState.assign(size, none);
     }
     guide::RepCutScenarioTable scenTbl;
@@ -2689,11 +2667,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             if (!def || !compute[def.index]) continue;
             inputs[i].push_back(def.index);
             token = tie(token, producer[def.index]);
-        }
-        if (observer) {
-            auto& depth = observer->observedDepth[i];
-            for (auto d : inputs[i]) depth = std::max(depth, observer->observedDepth[d]);
-            depth += observer->liveQ[i];
         }
         if (staticL1) {
             auto& f = placement.features;
@@ -2904,7 +2877,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     std::unordered_map<Indices, uint64_t, KeyHash> weights;
     std::vector<const Indices*> consumerSets;
-    if (staticModel && staticModel->w2Refine) consumerSets.resize(size);
+    if (staticModel && staticModel->liveFirst) consumerSets.resize(size);
     std::vector<bool> saturated(size);
     const std::size_t satCap = (staticL1 || useLegacyGuideCosts) ? 128u : 64u;
     const std::size_t dedupCap = (staticL1 || useLegacyGuideCosts) ? 512u : 256u;
@@ -2914,7 +2887,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         auto& dst = users[i];
         unique(dst);
         saturated[i] = saturated[i] || dst.size() > satCap;
-        if (observer) observer->shared[i] = saturated[i] || dst.size() > 1;
         if (staticL1) {
             if (saturated[i]) {
                 ++placement.satOps;
@@ -3002,9 +2974,9 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 info.liveDepth = std::max(info.liveDepth, placement.features.liveDepthQ[i]);
             }
         }
-        if (staticModel->w2Refine) {
-            placement.units = units;
-            placement.liveMegas(*staticModel, p, hierGeom->lanesPerIsland, consumerSets, inputs);
+        placement.units = units;
+        if (staticModel->liveFirst) {
+            placement.detectLiveMegas(*staticModel, p, hierGeom->lanesPerIsland, consumerSets, inputs);
             std::vector<const Indices*>{}.swap(consumerSets);
         } else placement.detectMega(p, staticModel->activityEnabled);
         // The refiner only needs depth and width stress after vertex scoring.
@@ -3012,7 +2984,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         Indices{}.swap(f.opCodeUnits);
         std::vector<uint8_t>{}.swap(f.opLimbHeavy);
         std::vector<uint8_t>{}.swap(f.opIndexed);
-        if (!staticModel->w2Refine) std::vector<uint64_t>{}.swap(f.liveDepthQ);
+        if (!staticModel->liveFirst) std::vector<uint64_t>{}.swap(f.liveDepthQ);
         for (uint32_t sid = 0; sid < placement.states.size(); ++sid) {
             auto& pins = placement.readers[sid];
             if (placement.readersSat[sid]) continue;
@@ -3215,7 +3187,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     Closures closure(inputs, cost, roots, part, p);
     if (staticL1) {
-        placement.units = units;
         const auto stats = closure.refineStatic(part, h, placement, *staticModel, hierGeom->lanesPerIsland);
         if (core::generationFlag("mtask-debug"))
             logStaticPlacement(schedule, h, part, placement, *staticModel, *hierGeom, stats, useGuide);
@@ -3739,7 +3710,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 canonOrigRes.resize(local.index + 1);
             }
             if (staticModel) staticModel->inherit(canonOrigOp[i], local);
-            if (observer) observer->inherit(canonOrigOp[i], local);
             canonOrigOp[local.index] = op;
             canonOrigRes[local.index] = out;
             if (inheritGuide)
@@ -3962,7 +3932,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                             if (mClone.index >= cut.operation.size()) cut.operation.resize(mClone.index + 1);
                             cut.operation[mClone.index] = isl;
                             if (staticModel) staticModel->inherit(canonOrigOp[m.index], mClone);
-                            if (observer) observer->inherit(canonOrigOp[m.index], mClone);
                             if (inheritGuide && m.index < canonOrigOp.size() && canonOrigOp[m.index] && canonOrigRes[m.index])
                                 clonedRecords.push_back({canonOrigOp[m.index], mClone, canonOrigRes[m.index], mCopy});
                             repl.emplace(mOut, mCopy);
@@ -3990,7 +3959,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         }
     }
     cut.staticPredef = std::move(staticModel);
-    cut.staticObserver = std::move(observer);
     if (wantHier) schedule.copies.clear();
     if (inheritGuide && !clonedRecords.empty()) {
         std::size_t maxOpIdx = 0, maxValIdx = 0;

@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-namespace wolvrix::lib::transform::emit { struct Shape; }
 namespace wolvrix::lib::transform::detail { struct HyperGraph; }
 
 namespace wolvrix::lib::transform::partition {
@@ -30,11 +29,7 @@ struct StaticStateInfo : StaticStatePrice {
 // Indexed by operation. Costs are Q8 and probabilities use 65535 for unity.
 struct StaticPredefModel {
     bool activityEnabled = false;
-    bool w2Activity = false, w2Refine = false, w2Split = false;
-    double splitScale = 1;
-    // Allocated only by the independent frozen-cut observer.
-    std::vector<uint64_t> observedDepth;
-    std::vector<uint8_t> shared, uncertain;
+    bool liveFirst = false;
     std::vector<uint32_t> bodyQ, liveQ;
     std::vector<uint16_t> wakeQ, enableQ, stateToggleQ;
     std::vector<uint32_t> stateWriters;
@@ -50,31 +45,17 @@ struct StaticPredefModel {
     void inherit(core::OperationId original, core::OperationId clone);
 };
 
-// Tree discovery is in model units. Waits, dispatch and publication stay in ticks.
-struct StaticSplitPolicy {
-    bool enabled;
-    double rho;
-    explicit StaticSplitPolicy(const StaticPredefModel* m)
-        : enabled(m && m->w2Split), rho(enabled ? m->splitScale : 1) {}
-    double margin(bool hot, bool mega, bool wide) const noexcept;
-    static double overhead(bool mega, unsigned ways, unsigned values, unsigned bytes) noexcept;
-    static double gain(double start, double ticks, double release, double last,
-                       double overhead, double residual) noexcept;
-};
-
 struct StaticCutFeatures {
     std::vector<uint32_t> wideQ, opCodeUnits;
     std::vector<uint8_t> opLimbHeavy, opIndexed;
     std::vector<uint64_t> depthQ, liveDepthQ;
     std::size_t sanitized = 0;
-    unsigned sweeps = 0;
-    double densityResidual = 0, cellResidual = 0;
     double featureMs = 0, activityMs = 0, activityResidual = 0;
     double wakeMean = 1, wakeP10 = 1, wakeP50 = 1, wakeP90 = 1;
 };
 
 void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule& schedule,
-                     std::span<const uint32_t> localIndex, const emit::Shape* shape = nullptr);
+                     std::span<const uint32_t> localIndex);
 uint64_t storageBytesOf(const core::LogicalType& type) noexcept;
 StaticStatePrice priceStaticState(const core::LogicalType& type, uint32_t writers,
                                   double toggleRate, bool provenImmutable = false) noexcept;
@@ -98,20 +79,18 @@ struct StaticVertex {
 using StaticIndices = std::vector<uint32_t>;
 struct SharedCone {
     StaticIndices consumers;
-    uint64_t bodyQ, liveQ, liveDepthQ;
+    uint64_t liveQ, liveDepthQ;
     uint32_t representative;
     double mass;
 };
 struct StaticPlacement {
-    std::vector<SharedCone> cones;
-    uint64_t liveScale = 1, liveMax = 0;
-    void liveMegas(const StaticPredefModel& model, uint32_t p, uint32_t lanes,
-                   std::span<const StaticIndices* const> sets, const std::vector<StaticIndices>& inputs);
     StaticCutFeatures features;
     std::vector<StaticVertex> vertices;
     std::vector<StaticStateInfo> states;
     std::span<const core::OperationId> units;
     StaticIndices declToSid, readState, mega;
+    std::vector<SharedCone> cones;
+    uint64_t liveScale = 1, liveMax = 0;
     std::vector<StaticIndices> readers;
     std::vector<uint8_t> readersSat;
     uint64_t satMass = 0;
@@ -120,6 +99,8 @@ struct StaticPlacement {
 
     void accumulate(const StaticPredefModel& model, uint32_t op, std::span<const uint32_t> dst);
     void detectMega(uint32_t p, bool activity);
+    void detectLiveMegas(const StaticPredefModel& model, uint32_t p, uint32_t lanes,
+                         std::span<const StaticIndices* const> sets, const std::vector<StaticIndices>& inputs);
     void admitGiants(const Schedule& schedule, uint32_t p, const StaticIndices& body,
                      const std::vector<StaticIndices>& inputs, const StaticIndices& vertex,
                      const std::vector<std::pair<uint32_t, uint32_t>>& outputs,

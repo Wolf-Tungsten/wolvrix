@@ -5,7 +5,6 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
-#include "transform/grhsim-emit/shape.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -82,11 +81,6 @@ void StaticPredefModel::inherit(OperationId original, OperationId clone) {
     copy(enableQ, uint16_t{65535});
     copy(stateToggleQ, uint16_t{6554});
     copy(stateWriters, 1u);
-    if (!observedDepth.empty()) {
-        copy(observedDepth, uint64_t{0});
-        copy(shared, uint8_t{0});
-        copy(uncertain, uint8_t{0});
-    }
 }
 
 uint64_t storageBytesOf(const core::LogicalType& lt) noexcept {
@@ -208,31 +202,10 @@ OpCost classifyOp(const core::Graph& graph, OperationId op) {
 } // namespace
 
 void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule& schedule,
-                     std::span<const uint32_t> localIndex, const emit::Shape* shape) {
+                     std::span<const uint32_t> localIndex) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error(std::string("Cannot open -gen-static-predef-dump: ") + path);
     const auto& cut = *schedule.stateCut;
-    const auto* observer = cut.staticObserver.get();
-    std::ofstream details;
-    struct BoundaryStats { uint64_t inputs = 0, bytes = 0; };
-    std::vector<BoundaryStats> boundary;
-    if (observer) {
-        details.open(std::string(path) + ".w2");
-        if (!details) throw std::runtime_error("Cannot open static observation file");
-        details << "island\ttask\tliveQ\tprivateLiveQ\tsharedLiveQ\tdepthQ\tsegments\tguarded\tinputs\tbytes"
-                   "\tdispatch\tfixed\tthread\tstep";
-        for (auto prefix : {"N", "W", "W2", "Floor", "Unknown"})
-            for (auto group : groups)
-                for (auto suffix : {"_64", "_256", "_wide"})
-                    details << '\t' << prefix << '_' << group.name << suffix;
-        details << '\n';
-        boundary.resize(schedule.nodes.size());
-        for (const auto& b : schedule.boundaries) {
-            for (auto id : b.consumers) if (id < boundary.size()) ++boundary[id].inputs;
-            if (b.producer < boundary.size())
-                boundary[b.producer].bytes += storageBytesOf(graph.valueLogicalType(b.value));
-        }
-    }
     out << "island\ttask\tops\temission\tbodyQ\twideQ\tliveQ\twriters\treadStates\twrittenStates";
     for (auto group : groups)
         for (auto suffix : {"_64", "_256", "_wide"}) out << '\t' << group.name << suffix;
@@ -244,38 +217,11 @@ void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule&
             uint64_t ops = 0, emission = 0, body = 0, wide = 0, live = 0, writers = 0;
             std::array<uint64_t, 3 * std::size(groups)> hist{};
             std::set<uint32_t> reads, writes;
-            std::array<std::array<double, 3 * std::size(groups)>, 4> sums{};
-            uint64_t observed = 0, shared = 0, depth = 0, segments = 0, guarded = 0, inputs = 0, bytes = 0;
             for (auto slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
-                const auto node = schedule.compute[slot];
-                if (observer) {
-                    if (shape) {
-                        const auto& layout = shape->nodeSegments.at(node);
-                        segments += layout.ends.size();
-                        guarded += layout.taskEnableBoundary ? layout.ends.size() :
-                            std::count_if(layout.callGuards.begin(), layout.callGuards.end(),
-                                          [](const auto& g) { return !g.empty(); });
-                    }
-                    inputs += boundary[node].inputs;
-                    bytes += boundary[node].bytes;
-                }
-                for (auto op : schedule.nodes[node].members) {
+                for (auto op : schedule.nodes[schedule.compute[slot]].members) {
                     const auto kind = graph.opKind(op);
                     const auto cost = classifyOp(graph, op);
-                    const auto index = 3 * std::size_t(cost.group) + cost.bucket;
-                    ++hist[index];
-                    if (observer) {
-                        const auto i = op.index;
-                        const auto published = observer->wakeProb(op);
-                        const auto raw = std::max(0., (published - 0.02) / 0.98);
-                        sums[0][index] += raw;
-                        sums[1][index] += raw * raw;
-                        sums[2][index] += published;
-                        if (observer->uncertain.at(i)) sums[3][index] += raw;
-                        observed += observer->liveQ.at(i);
-                        if (observer->shared.at(i)) shared += observer->liveQ[i];
-                        depth = std::max(depth, observer->observedDepth.at(i));
-                    }
+                    ++hist[3 * std::size_t(cost.group) + cost.bucket];
                     ++ops;
                     emission += guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
                     body += cost.bodyQ;
@@ -288,22 +234,12 @@ void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule&
                     } else if (isRead(kind)) reads.insert(stateDeclaration(graph, op).index);
                 }
             }
-            if (observer) {
-                details << c << '\t' << localIndex[id] << '\t' << observed << '\t' << observed - shared
-                        << '\t' << shared << '\t' << depth << '\t' << segments << '\t' << guarded
-                        << '\t' << inputs << '\t' << bytes << "\t1\t" << task.fixedWorker << '\t'
-                        << task.thread << '\t' << task.step;
-                for (auto count : hist) details << '\t' << count;
-                for (auto& row : sums) for (auto value : row) details << '\t' << value;
-                details << '\n';
-            }
             out << c << '\t' << localIndex[id] << '\t' << ops << '\t' << emission << '\t' << body
                 << '\t' << wide << '\t' << live << '\t' << writers << '\t' << reads.size() << '\t' << writes.size();
             for (auto count : hist) out << '\t' << count;
             out << '\n';
         }
     }
-    if (observer && !details.flush()) throw std::runtime_error("Cannot write static observation file");
     if (!out.flush()) throw std::runtime_error(std::string("Cannot write -gen-static-predef-dump: ") + path);
 }
 
@@ -372,9 +308,9 @@ void StaticPlacement::accumulate(const StaticPredefModel& model, uint32_t i, std
 
 // A power-of-two histogram with three mantissa bits. Cap individual votes
 // at the cost of a materialization so a single outlier cannot set the scale.
-void StaticPlacement::liveMegas(const StaticPredefModel& model, uint32_t p, uint32_t lanes,
-                                 std::span<const StaticIndices* const> sets,
-                                 const std::vector<StaticIndices>& inputs) {
+void StaticPlacement::detectLiveMegas(const StaticPredefModel& model, uint32_t p, uint32_t lanes,
+                                      std::span<const StaticIndices* const> sets,
+                                      const std::vector<StaticIndices>& inputs) {
     std::array<uint64_t, 65 * 8> hist{};
     uint64_t total = 0, votes = 0;
     for (auto op : units) {
@@ -412,7 +348,7 @@ void StaticPlacement::liveMegas(const StaticPredefModel& model, uint32_t p, uint
             parent[std::max(a, b)] = std::min(a, b);
         }
     }
-    struct Mass { uint64_t body = 0, live = 0, depth = 0; };
+    struct Mass { uint64_t live = 0, depth = 0; };
     std::vector<Mass> masses;
     StaticIndices index(sets.size(), none);
     for (auto op : units) if (sets[op.index]) {
@@ -423,7 +359,6 @@ void StaticPlacement::liveMegas(const StaticPredefModel& model, uint32_t p, uint
             masses.emplace_back();
         }
         auto& m = masses[j];
-        m.body += model.bodyQ[i];
         m.live += model.liveQ[i];
         m.depth = std::max(m.depth, features.liveDepthQ[i]);
     }
@@ -456,7 +391,7 @@ void StaticPlacement::liveMegas(const StaticPredefModel& model, uint32_t p, uint
         const auto i = candidates[j].id;
         if (candidates[j].shared) {
             const auto& m = masses[index[i]];
-            cones.push_back({*sets[i], m.body, m.live, m.depth, i, mass(m.live)});
+            cones.push_back({*sets[i], m.live, m.depth, i, mass(m.live)});
         } else {
             mega.push_back(i);
             vertices[i].mega = mass(vertices[i].privateLiveQ);
@@ -795,7 +730,7 @@ class StaticRefiner {
     double effective(uint32_t c, uint32_t k) const {
         const auto d = k == 1 && activity ? 1 : 0;
         const double w = islands[c].work[k];
-        if (model.w2Refine) return w / mean[k];
+        if (model.liveFirst) return w / mean[k];
         return (w + 0.2 * std::max(0.0, lanes * bins[c][d].depth(maxDepth[d]) - w)) / mean[k];
     }
 
@@ -808,16 +743,16 @@ class StaticRefiner {
         m.p3 = traffic.p3;
         // Width has little independent predictive value after calibration.
         // Keep it as a small stress term, outside source selection.
-        const auto pi = model.w2Refine ? std::array{0.10, 0.75, 0.025, 0.125}
-                      : activity       ? std::array{0.30, 0.55, 0.025, 0.125}
-                                       : std::array{0.85, 0.0, 0.025, 0.125};
+        const auto pi = model.liveFirst ? std::array{0.10, 0.75, 0.025, 0.125}
+                      : activity        ? std::array{0.30, 0.55, 0.025, 0.125}
+                                        : std::array{0.85, 0.0, 0.025, 0.125};
         double variance = 0, exposure = 0;
         for (uint32_t c = 0; c < p; ++c) {
             const auto& a = islands[c];
             m.active += a.active;
             m.work += a.work[0];
             m.live += a.work[1];
-            if (model.w2Refine) {
+            if (model.liveFirst) {
                 const double d = bins[c][1].depth(1);
                 exposure = std::max(exposure, effective(c, 1) + 0.15 * d);
             }
@@ -859,12 +794,14 @@ class StaticRefiner {
         const double rep = 0.5 * (norm(m.active, base.active) + norm(m.work, base.work));
         // Different islands can peak on body and live work. Reward reducing
         // either overload even when the other still sets the maximum.
-        m.objective = 0.60 * weighted + 0.50 * tail + (activity ? 8.0 : 0.15) * variance / p + 0.005 * m.collision
-                    + 0.06 * j2 + 0.14 * j3 + 1.50 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
-        if (model.w2Refine)
+        if (!model.liveFirst) {
+            m.objective = 0.60 * weighted + 0.50 * tail + (activity ? 8.0 : 0.15) * variance / p + 0.005 * m.collision
+                        + 0.06 * j2 + 0.14 * j3 + 1.50 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
+        } else {
             m.objective = 0.55 * weighted + 0.50 * tail + 6 * variance / p + 0.15 * exposure
                         + 0.025 * m.collision + 0.06 * j2 + 0.14 * j3 + 1.50 * rep
                         + 0.04 * norm(m.bytes, base.bytes, 4096);
+        }
         return m;
     }
 
@@ -885,10 +822,10 @@ class StaticRefiner {
             else if (m.exports > stats.limits[2]) ++stats.exp;
             else if (m.bits > stats.limits[3]) ++stats.bits;
             else ++stats.bytes;
-        } else if (model.w2Refine && (m.live - std::min(m.live, b.live) > b.live / 50 ||
-                                      m.peak2 - std::min(m.peak2, b.peak2) > b.peak2 / 10 ||
-                                      m.peak3 - std::min(m.peak3, b.peak3) > b.peak3 / 10)) ++stats.ops;
-        else if (m.skew[0] > std::max(model.w2Refine ? 1.25 : 1.12, b.peak[0]) ||
+        } else if (model.liveFirst && (m.live - std::min(m.live, b.live) > b.live / 50 ||
+                                       m.peak2 - std::min(m.peak2, b.peak2) > b.peak2 / 10 ||
+                                       m.peak3 - std::min(m.peak3, b.peak3) > b.peak3 / 10)) ++stats.ops;
+        else if (m.skew[0] > std::max(model.liveFirst ? 1.25 : 1.12, b.peak[0]) ||
                    (activity && m.skew[1] > std::max(1.10, b.peak[1]))) ++stats.ops;
         else if (m.objective >= stats.final.objective - 1e-7) ++stats.obj;
         else return true;
@@ -1080,7 +1017,7 @@ class StaticRefiner {
         const auto visits = stats.visits - before;
         if (phase == 0) stats.maxMegaVisits = std::max(stats.maxMegaVisits, visits);
         if (stats.abort != aborts) {
-            if (!model.w2Refine || moves.size() == 1)
+            if (!model.liveFirst || moves.size() == 1)
                 for (auto move : moves) aborted[move.vertex] = true;
         } else if (moves.size() == 1 && visits) {
             visitEstimate[moves.front().vertex] = visits;
@@ -1600,14 +1537,13 @@ public:
             sharedMass(cone, coneMasks.back(), true);
             megaNorm += cone.mass * cone.mass;
         }
-        megaNorm = std::max(model.w2Refine ? 1e-12 : 1., megaNorm);
+        megaNorm = std::max(model.liveFirst ? 1e-12 : 1., megaNorm);
         for (uint32_t v = 0; v < view.part.size(); ++v) {
             rootBin[v][0] = std::llround(63.0 * data.vertices[v].depth / maxDepth[0]);
-            rootBin[v][1] = std::llround(63.0 * data.vertices[v].liveDepth / maxDepth[1]);
-            if (model.w2Refine) {
+            if (model.liveFirst) {
                 const double r = std::min(2., double(data.vertices[v].liveDepth) / data.liveScale);
                 rootBin[v][1] = std::llround(63 * std::log1p(r) / std::log(3.));
-            }
+            } else rootBin[v][1] = std::llround(63.0 * data.vertices[v].liveDepth / maxDepth[1]);
             root(v, view.part[v], true);
         }
         for (uint32_t e = 0; e < graph.edges.size(); ++e)
@@ -1616,12 +1552,14 @@ public:
                 ++pins[std::size_t(e) * p + view.part[v]];
                 pinMask[e] |= bit(view.part[v]);
             }
-        const auto& depths = model.w2Refine ? data.features.liveDepthQ : data.features.depthQ;
-        const double maxD = depths.empty() ? 1 : std::max<uint64_t>(1, *std::max_element(depths.begin(), depths.end()));
+        const auto& depths = model.liveFirst ? data.features.liveDepthQ : data.features.depthQ;
+        const double maxD = model.liveFirst ? data.liveScale :
+            depths.empty() ? 1 : std::max<uint64_t>(1, *std::max_element(depths.begin(), depths.end()));
+        const auto& costsQ = model.liveFirst ? model.liveQ : model.bodyQ;
         for (uint32_t i = 0; i < view.members.size(); ++i) {
             units += view.members[i] != 0;
-            const double r = model.w2Refine ? std::min(1., double(depths[i]) / data.liveScale) : depths[i] / maxD;
-            depthWeight[i] = std::llround((model.w2Refine ? model.liveQ[i] : model.bodyQ[i]) * (1 + 2 * r * r));
+            const double r = std::min(1., depths[i] / maxD);
+            depthWeight[i] = std::llround(costsQ[i] * (1 + 2 * r * r));
             for (auto mask = view.members[i]; mask; mask &= mask - 1) {
                 const uint32_t c = std::countr_zero(mask);
                 account(i, c, true);
@@ -1663,9 +1601,9 @@ public:
                 aborted.assign(view.part.size(), false);
                 remaining = budget(phase, units, view.part.size());
                 switch (phase) {
-                case 0: model.w2Refine ? liveSearch(true) : relocateMega(); break;
+                case 0: model.liveFirst ? liveSearch(true) : relocateMega(); break;
                 case 1: groups(true); break;
-                case 2: model.w2Refine ? liveSearch(false) : balance(); break;
+                case 2: model.liveFirst ? liveSearch(false) : balance(); break;
                 case 3: groups(false); break;
                 case 4: pullBack(); break;
                 }
@@ -1710,13 +1648,11 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
                  predefined ? "predefined" : "empty", int(model.activityEnabled), p, geometry.lanesPerIsland,
                  schedule.units.size(), data.states.size(), body / 256.0, live / 256.0, f.wakeMean, f.wakeP10,
                  f.wakeP50, f.wakeP90, data.satOps, 100.0 * data.satMass / std::max<uint64_t>(1, body),
-                 f.sweeps, f.activityResidual, f.featureMs, f.activityMs, f.sanitized);
-    if (model.activityEnabled)
-        std::fprintf(stderr, "[mtask-dbg-wave2] flags=%d%d%d rho=%.4f densityResidual=%.5g cellResidual=%.5g "
-            "liveQ95=%.1f liveMax=%.1f private=%zu shared=%zu replicaReject=%zu P2=%.1f P3=%.1f\n",
-            int(model.w2Activity), int(model.w2Refine), int(model.w2Split), model.splitScale,
-            f.densityResidual, f.cellResidual, data.liveScale / 256., data.liveMax / 256.,
-            data.mega.size(), data.cones.size(), stats.replicaRejected, b.peak2 / 256., b.peak3 / 256.);
+                 model.activityEnabled ? 4u : 0u, f.activityResidual, f.featureMs, f.activityMs, f.sanitized);
+    if (model.liveFirst)
+        std::fprintf(stderr, "[mtask-dbg-static-live] liveQ95=%.1f liveMax=%.1f private=%zu shared=%zu "
+                     "replicaReject=%zu P2=%.1f P3=%.1f\n", data.liveScale / 256., data.liveMax / 256.,
+                     data.mega.size(), data.cones.size(), stats.replicaRejected, b.peak2 / 256., b.peak3 / 256.);
     for (const auto& cone : data.cones)
         std::fprintf(stderr, "[mtask-dbg-shared-mega] op=%u consumers=%zu live=%.1f mass=%.4f depth=%.1f\n",
             cone.representative, cone.consumers.size(), cone.liveQ / 256., cone.mass, cone.liveDepthQ / 256.);
@@ -1757,7 +1693,7 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
     for (std::size_t j = 0; j < std::min<std::size_t>(16, data.mega.size()); ++j) {
         const auto v = data.mega[j];
         const auto& x = data.vertices[v];
-        if (model.w2Refine) {
+        if (model.liveFirst) {
             std::fprintf(stderr, "[mtask-dbg-static-mega] v=%u isl=%u mass=%.4f privateLive=%.1f liveDepth=%.1f pinned=%d\n",
                          v, part[v], x.mega, x.privateLiveQ / 256., x.liveDepth / 256., int(x.pinned));
             continue;

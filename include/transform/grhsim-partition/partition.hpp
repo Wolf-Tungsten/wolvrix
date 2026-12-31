@@ -315,7 +315,6 @@ struct StaticPredefModel;
 // A slice has exclusive write access to its state even when it migrates.
 struct StateCut {
     std::shared_ptr<const StaticPredefModel> staticPredef;
-    std::shared_ptr<const StaticPredefModel> staticObserver; // Diagnostic only, never consulted by the planner.
     std::vector<uint32_t> operation, lane, owner;
     std::vector<uint64_t> closure, traffic;
     std::size_t sliceCount() const { return closure.size(); }

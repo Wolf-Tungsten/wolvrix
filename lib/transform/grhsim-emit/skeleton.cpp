@@ -4283,7 +4283,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
             if (const char* path = core::generationOption("static-predef-dump");
                 path && *path && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())))
-                partition::dumpStaticTasks(path, graph, schedule, localIndex);
+                partition::dumpStaticTasks(path, graph, schedule, localIndex, &shape);
             if (const char* dagPath = core::generationOption("emit-warmstart-dag");
                 dagPath && dagPath[0] != '\0' && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty()))) {
                 std::ofstream df(dagPath, std::ios::trunc);

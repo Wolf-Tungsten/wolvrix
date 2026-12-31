@@ -2,6 +2,7 @@
 #include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
+#include "dialect/grhsim/packed_logic.hpp"
 #include "grhsim-test-options.hpp"
 #include "grhsim_guide_fixture.hpp"
 #include "transform/grhsim-guide/size.hpp"
@@ -189,13 +190,18 @@ struct Result {
     bool operator==(const Result&) const = default;
 };
 
-Result run(const Files& files, Source src, int warm, int flags, int threads, bool hier = true, bool large = false) {
+Result run(const Files& files, Source src, int warm, int flags, int threads, bool hier = true, bool large = false,
+           unsigned wave = 7, bool tuning = false) {
     const bool traced = src == Source::BoolDiff || src == Source::Profile;
     const bool active = hier && !traced && !warm && (flags & 2);
     const TestGeneration opts{
         "-gen-hier-repcut=" + std::to_string(hier),
         "-gen-static-predef-l1=" + std::to_string(flags >> 1),
         "-gen-static-predef-l2=" + std::to_string(flags & 1),
+        "-gen-static-predef-w2-activity=" + std::to_string(wave & 1),
+        "-gen-static-predef-w2-refine=" + std::to_string((wave >> 1) & 1),
+        "-gen-static-predef-w2-split=" + std::to_string((wave >> 2) & 1),
+        tuning ? "-gen-warmstart-max-moves=10" : "-gen-static-predef-observe=0",
         "-gen-w13-tree-split=4", "-gen-island-scenario-sched=1",
         warm == 1 ? "-gen-warmstart-islands=" + (files.dir / "islands").string() :
         warm == 2 ? "-gen-warmstart-profile=" + (files.dir / "profile").string() : "-gen-island-clone=0"};
@@ -253,6 +259,9 @@ Result run(const Files& files, Source src, int warm, int flags, int threads, boo
     if (active) {
         const auto& costs = *s.stateCut->staticPredef;
         check(costs.activityEnabled == bool(flags & 1), "activity eligibility");
+        const auto expected = flags == 3 && !tuning ? wave : 0;
+        check(costs.w2Activity == bool(expected & 1) && costs.w2Refine == bool(expected & 2) &&
+              costs.w2Split == bool(expected & 4), "wave eligibility");
         if (!(flags & 1)) check(costs.liveQ == costs.bodyQ, "L1 costs changed");
         for (auto op : s.units) {
             check(op.index < costs.bodyQ.size() && costs.liveTicks(op) > 0 &&
@@ -330,6 +339,15 @@ void matrix() {
         for (int rep = 0; rep < 3; ++rep)
             check(ref == run(files, Source::Placement, 0, 2, threads, true, true), "thread determinism");
     check(ref == run(files, Source::Null, 0, 2, 1, true, true), "zero-trace paths disagree");
+    const auto legacy = run(files, Source::Placement, 0, 3, 1, true, true, 0);
+    check(legacy == run(files, Source::Placement, 0, 3, 1, true, true, 7, true),
+          "explicit warm tuning changed legacy placement");
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        const auto plan = run(files, Source::Placement, 0, 3, 1, true, true, mask);
+        for (int threads : {2,4,8})
+            check(plan == run(files, Source::Placement, 0, 3, threads, true, true, mask), "wave determinism");
+        if (mask == 4) check(plan.operation == legacy.operation, "split changed placement");
+    }
     const auto l2 = run(files, Source::Placement, 0, 3, 1, true, true);
     for (int threads : {1, 2, 4, 8})
         for (int rep = 0; rep < 3; ++rep)
@@ -418,7 +436,7 @@ struct Dag {
     StaticRefineStats run(uint32_t p, std::span<const StaticTrial> trials = {}) {
         std::vector<Ids> refs(p, Ids(inputs.size()));
         std::vector<uint64_t> members(inputs.size()), load(p);
-        model.liveQ = model.bodyQ;
+        if (model.liveQ.empty()) model.liveQ = model.bodyQ;
         data.vertices.resize(part.size());
         h.nodeWeights.resize(part.size());
         for (uint32_t i = 0; i < inputs.size(); ++i) {
@@ -442,10 +460,13 @@ struct Dag {
                 stack.insert(stack.end(), inputs[i].begin(), inputs[i].end());
             }
             x.privateQ = x.live = x.body;
+            if (model.w2Refine && roots[v].size() == 1)
+                x.privateLiveQ = x.live = model.liveQ[roots[v][0]];
             x.liveDepth = x.depth;
             h.nodeWeights[v] = x.body;
         }
-        data.detectMega(p, false);
+        if (model.w2Refine) data.features.liveDepthQ = data.features.depthQ;
+        else data.detectMega(p, false);
         return refineStatic({inputs, model.bodyQ, roots, refs, members, load, part}, h, data, model, 2, trials);
     }
 };
@@ -655,8 +676,9 @@ void identities() {
     }
 }
 
-void clockAndSinks() {
+void clockAndSinks(bool v2) {
     ActivityFixture f;
+    f.model.w2Activity = v2;
     const auto clk = f.clock(), data = f.input("data"), en = f.input("en");
     const auto cold = f.pure(grh::op::eq, {f.input("x", 16), f.input("y", 16)});
     const auto hot = f.constant("1'b1");
@@ -674,7 +696,11 @@ void clockAndSinks() {
     f.evaluate();
     check(std::abs(f.wake(plain) - 0.216) < 0.00002 && f.wake(plain) == f.wake(shared) &&
           f.wake(dpi) == f.wake(plain), "clock flooding or functional attenuation");
-    check(std::abs(f.wake(observed) - (0.02 + 0.98 * 0.75 * 0.2)) < 0.00002 &&
+    if (v2) {
+        const auto hedge = 0.125 + 0.875 * std::sqrt(f.get(cold).z);
+        check(std::abs(f.wake(observed) - (0.02 + 0.98 * hedge * 0.2)) < 0.00002 &&
+              f.wake(cold) > 0.2 && f.model.wakeProb(task) > 0.098, "terminal guard protected incorrectly");
+    } else check(std::abs(f.wake(observed) - (0.02 + 0.98 * 0.75 * 0.2)) < 0.00002 &&
           std::abs(f.model.wakeProb(task) - (0.02 + 0.98 * 0.75 * 0.08)) < 0.00003, "terminal attenuation");
     check(f.model.enableProb(a) < 0.001 && f.model.enableProb(b) == 1 &&
           f.model.liveTicks(a) < f.model.liveTicks(b), "writer sensitivity");
@@ -684,8 +710,9 @@ void clockAndSinks() {
     check(f.model.clusterLiveTicks(cluster) == uint64_t(expected), "cluster hedge");
 }
 
-void arrays() {
+void arrays(bool v2) {
     ActivityFixture f;
+    f.model.w2Activity = v2;
     const auto clk = f.clock(), one = f.constant("1'b1"), index = f.constant("8'd7", 8);
     f.state("mem", logic(32, 256));
     const auto decl = f.g.operations().back();
@@ -700,8 +727,185 @@ void arrays() {
     f.schedule.units.push_back(wr);
     f.evaluate();
     const auto rate = f.model.stateToggleRate(decl);
-    check(rate > 0.5 && std::abs(f.get(hit).a - rate) < 0.00002 &&
+    check((v2 ? std::abs(rate - 0.3) < 0.00002 : rate > 0.5) && std::abs(f.get(hit).a - rate) < 0.00002 &&
           std::abs(256 * f.get(other).a - rate) < 0.00002, "array cell dilution");
+}
+
+void sparseMemory() {
+    ActivityFixture f;
+    f.model.w2Activity = true;
+    const auto fire = f.clock(), en = f.constant("1'b1");
+    const auto a = f.constant("10'd5", 10), b = f.constant("10'd7", 10);
+    const auto zero = f.constant("16'd0", 16), ones = f.constant("16'hffff", 16);
+    auto port = [&](const char* name, ValueId index, ValueId data) {
+        auto id = f.add(sim::op::registerWriteArrayPort, {fire, en, index, data});
+        f.g.setAttr(id, "regSymbol", std::string(name));
+        f.schedule.units.push_back(id);
+    };
+    f.state("fixed", logic(16, 1024));
+    const auto fixed = f.g.operations().back();
+    port("fixed", a, zero);
+    port("fixed", b, ones);
+    f.state("moving", logic(16, 1024));
+    const auto moving = f.g.operations().back();
+    auto cell = f.pure(grh::op::registerReadArrayPort, {b}, 16);
+    f.g.setAttr(f.g.valueDef(cell), "regSymbol", std::string("moving"));
+    port("moving", f.input("index", 10), ones);
+    f.evaluate();
+    check(!f.model.stateToggleRate(fixed) && f.model.stateToggleRate(moving) > 0 &&
+          f.get(cell).a > 0 && f.get(cell).a < 0.001, "array address overlap or sparse occupancy");
+}
+
+void sampledWrites() {
+    namespace op = grh::op;
+    ActivityFixture f;
+    f.model.w2Activity = true;
+    const auto fire = f.clock(), one = f.constant("1'b1"), sel = f.input("sel");
+    const auto inv = f.pure(op::logicNot, {sel});
+    auto state = [&](const std::string& name, int width) {
+        f.state(name, logic(width));
+        auto decl = f.g.operations().back();
+        auto read = f.pure(op::registerReadPort, {}, width);
+        f.g.setAttr(f.g.valueDef(read), "regSymbol", name);
+        return std::pair{decl, read};
+    };
+    auto write = [&](const std::string& name, ValueId en, ValueId data, ValueId mask = {}) {
+        const auto port = mask ? f.add(sim::op::registerWriteMaskPort, {fire, en, data, mask})
+                               : f.add(sim::op::registerWritePort, {fire, en, data});
+        f.g.setAttr(port, "regSymbol", name);
+        f.schedule.units.push_back(port);
+        return port;
+    };
+    auto frozen = f.constant("4096'd42", 4096);
+    auto active = f.input("bus", 4096);
+    for (unsigned j = 0; j < 16; ++j) {
+        auto pipe = [&](const std::string& name, ValueId data) {
+            auto [decl, read] = state(name, 4096);
+            write(name, one, data);
+            return read;
+        };
+        frozen = pipe("f" + std::to_string(j), frozen);
+        active = pipe("a" + std::to_string(j), active);
+    }
+    const auto zero = f.constant("32'd0", 32), inc = f.constant("32'd1", 32);
+    auto [counter, x] = state("counter", 32);
+    write("counter", one, f.pure(op::add, {x, inc}, 32));
+    auto [hold, h] = state("hold", 32);
+    write("hold", one, f.pure(op::mux, {sel, f.pure(op::bitXor, {h, zero}, 32), h}, 32));
+    auto [toggle, t] = state("toggle", 32);
+    auto inverted = f.pure(op::bitNot, {t}, 32);
+    auto mux = f.pure(op::mux, {sel, inverted, f.pure(op::assign, {t}, 32)}, 32);
+    write("toggle", sel, mux);
+    auto [never, z] = state("never", 32);
+    write("never", inv, f.pure(op::mux, {sel, f.pure(op::add, {z, inc}, 32), z}, 32));
+    auto [shift, r] = state("shift", 32);
+    write("shift", one, f.pure(op::bitXor, {r, f.pure(op::shl, {r, inc}, 32)}, 32));
+    auto [writers, unused] = state("writers", 32);
+    write("writers", sel, zero);
+    write("writers", inv, inc);
+    auto [masks, ignored] = state("masks", 32);
+    write("masks", sel, zero, f.constant("32'hffff0000", 32));
+    write("masks", inv, inc, f.constant("32'h0000ffff", 32));
+    auto [priority, unused2] = state("priority", 32);
+    f.g.setAttr(write("priority", one, zero), "writerOrder", int64_t(0));
+    f.g.setAttr(write("priority", one, inc), "writerOrder", int64_t(1));
+    auto [enabled, q] = state("enabled", 32);
+    write("enabled", one, f.pure(op::mux, {sel, q, f.input("d", 32)}, 32));
+    auto [many, unused3] = state("many", 32);
+    for (int i = 0; i < 10; ++i) write("many", sel, inc);
+    auto packed = f.pure(sim::op::packedLogic, {inc, inc}, 32);
+    f.g.setAttr(f.g.valueDef(packed), "packedOpcode", int64_t(wolvrix::grhsim_packed::Op::Xor));
+    f.evaluate();
+    auto checkRate = [&](OperationId d, double expected) {
+        check(std::abs(f.model.stateToggleRate(d) - expected) < 0.0001, "incorrect sampled state rate");
+    };
+    check(!f.get(frozen).a && std::abs(f.get(active).a - 0.3) < 0.0001, "pipeline lost temporal correlation");
+    checkRate(counter, 1);
+    checkRate(hold, 0);
+    checkRate(toggle, 0.5);
+    checkRate(never, 0);
+    checkRate(shift, 1);
+    checkRate(writers, 0.2);
+    checkRate(masks, 0);
+    checkRate(priority, 0);
+    checkRate(enabled, 0.15 / 0.65);
+    checkRate(many, 0);
+    check(f.wake(mux) > 0.2 && !f.get(packed).a && !f.get(packed).b, "mux pricing or packed XOR");
+}
+
+void robustMegas() {
+    StaticPredefModel m;
+    StaticPlacement d;
+    constexpr unsigned n = 128;
+    m.liveQ.assign(n, 256);
+    m.bodyQ.assign(n, 256);
+    d.features.liveDepthQ.assign(n, 2560);
+    d.features.liveDepthQ.back() = 10000000;
+    d.vertices.resize(4);
+    d.vertices[0].liveDepth = d.features.liveDepthQ.back();
+    d.vertices[0].privateLiveQ = 1;
+    d.vertices[1].privateLiveQ = 4096;
+    std::vector<OperationId> ops(n);
+    for (unsigned i = 0; i < n; ++i) ops[i].index = i;
+    d.units = ops;
+    std::vector<Ids> inputs(n);
+    const Ids users{0, 1};
+    std::vector<const Ids*> sets(n);
+    for (unsigned i = 0; i < 16; ++i) {
+        sets[i] = &users;
+        if (i % 8) inputs[i].push_back(i - 1);
+    }
+    d.liveMegas(m, 2, 2, sets, inputs);
+    check(d.liveScale == 2560 && d.liveMax == 10000000 && d.mega == Ids{1}, "cold depth dominated ranking");
+    check(d.cones.size() == 2 && d.cones[0].liveQ == 2048, "disconnected cone identities merged");
+
+    Dag dag(8);
+    dag.part = {0,0,0,0,1,1};
+    dag.roots = {{2},{3},{4},{5},{6},{7}};
+    dag.inputs[2] = dag.inputs[3] = {0};
+    dag.inputs[4] = dag.inputs[5] = {1};
+    dag.model.bodyQ[0] = dag.model.bodyQ[1] = 4096;
+    dag.model.activityEnabled = dag.model.w2Refine = true;
+    dag.data.cones = {{{0,1},4096,4096,4096,0,1}, {{2,3},4096,4096,4096,1,1}};
+    dag.data.liveScale = 4096;
+    const std::vector<StaticTrial> trials{
+        {{{0,1}}}, {{{0,1},{4,0}}}, {{{0,1},{1,1}}, 2}, {{{0,1},{1,1}}}, {{{1,0},{2,1}}}};
+    const auto stats = dag.run(2, trials);
+    check(stats.replicaRejected >= 2 && stats.abort == 1 && stats.final.collision == 0 &&
+          stats.initial.collision == 1 && stats.final.active == stats.initial.active &&
+          dag.part[0] == 1 && dag.part[1] == 1 && dag.part[2] == 0, "shared-cone transaction rollback");
+}
+
+void liveExchange() {
+    // Body is already balanced. No single transfer passes the body cap.
+    // Trading equal bodies of different activity equalizes live work.
+    for (bool mega : {false, true}) {
+        Dag d(4);
+        d.part = {0,0,1,1};
+        d.roots = {{0},{1},{2},{3}};
+        d.model.activityEnabled = d.model.w2Refine = true;
+        d.model.liveQ = {250,200,150,100};
+        d.data.liveScale = 256;
+        if (mega) d.data.mega.push_back(0);
+        const auto stats = d.run(2);
+        check(stats.swaps == 1 && stats.moves[mega ? 0 : 2] == 1 && stats.final.skew[1] == 1 &&
+              stats.final.work == stats.initial.work, "missed live-matched exchange");
+    }
+}
+
+void splitScale() {
+    StaticPredefModel m;
+    m.w2Split = true;
+    m.splitScale = 0.2;
+    const StaticSplitPolicy s(&m);
+    check(s.rho * 1400 == 280 && s.margin(true, false, false) == 36 &&
+          s.margin(false, false, false) == 50 && s.margin(false, true, true) == 48 &&
+          s.margin(false, false, true) == 80, "split scale or margin");
+    const double overhead = s.overhead(true, 2, 2, 8);
+    check(std::abs(overhead - 142.8) < 1e-6 && s.gain(0, 600, 0, 250, overhead, 100) > 0 &&
+          s.gain(0, 120, 0, 50, overhead, 20) < 0, "cold split or scaled physical cost");
+    m.w2Split = false;
+    check(StaticSplitPolicy(&m).rho == 1, "legacy split threshold");
 }
 
 void activityPlacement() {
@@ -758,6 +962,7 @@ void fuzzActivity() {
                                     op::div, op::sub, op::mod, op::shl, op::aShr, op::lShr};
     for (int j = 0; j < 500; ++j) {
         ActivityFixture f;
+        f.model.w2Activity = j % 2;
         const int w = 1 + random() % 160;
         std::vector<ValueId> pool{f.input("x", w), f.input("y", w), f.input("z", w)};
         auto pick = [&] { return pool[random() % pool.size()]; };
@@ -779,8 +984,15 @@ void fuzzActivity() {
 int main() {
     try {
         identities();
-        clockAndSinks();
-        arrays();
+        for (bool v2 : {false, true}) {
+            clockAndSinks(v2);
+            arrays(v2);
+        }
+        sparseMemory();
+        sampledWrites();
+        robustMegas();
+        liveExchange();
+        splitScale();
         activityPlacement();
         fuzzActivity();
         costs();

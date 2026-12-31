@@ -5,6 +5,7 @@
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/size.hpp"
+#include "transform/grhsim-emit/shape.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -81,6 +82,11 @@ void StaticPredefModel::inherit(OperationId original, OperationId clone) {
     copy(enableQ, uint16_t{65535});
     copy(stateToggleQ, uint16_t{6554});
     copy(stateWriters, 1u);
+    if (!observedDepth.empty()) {
+        copy(observedDepth, uint64_t{0});
+        copy(shared, uint8_t{0});
+        copy(uncertain, uint8_t{0});
+    }
 }
 
 uint64_t storageBytesOf(const core::LogicalType& lt) noexcept {
@@ -202,10 +208,31 @@ OpCost classifyOp(const core::Graph& graph, OperationId op) {
 } // namespace
 
 void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule& schedule,
-                     std::span<const uint32_t> localIndex) {
+                     std::span<const uint32_t> localIndex, const emit::Shape* shape) {
     std::ofstream out(path);
     if (!out) throw std::runtime_error(std::string("Cannot open -gen-static-predef-dump: ") + path);
     const auto& cut = *schedule.stateCut;
+    const auto* observer = cut.staticObserver.get();
+    std::ofstream details;
+    struct BoundaryStats { uint64_t inputs = 0, bytes = 0; };
+    std::vector<BoundaryStats> boundary;
+    if (observer) {
+        details.open(std::string(path) + ".w2");
+        if (!details) throw std::runtime_error("Cannot open static observation file");
+        details << "island\ttask\tliveQ\tprivateLiveQ\tsharedLiveQ\tdepthQ\tsegments\tguarded\tinputs\tbytes"
+                   "\tdispatch\tfixed\tthread\tstep";
+        for (auto prefix : {"N", "W", "W2", "Floor", "Unknown"})
+            for (auto group : groups)
+                for (auto suffix : {"_64", "_256", "_wide"})
+                    details << '\t' << prefix << '_' << group.name << suffix;
+        details << '\n';
+        boundary.resize(schedule.nodes.size());
+        for (const auto& b : schedule.boundaries) {
+            for (auto id : b.consumers) if (id < boundary.size()) ++boundary[id].inputs;
+            if (b.producer < boundary.size())
+                boundary[b.producer].bytes += storageBytesOf(graph.valueLogicalType(b.value));
+        }
+    }
     out << "island\ttask\tops\temission\tbodyQ\twideQ\tliveQ\twriters\treadStates\twrittenStates";
     for (auto group : groups)
         for (auto suffix : {"_64", "_256", "_wide"}) out << '\t' << group.name << suffix;
@@ -217,11 +244,38 @@ void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule&
             uint64_t ops = 0, emission = 0, body = 0, wide = 0, live = 0, writers = 0;
             std::array<uint64_t, 3 * std::size(groups)> hist{};
             std::set<uint32_t> reads, writes;
+            std::array<std::array<double, 3 * std::size(groups)>, 4> sums{};
+            uint64_t observed = 0, shared = 0, depth = 0, segments = 0, guarded = 0, inputs = 0, bytes = 0;
             for (auto slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
-                for (auto op : schedule.nodes[schedule.compute[slot]].members) {
+                const auto node = schedule.compute[slot];
+                if (observer) {
+                    if (shape) {
+                        const auto& layout = shape->nodeSegments.at(node);
+                        segments += layout.ends.size();
+                        guarded += layout.taskEnableBoundary ? layout.ends.size() :
+                            std::count_if(layout.callGuards.begin(), layout.callGuards.end(),
+                                          [](const auto& g) { return !g.empty(); });
+                    }
+                    inputs += boundary[node].inputs;
+                    bytes += boundary[node].bytes;
+                }
+                for (auto op : schedule.nodes[node].members) {
                     const auto kind = graph.opKind(op);
                     const auto cost = classifyOp(graph, op);
-                    ++hist[3 * std::size_t(cost.group) + cost.bucket];
+                    const auto index = 3 * std::size_t(cost.group) + cost.bucket;
+                    ++hist[index];
+                    if (observer) {
+                        const auto i = op.index;
+                        const auto published = observer->wakeProb(op);
+                        const auto raw = std::max(0., (published - 0.02) / 0.98);
+                        sums[0][index] += raw;
+                        sums[1][index] += raw * raw;
+                        sums[2][index] += published;
+                        if (observer->uncertain.at(i)) sums[3][index] += raw;
+                        observed += observer->liveQ.at(i);
+                        if (observer->shared.at(i)) shared += observer->liveQ[i];
+                        depth = std::max(depth, observer->observedDepth.at(i));
+                    }
                     ++ops;
                     emission += guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
                     body += cost.bodyQ;
@@ -234,12 +288,22 @@ void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule&
                     } else if (isRead(kind)) reads.insert(stateDeclaration(graph, op).index);
                 }
             }
+            if (observer) {
+                details << c << '\t' << localIndex[id] << '\t' << observed << '\t' << observed - shared
+                        << '\t' << shared << '\t' << depth << '\t' << segments << '\t' << guarded
+                        << '\t' << inputs << '\t' << bytes << "\t1\t" << task.fixedWorker << '\t'
+                        << task.thread << '\t' << task.step;
+                for (auto count : hist) details << '\t' << count;
+                for (auto& row : sums) for (auto value : row) details << '\t' << value;
+                details << '\n';
+            }
             out << c << '\t' << localIndex[id] << '\t' << ops << '\t' << emission << '\t' << body
                 << '\t' << wide << '\t' << live << '\t' << writers << '\t' << reads.size() << '\t' << writes.size();
             for (auto count : hist) out << '\t' << count;
             out << '\n';
         }
     }
+    if (observer && !details.flush()) throw std::runtime_error("Cannot write static observation file");
     if (!out.flush()) throw std::runtime_error(std::string("Cannot write -gen-static-predef-dump: ") + path);
 }
 
@@ -299,7 +363,104 @@ void StaticPlacement::accumulate(const StaticPredefModel& model, uint32_t i, std
         v.code += share(features.opCodeUnits[i], j);
         v.heavy += share(features.opLimbHeavy[i], j);
         v.indexed += share(features.opIndexed[i], j);
-        if (dst.size() == 1) v.privateQ += model.bodyQ[i];
+        if (dst.size() == 1) {
+            v.privateQ += model.bodyQ[i];
+            v.privateLiveQ += model.liveQ[i];
+        }
+    }
+}
+
+// A power-of-two histogram with three mantissa bits. Cap individual votes
+// at the cost of a materialization so a single outlier cannot set the scale.
+void StaticPlacement::liveMegas(const StaticPredefModel& model, uint32_t p, uint32_t lanes,
+                                 std::span<const StaticIndices* const> sets,
+                                 const std::vector<StaticIndices>& inputs) {
+    std::array<uint64_t, 65 * 8> hist{};
+    uint64_t total = 0, votes = 0;
+    for (auto op : units) {
+        const auto i = op.index;
+        const auto depth = features.liveDepthQ[i];
+        const unsigned shift = std::max<unsigned>(4, std::bit_width(depth)) - 4;
+        const auto weight = std::min(4096u, model.liveQ[i]);
+        hist[8 * shift + (depth >> shift)] += weight;
+        total += model.liveQ[i];
+        votes += weight;
+        liveMax = std::max(liveMax, depth);
+    }
+    uint64_t rank = votes - votes / 20;
+    for (unsigned i = 0; i < hist.size(); ++i) {
+        if (hist[i] >= rank) {
+            const auto shift = i < 16 ? 0 : i / 8 - 1;
+            liveScale = std::max<uint64_t>(1, uint64_t(i - 8 * shift) << shift);
+            break;
+        }
+        rank -= hist[i];
+    }
+    // The keys are interned by the existing hyperedge table. Only compare
+    // pointers for equality. Components with equal keys can be disconnected.
+    StaticIndices parent(sets.size(), none);
+    auto find = [&](uint32_t i) {
+        while (parent[i] != i) i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    for (auto op : units) {
+        const auto i = op.index;
+        if (!sets[i]) continue;
+        parent[i] = i;
+        for (auto d : inputs[i]) if (sets[d] == sets[i]) {
+            const auto a = find(i), b = find(d);
+            parent[std::max(a, b)] = std::min(a, b);
+        }
+    }
+    struct Mass { uint64_t body = 0, live = 0, depth = 0; };
+    std::vector<Mass> masses;
+    StaticIndices index(sets.size(), none);
+    for (auto op : units) if (sets[op.index]) {
+        const auto i = op.index;
+        auto& j = index[find(i)];
+        if (j == none) {
+            j = masses.size();
+            masses.emplace_back();
+        }
+        auto& m = masses[j];
+        m.body += model.bodyQ[i];
+        m.live += model.liveQ[i];
+        m.depth = std::max(m.depth, features.liveDepthQ[i]);
+    }
+    const double lane = std::max(1., double(total) / (p * lanes));
+    struct Candidate { double score; uint32_t id; bool shared; };
+    std::vector<Candidate> candidates;
+    auto score = [&](uint64_t live, uint64_t depth, double pressure) {
+        const double r = std::min(1., double(depth) / liveScale);
+        return live / lane * (1 + 0.25 * r * r + 0.1 * std::min(1., pressure));
+    };
+    for (uint32_t i = 0; i < vertices.size(); ++i) {
+        auto& v = vertices[i];
+        v.pressure = std::max({v.count / 4096., v.code / 16384., v.heavy / 512., v.indexed / 512.});
+        v.score = score(v.privateLiveQ, v.liveDepth, v.pressure);
+        if (v.privateLiveQ >= 0.05 * lane) candidates.push_back({v.score, i, false});
+    }
+    for (auto op : units) {
+        const auto i = op.index;
+        if (index[i] == none) continue;
+        const auto& m = masses[index[i]];
+        if (m.live >= 0.05 * lane) candidates.push_back({score(m.live, m.depth, 0), i, true});
+    }
+    const auto count = std::min<std::size_t>(4 * p, candidates.size());
+    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), [](auto a, auto b) {
+        if (a.score != b.score) return a.score > b.score;
+        return std::tie(a.shared, a.id) < std::tie(b.shared, b.id);
+    });
+    auto mass = [&](uint64_t live) { return std::round(std::min(2., live / lane) * 4096) / 4096; };
+    for (std::size_t j = 0; j < count; ++j) {
+        const auto i = candidates[j].id;
+        if (candidates[j].shared) {
+            const auto& m = masses[index[i]];
+            cones.push_back({*sets[i], m.body, m.live, m.depth, i, mass(m.live)});
+        } else {
+            mega.push_back(i);
+            vertices[i].mega = mass(vertices[i].privateLiveQ);
+        }
     }
 }
 
@@ -553,6 +714,15 @@ class StaticRefiner {
     std::array<double, 2> maxDepth{1, 1};
     std::array<double, 4> mean{};
     double megaNorm = 0;
+    std::vector<uint64_t> coneMasks;
+    void sharedMass(const SharedCone& cone, uint64_t mask, bool add) {
+        const double m = cone.mass;
+        for (; mask; mask &= mask - 1) {
+            auto& a = islands[std::countr_zero(mask)];
+            a.mass += add ? m : -m;
+            a.squares += add ? m * m : -m * m;
+        }
+    }
     Traffic traffic;
     std::vector<Ids> owned, incident;
     std::vector<uint8_t> pins; // At most 128 reader pins plus the owner.
@@ -625,6 +795,7 @@ class StaticRefiner {
     double effective(uint32_t c, uint32_t k) const {
         const auto d = k == 1 && activity ? 1 : 0;
         const double w = islands[c].work[k];
+        if (model.w2Refine) return w / mean[k];
         return (w + 0.2 * std::max(0.0, lanes * bins[c][d].depth(maxDepth[d]) - w)) / mean[k];
     }
 
@@ -637,13 +808,19 @@ class StaticRefiner {
         m.p3 = traffic.p3;
         // Width has little independent predictive value after calibration.
         // Keep it as a small stress term, outside source selection.
-        const std::array<double, 4> pi = activity ? std::array{0.30, 0.55, 0.025, 0.125}
-                                                  : std::array{0.85, 0.0, 0.025, 0.125};
-        double variance = 0;
+        const auto pi = model.w2Refine ? std::array{0.10, 0.75, 0.025, 0.125}
+                      : activity       ? std::array{0.30, 0.55, 0.025, 0.125}
+                                       : std::array{0.85, 0.0, 0.025, 0.125};
+        double variance = 0, exposure = 0;
         for (uint32_t c = 0; c < p; ++c) {
             const auto& a = islands[c];
             m.active += a.active;
             m.work += a.work[0];
+            m.live += a.work[1];
+            if (model.w2Refine) {
+                const double d = bins[c][1].depth(1);
+                exposure = std::max(exposure, effective(c, 1) + 0.15 * d);
+            }
             m.peak2 = std::max(m.peak2, a.p2);
             m.peak3 = std::max(m.peak3, a.p3);
             m.exportBytes = std::max(m.exportBytes, a.exportBytes);
@@ -684,6 +861,10 @@ class StaticRefiner {
         // either overload even when the other still sets the maximum.
         m.objective = 0.60 * weighted + 0.50 * tail + (activity ? 8.0 : 0.15) * variance / p + 0.005 * m.collision
                     + 0.06 * j2 + 0.14 * j3 + 1.50 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
+        if (model.w2Refine)
+            m.objective = 0.55 * weighted + 0.50 * tail + 6 * variance / p + 0.15 * exposure
+                        + 0.025 * m.collision + 0.06 * j2 + 0.14 * j3 + 1.50 * rep
+                        + 0.04 * norm(m.bytes, base.bytes, 4096);
         return m;
     }
 
@@ -704,7 +885,10 @@ class StaticRefiner {
             else if (m.exports > stats.limits[2]) ++stats.exp;
             else if (m.bits > stats.limits[3]) ++stats.bits;
             else ++stats.bytes;
-        } else if (m.skew[0] > std::max(1.12, b.peak[0]) ||
+        } else if (model.w2Refine && (m.live - std::min(m.live, b.live) > b.live / 50 ||
+                                      m.peak2 - std::min(m.peak2, b.peak2) > b.peak2 / 10 ||
+                                      m.peak3 - std::min(m.peak3, b.peak3) > b.peak3 / 10)) ++stats.ops;
+        else if (m.skew[0] > std::max(model.w2Refine ? 1.25 : 1.12, b.peak[0]) ||
                    (activity && m.skew[1] > std::max(1.10, b.peak[1]))) ++stats.ops;
         else if (m.objective >= stats.final.objective - 1e-7) ++stats.obj;
         else return true;
@@ -813,13 +997,29 @@ class StaticRefiner {
                     transfer(s, owner[s], after, true);
                 }
             }
+            // Compare each identity to the last committed mask. Island mass
+            // is part of backup, so a rejected trial needs no inverse float updates.
+            for (std::size_t j = 0; legal && j < data.cones.size(); ++j) {
+                const auto& cone = data.cones[j];
+                const auto before = coneMasks[j], after = view.members[cone.representative];
+                if (std::popcount(after) > std::popcount(before)) {
+                    ++stats.replicaRejected;
+                    legal = false;
+                } else if (before != after) {
+                    sharedMass(cone, before, false);
+                    sharedMass(cone, after, true);
+                }
+            }
             if (legal) {
                 const auto m = measure();
                 if (improves(m)) {
                     stats.final = m;
+                    for (std::size_t j = 0; j < data.cones.size(); ++j)
+                        coneMasks[j] = view.members[data.cones[j].representative];
                     ++stats.moves[phase];
-                    if (moves.size() == 2 && view.part[moves[0].vertex] == moves[1].dst &&
-                        view.part[moves[1].vertex] == moves[0].dst) ++stats.swaps;
+                    if (moves.size() >= 2 && std::ranges::any_of(moves.subspan(1), [&](auto move) {
+                            return view.part[moves[0].vertex] == move.dst && view.part[move.vertex] == moves[0].dst;
+                        })) ++stats.swaps;
                     for (auto [v, to] : moves) {
                         for (auto e : incident[v]) {
                             const auto from = view.part[v];
@@ -880,7 +1080,8 @@ class StaticRefiner {
         const auto visits = stats.visits - before;
         if (phase == 0) stats.maxMegaVisits = std::max(stats.maxMegaVisits, visits);
         if (stats.abort != aborts) {
-            for (auto move : moves) aborted[move.vertex] = true;
+            if (!model.w2Refine || moves.size() == 1)
+                for (auto move : moves) aborted[move.vertex] = true;
         } else if (moves.size() == 1 && visits) {
             visitEstimate[moves.front().vertex] = visits;
         }
@@ -975,6 +1176,138 @@ class StaticRefiner {
         for (uint32_t v = 0; v < view.part.size(); ++v)
             for (auto i : view.roots[v])
                 if (token[i] != none) localGroup[find(v)] = find(token[i]);
+    }
+
+    // Candidate estimates only. The closure journal prices and validates
+    // every complete group, including any return move.
+    void liveSearch(bool mega) {
+        using Entry = std::pair<uint64_t, uint32_t>;
+        struct Group { uint64_t live = 0, body = 0, rank = 0; };
+        std::vector<Group> mass(view.part.size());
+        std::vector<std::vector<Entry>> live(p), cold(p);
+        Ids order;
+        for (uint32_t v = 0; v < view.part.size(); ++v) {
+            const auto g = localGroup[v];
+            const auto& x = data.vertices[v];
+            mass[g].live += x.live;
+            mass[g].body += x.body;
+            mass[g].rank += x.privateLiveQ + (x.live - x.privateLiveQ) / 4;
+        }
+        for (uint32_t v = 0; v < view.part.size(); ++v) {
+            if (localGroup[v] != v || locked[v]) continue;
+            const auto c = view.part[v];
+            live[c].emplace_back(mass[v].live, v);
+            if (mass[v].live * 4 < mass[v].body)
+                cold[c].emplace_back(mass[v].body, v);
+            if (!mega && mass[v].rank) order.push_back(v);
+        }
+        for (auto& list : live) std::sort(list.begin(), list.end());
+        for (auto& list : cold) std::sort(list.begin(), list.end());
+        auto overload = [&](uint32_t c) {
+            return 0.75 * std::max(0., effective(c, 1) - 1) + 0.15 * std::max(0., effective(c, 3) - 1)
+                 + 0.10 * std::max(0., effective(c, 0) - 1.2);
+        };
+        if (mega) {
+            for (auto v : data.mega) order.push_back(localGroup[v]);
+        }
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const double x = overload(view.part[a]), y = overload(view.part[b]);
+            if (x != y) return x > y;
+            if (mass[a].rank != mass[b].rank) return mass[a].rank > mass[b].rank;
+            return a < b;
+        });
+        order.erase(std::unique(order.begin(), order.end()), order.end());
+        auto append = [&](Ids& group, uint32_t v, uint32_t src) {
+            if (locked[v] || view.part[v] != src) return false;
+            group.push_back(v);
+            for (auto u : coupled[v]) if (view.part[u] == src) group.push_back(u);
+            return true;
+        };
+        const auto reserve = mega ? 0 : remaining.visits / 3;
+        auto relocate = [&](const Ids& group) {
+            if (group.empty() || !available()) return;
+            const auto src = view.part[group.front()];
+            uint64_t body = 0, work = 0;
+            for (auto v : group) {
+                body += data.vertices[v].body;
+                work += data.vertices[v].live;
+            }
+            const auto local = neighbor(group);
+            uint64_t tried = bit(src);
+            unsigned failed = 0;
+            for (auto dst : {lightest(src, 1), local, mega ? lightest(src, 4) : none}) {
+                if (!available() || dst == none || (tried & bit(dst))) continue;
+                tried |= bit(dst);
+                std::vector<StaticMove> moves;
+                for (auto v : group) moves.push_back({v, dst});
+                if (remaining.visits > reserve && attempt(moves)) return;
+                // A rejected single move may become legal as an exchange.
+                const double target = work - 0.5 * (double(islands[src].work[1]) - islands[dst].work[1]);
+                Ids returns;
+                auto nearest = [&](const std::vector<Entry>& list, double goal, unsigned count) {
+                    auto hi = std::lower_bound(list.begin(), list.end(), goal,
+                        [](Entry a, double t) { return a.first < t; });
+                    auto lo = hi;
+                    while (count && (lo != list.begin() || hi != list.end())) {
+                        const auto u = (hi == list.end() || (lo != list.begin() &&
+                            goal - (lo - 1)->first <= hi->first - goal)) ? (--lo)->second : (hi++)->second;
+                        if (view.part[u] != dst || std::ranges::find(returns, u) != returns.end()) continue;
+                        returns.push_back(u);
+                        --count;
+                    }
+                };
+                nearest(live[dst], target, 4);
+                nearest(cold[dst], body, 2);
+                if (mega) {
+                    uint32_t best = none, weight = 0;
+                    for (auto v : group) for (auto e : incident[v]) {
+                        const auto& edge = graph.edges[e];
+                        if (edge.weight <= weight || !(pinMask[e] & bit(dst))) continue;
+                        for (auto u : edge.nodes) if (view.part[u] == dst && !locked[localGroup[u]]) {
+                            weight = edge.weight;
+                            best = localGroup[u];
+                            break;
+                        }
+                    }
+                    if (best != none && std::ranges::find(returns, best) == returns.end()) returns.push_back(best);
+                }
+                for (auto u : returns) {
+                    if (!available() || (!mega && failed >= 6)) break;
+                    Ids back;
+                    if (!append(back, u, dst)) continue;
+                    moves.resize(group.size());
+                    for (auto r : back) moves.push_back({r, src});
+                    if (attempt(moves)) return;
+                    ++failed;
+                }
+            }
+        };
+        if (mega) {
+            for (const auto& cone : data.cones) {
+                // Move an entire occupied copy. For a large community try
+                // bounded subsets. The representative mask remains exact.
+                for (auto mask = view.members[cone.representative]; mask && available(); mask &= mask - 1) {
+                    const uint32_t src = std::countr_zero(mask);
+                    Ids group;
+                    bool valid = true;
+                    for (auto v : cone.consumers) {
+                        if (view.part[v] != src) continue;
+                        const auto g = localGroup[v];
+                        if (std::ranges::find(group, g) != group.end()) continue;
+                        if (!append(group, g, src)) { valid = false; break; }
+                        if (cone.consumers.size() > 16 && group.size() >= 16) break;
+                    }
+                    if (valid) relocate(group);
+                }
+            }
+        }
+        for (auto v : order) {
+            if (!available()) break;
+            const auto src = view.part[v];
+            if (!mega && !overload(src)) continue;
+            Ids group;
+            if (append(group, v, src)) relocate(group);
+        }
     }
 
     void relocateMega() {
@@ -1229,6 +1562,12 @@ class StaticRefiner {
             throw std::logic_error("static closure differs from root traversal");
         StaticRefiner rebuilt({view.inputs, view.cost, view.roots, refs, members, load, view.part},
                               graph, data, model, lanes);
+        for (std::size_t j = 0; j < data.cones.size(); ++j) {
+            uint64_t expected = 0;
+            for (auto v : data.cones[j].consumers) expected |= bit(view.part[v]);
+            if (expected != coneMasks[j] || expected != rebuilt.coneMasks[j])
+                throw std::logic_error("shared mega mask differs from consumer assignments");
+        }
         if (readerRefs != rebuilt.readerRefs || readerMask != rebuilt.readerMask || owner != rebuilt.owner ||
             traffic != rebuilt.traffic || bins != rebuilt.bins || pins != rebuilt.pins || pinMask != rebuilt.pinMask)
             throw std::logic_error("static traffic, depth or pin mismatch");
@@ -1256,10 +1595,19 @@ public:
             maxDepth[1] = std::max(maxDepth[1], double(v.liveDepth));
             megaNorm += v.mega * v.mega;
         }
-        megaNorm = std::max(1.0, megaNorm);
+        for (const auto& cone : data.cones) {
+            coneMasks.push_back(view.members[cone.representative]);
+            sharedMass(cone, coneMasks.back(), true);
+            megaNorm += cone.mass * cone.mass;
+        }
+        megaNorm = std::max(model.w2Refine ? 1e-12 : 1., megaNorm);
         for (uint32_t v = 0; v < view.part.size(); ++v) {
             rootBin[v][0] = std::llround(63.0 * data.vertices[v].depth / maxDepth[0]);
             rootBin[v][1] = std::llround(63.0 * data.vertices[v].liveDepth / maxDepth[1]);
+            if (model.w2Refine) {
+                const double r = std::min(2., double(data.vertices[v].liveDepth) / data.liveScale);
+                rootBin[v][1] = std::llround(63 * std::log1p(r) / std::log(3.));
+            }
             root(v, view.part[v], true);
         }
         for (uint32_t e = 0; e < graph.edges.size(); ++e)
@@ -1268,12 +1616,12 @@ public:
                 ++pins[std::size_t(e) * p + view.part[v]];
                 pinMask[e] |= bit(view.part[v]);
             }
-        const auto& depths = data.features.depthQ;
+        const auto& depths = model.w2Refine ? data.features.liveDepthQ : data.features.depthQ;
         const double maxD = depths.empty() ? 1 : std::max<uint64_t>(1, *std::max_element(depths.begin(), depths.end()));
         for (uint32_t i = 0; i < view.members.size(); ++i) {
             units += view.members[i] != 0;
-            const double r = depths[i] / maxD;
-            depthWeight[i] = std::llround(model.bodyQ[i] * (1 + 2 * r * r));
+            const double r = model.w2Refine ? std::min(1., double(depths[i]) / data.liveScale) : depths[i] / maxD;
+            depthWeight[i] = std::llround((model.w2Refine ? model.liveQ[i] : model.bodyQ[i]) * (1 + 2 * r * r));
             for (auto mask = view.members[i]; mask; mask &= mask - 1) {
                 const uint32_t c = std::countr_zero(mask);
                 account(i, c, true);
@@ -1292,8 +1640,12 @@ public:
         }
         stats.initial = measure();
         const auto& b = stats.initial;
-        stats.limits = {b.active + b.active / 100, b.work + b.work / 25, b.exports + b.exports * 6 / 100,
-                        b.bits + b.bits / 100 * 12 + b.bits % 100 * 12 / 100, b.bytes + b.bytes / 10};
+        auto limit = [](uint64_t base, uint64_t pct) {
+            const auto growth = base / 100 * pct + base % 100 * pct / 100;
+            return base + std::min(UINT64_MAX - base, growth);
+        };
+        stats.limits = {limit(b.active, 1), limit(b.work, 4), limit(b.exports, 6),
+                        limit(b.bits, 12), limit(b.bytes, 10)};
         stats.final = stats.initial = measure(); // freeze traffic and replication references
     }
 
@@ -1311,9 +1663,9 @@ public:
                 aborted.assign(view.part.size(), false);
                 remaining = budget(phase, units, view.part.size());
                 switch (phase) {
-                case 0: relocateMega(); break;
+                case 0: model.w2Refine ? liveSearch(true) : relocateMega(); break;
                 case 1: groups(true); break;
-                case 2: balance(); break;
+                case 2: model.w2Refine ? liveSearch(false) : balance(); break;
                 case 3: groups(false); break;
                 case 4: pullBack(); break;
                 }
@@ -1358,12 +1710,21 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
                  predefined ? "predefined" : "empty", int(model.activityEnabled), p, geometry.lanesPerIsland,
                  schedule.units.size(), data.states.size(), body / 256.0, live / 256.0, f.wakeMean, f.wakeP10,
                  f.wakeP50, f.wakeP90, data.satOps, 100.0 * data.satMass / std::max<uint64_t>(1, body),
-                 model.activityEnabled ? 4u : 0u, f.activityResidual, f.featureMs, f.activityMs, f.sanitized);
+                 f.sweeps, f.activityResidual, f.featureMs, f.activityMs, f.sanitized);
+    if (model.activityEnabled)
+        std::fprintf(stderr, "[mtask-dbg-wave2] flags=%d%d%d rho=%.4f densityResidual=%.5g cellResidual=%.5g "
+            "liveQ95=%.1f liveMax=%.1f private=%zu shared=%zu replicaReject=%zu P2=%.1f P3=%.1f\n",
+            int(model.w2Activity), int(model.w2Refine), int(model.w2Split), model.splitScale,
+            f.densityResidual, f.cellResidual, data.liveScale / 256., data.liveMax / 256.,
+            data.mega.size(), data.cones.size(), stats.replicaRejected, b.peak2 / 256., b.peak3 / 256.);
+    for (const auto& cone : data.cones)
+        std::fprintf(stderr, "[mtask-dbg-shared-mega] op=%u consumers=%zu live=%.1f mass=%.4f depth=%.1f\n",
+            cone.representative, cone.consumers.size(), cone.liveQ / 256., cone.mass, cone.liveDepthQ / 256.);
     std::fprintf(stderr, "[mtask-dbg-static-cut] nv=%zu ne=%zu pins=%zu km1Calls=%d km1Ms=%.1f "
                  "protected=%zu gamma=%.3f megaCones=%zu giantArrays=%zu exports=%" PRIu64
                  " remoteBits=%" PRIu64 " remoteBytes=%" PRIu64 " opRep=%.3fx\n",
                  part.size(), h.edges.size(), pins, int(p > 1 && part.size() >= p), data.km1Ms, data.admitted,
-                 data.gamma, data.mega.size(), data.giants, b.exports, b.bits, b.bytes, rep(b));
+                 data.gamma, data.mega.size() + data.cones.size(), data.giants, b.exports, b.bits, b.bytes, rep(b));
     std::fprintf(stderr, "[mtask-dbg-static-refine] J=%.4f->%.4f uSkew=%.3f->%.3f aSkew=%.3f->%.3f "
                  "wSkew=%.3f->%.3f dSkew=%.3f->%.3f cpPeak=%.1fk->%.1fk megaColl=%.4f->%.4f "
                  "maxIslMega=%.2f->%.2f exports=%" PRIu64 "->%" PRIu64 " remoteBits=%" PRIu64 "->%" PRIu64
@@ -1396,6 +1757,11 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
     for (std::size_t j = 0; j < std::min<std::size_t>(16, data.mega.size()); ++j) {
         const auto v = data.mega[j];
         const auto& x = data.vertices[v];
+        if (model.w2Refine) {
+            std::fprintf(stderr, "[mtask-dbg-static-mega] v=%u isl=%u mass=%.4f privateLive=%.1f liveDepth=%.1f pinned=%d\n",
+                         v, part[v], x.mega, x.privateLiveQ / 256., x.liveDepth / 256., int(x.pinned));
+            continue;
+        }
         std::fprintf(stderr, "[mtask-dbg-static-mega] v=%u isl=%u mass=%.4f private=%.1f depth=%.1f pinned=%d\n",
                      v, part[v], x.mega, x.privateQ / 256.0, x.depth / 256.0, int(x.pinned));
     }

@@ -3258,6 +3258,21 @@ std::vector<OperationId> selectPreB3WarSeeds(const Graph& graph, const Schedule&
     return out;
 }
 
+double StaticSplitPolicy::margin(bool hot, bool mega, bool wide) const noexcept {
+    if (wide) return mega ? std::max(48., 220 * rho) : std::max(64., 400 * rho);
+    return hot || mega ? std::max(32., 180 * rho) : std::max(48., 250 * rho);
+}
+
+double StaticSplitPolicy::overhead(bool mega, unsigned ways, unsigned values, unsigned bytes) noexcept {
+    return mega ? 110.0 + 16.0 * ways + 0.08 * values + 0.08 * bytes
+                : 120.0 + 12.0 * ways + 4.0 * values + 0.25 * bytes;
+}
+
+double StaticSplitPolicy::gain(double start, double ticks, double release, double last,
+                               double overhead, double residual) noexcept {
+    return start + ticks - (std::max(release, last + overhead) + residual);
+}
+
 namespace {
 
 void groupParallelRegions(const Dag& dag, std::vector<CensusNode>& sequence)
@@ -3377,17 +3392,52 @@ struct FanInCut {
     std::vector<uint8_t> branch; // 0 = join, 1..ways = independent producers
 };
 
+struct SplitDiagnostics {
+    double body = 0, live = 0, earned = 0, anchored = 0, largest = 0;
+    double gross = 0, overhead = 0, net = 0;
+    unsigned residual = 0, single = 0, wide = 0, dependent = 0, negative = 0, wideMargin = 0, margin = 0;
+    void log(uint32_t island, uint32_t node, double rho) const {
+        std::fprintf(stderr, "[w13-candidate] island=%u node=%u rho=%.4f body=%.1f live=%.1f rawWake=%.4f "
+            "earned=%.1f largest=%.1f gross=%.1f overhead=%.1f net=%.1f anchoredFraction=%.4f "
+            "residualTooLarge=%u singleConnectedComponent=%u publicationTooWide=%u noIndependentBranches=%u "
+            "negativeNetGain=%u belowWideMargin=%u belowFinalMargin=%u\n", island, node, rho, body, live,
+            body ? earned / body : 0, earned, largest, gross, overhead, net, anchored, residual, single,
+            wide, dependent, negative, wideMargin, margin);
+    }
+};
+
 template <typename ResolveOwner>
 FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
                       std::span<const OperationId> ops, OperationId root,
                       CensusNode owner, ResolveOwner&& resolveOwner,
                       std::span<const double> finish, double start, double ticks,
                       std::size_t maxWays, std::size_t maxValues, std::size_t maxBytes,
-                      const StaticPredefModel* staticModel, bool hot, bool megaMode = false,
+                      const StaticPredefModel* staticModel, SplitDiagnostics& diag, bool hot, bool megaMode = false,
                       const std::unordered_set<uint32_t>* anchoredOps = nullptr,
                       const LocalValues* phaseVisible = nullptr)
 {
+    const StaticSplitPolicy policy(staticModel);
     const auto n = ops.size();
+    std::vector<double> earned(policy.enabled ? n : 0);
+    if (policy.enabled) {
+        const bool guarded = bool(sharedTaskEnableSpan(graph, ops));
+        double guard = 1;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto op = ops[i];
+            const double body = staticModel->bodyTicks(op);
+            diag.body += body;
+            diag.live += staticModel->liveTicks(op);
+            earned[i] = body * std::max(0., (staticModel->wakeProb(op) - 0.02) / 0.98);
+            diag.earned += earned[i];
+            if (guarded && graph.opKind(op) == sim::op::systemTask)
+                guard = staticModel->enableProb(op);
+        }
+        // Cap the unhedged estimate once, without multiplying already attenuated payloads again.
+        if (diag.earned > guard * diag.body) {
+            for (auto& x : earned) x *= guard * diag.body / diag.earned;
+            diag.earned = guard * diag.body;
+        }
+    }
     if (n < 16 || maxWays < 2) return {};
     maxWays = std::min<std::size_t>(maxWays, 8);
     std::unordered_map<uint32_t, uint32_t> local;
@@ -3458,11 +3508,12 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
     }
     std::vector<std::size_t> remaining(n);
     std::priority_queue<std::pair<double, uint32_t>> sinks;
-    double joinCost = 0, joinReady = 0;
+    double joinCost = 0, joinReady = 0, joinEarned = 0;
     for (uint32_t i = 0; i < n; ++i) {
         work[i] *= ticks / total;
         if (join[i]) {
             joinCost += work[i];
+            if (policy.enabled) joinEarned += earned[i];
             joinReady = std::max(joinReady, ready[i]);
             continue;
         }
@@ -3490,7 +3541,7 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
     };
 
     struct Component {
-        double cost = 0, release = 0;
+        double cost = 0, release = 0, earned = 0;
         std::size_t values = 0, bytes = 0;
         uint32_t id = 0;
     };
@@ -3505,19 +3556,27 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
     // A lone prefix only helps if it can execute while the join waits for
     // another input. No speedup is credited for serial work by itself.
     const std::size_t minWays = (hot || megaMode) && start > 120 ? 1 : 2;
+    diag.anchored = joinCost / ticks;
+    if (sinks.empty()) ++diag.dependent;
+    if (policy.enabled && diag.earned < 0.75 * ticks &&
+        diag.earned - joinEarned < 1.5 * policy.overhead(megaMode, minWays, minWays, minWays)) {
+        ++diag.negative;
+        return {};
+    }
     const unsigned maxTrials = megaMode
         ? std::clamp<unsigned>(static_cast<unsigned>(n / 32), hot ? 96u : 64u, 256u)
         : (hot ? 48u : 24u);
     auto peelSink = [&](uint32_t u) {
         join[u] = 1;
         joinCost += work[u];
+        if (policy.enabled) joinEarned += earned[u];
         joinReady = std::max(joinReady, ready[u]);
         for (auto p : pred[u])
             if (--remaining[p] == 0) sinks.emplace(subtree[p], p);
     };
     bool evaluate = true;
     for (unsigned trials = 0; !sinks.empty() && trials < maxTrials;) {
-        if (joinCost > residualLimit) break;
+        if (joinCost > residualLimit) { ++diag.residual; break; }
         if (megaMode) {
             // Unwrap pure structural gather/assembly spines without burning BFS trial budget.
             while (!sinks.empty()) {
@@ -3568,6 +3627,7 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
             for (std::size_t q = 0; q < queue.size(); ++q) {
                 const auto v = queue[q];
                 c.cost += work[v];
+                if (policy.enabled) c.earned += earned[v];
                 c.release = std::max(c.release, ready[v]);
                 for (auto p : pred[v]) visit(p);
                 for (auto s : succ[v]) visit(s);
@@ -3577,16 +3637,20 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
                 }
             }
         }
-        if (pieces.size() < minWays) continue;
+        for (const auto& c : pieces) diag.largest = std::max(diag.largest, c.cost);
+        if (pieces.size() == 1) ++diag.single;
+        if (pieces.size() < minWays) { ++diag.dependent; continue; }
         // Keep small or expensive-to-publish inputs local when the whole
         // frontier exceeds the interface budget. No partial component moves.
         std::ranges::stable_sort(pieces, std::greater{}, &Component::cost);
         std::size_t values = 0, bytes = 0;
-        double residual = joinCost, release = joinReady;
+        double residual = joinCost, release = joinReady, residualEarned = joinEarned;
         std::vector<uint8_t> bin(pieces.size());
         std::erase_if(pieces, [&](const Component& c) {
             if (!c.values || c.values > maxValues - values || c.bytes > maxBytes - bytes) {
                 residual += c.cost;
+                residualEarned += c.earned;
+                ++diag.wide;
                 release = std::max(release, c.release);
                 return true;
             }
@@ -3594,12 +3658,12 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
             bytes += c.bytes;
             return false;
         });
-        if (residual > residualLimit) continue;
+        if (residual > residualLimit) { ++diag.residual; continue; }
         for (std::size_t ways = minWays; ways <= std::min(maxWays, pieces.size()); ++ways) {
             // Schedule heavy pieces first. All inputs of a packed branch must
             // be ready before it starts. Charge one cross-lane wait on the
             // critical branch plus publication and extra dispatch overhead.
-            std::array<double, 8> load{}, arrival{};
+            std::array<double, 8> load{}, arrival{}, actual{};
             for (std::size_t j = 0; j < pieces.size(); ++j) {
                 const auto& c = pieces[j];
                 std::size_t b = j < ways ? j : 0;
@@ -3607,6 +3671,7 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
                     if (std::max(arrival[l], c.release) + load[l] < std::max(arrival[b], c.release) + load[b])
                         b = l;
                 load[b] += c.cost;
+                actual[b] += c.earned;
                 arrival[b] = std::max(arrival[b], c.release);
                 bin[c.id] = static_cast<uint8_t>(b + 1);
             }
@@ -3615,12 +3680,26 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
                 last = std::max(last, arrival[l] + load[l]);
             // Inside one shared-L3 island, all values from branch b to join
             // share one task-completion atomic wait and contiguous storage lines.
-            const double overhead = megaMode
-                ? (110.0 + 16.0 * ways + 0.08 * values + 0.08 * bytes)
-                : (120.0 + 12.0 * ways + 4.0 * values + 0.25 * bytes);
-            const double gain = start + ticks - (std::max(release, last + overhead) + residual);
-            const double wideMinGain = megaMode ? 220.0 : 400.0;
-            if (gain <= best.gain || ((values > 8 || bytes > 128) && gain < wideMinGain)) continue;
+            const double overhead = policy.overhead(megaMode, ways, values, bytes);
+            const double gain = policy.gain(start, ticks, release, last, overhead, residual);
+            if (policy.enabled) {
+                double end = 0;
+                for (std::size_t l = 0; l < ways; ++l)
+                    end = std::max(end, arrival[l] + actual[l]);
+                const double net = policy.gain(start, diag.earned, release, end, overhead, residualEarned);
+                if (!diag.overhead || net > diag.net) {
+                    diag.gross = policy.gain(start, diag.earned, release, end, 0, residualEarned);
+                    diag.overhead = overhead;
+                    diag.net = net;
+                }
+                if (net <= 0 || gain <= 0) { ++diag.negative; continue; }
+                if (gain < policy.margin(hot, megaMode, false)) { ++diag.margin; continue; }
+            }
+            if ((values > 8 || bytes > 128) && gain < policy.margin(hot, megaMode, true)) {
+                ++diag.wideMargin;
+                continue;
+            }
+            if (gain <= best.gain) continue;
             best.gain = gain;
             best.ways = ways;
             best.branch.resize(n);
@@ -3653,8 +3732,11 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
         ? std::min<std::size_t>({std::size_t(8), kMegaMaxWays, std::size_t(cut.lanesPerIsland)})
         : ways;
     const auto p = cut.islandCount;
-    const auto minTicks = core::generationSize("w13-tree-min-ticks", 1400);
-    const auto hotTicks = core::generationSize("w13-tree-min-ticks", 600);
+    const StaticSplitPolicy policy(cut.staticPredef.get());
+    const double hotTicks = core::generationOption("w13-tree-min-ticks")
+        ? core::generationSize("w13-tree-min-ticks", 600) : 600 * policy.rho;
+    const double minTicks = core::generationOption("w13-tree-min-ticks")
+        ? core::generationSize("w13-tree-min-ticks", 1400) : 1400 * policy.rho;
     const bool debug = core::generationFlag("mtask-debug");
     const auto maxValues = std::min<std::size_t>(16, core::generationSize("w13-tree-max-values", 16));
     const auto maxBytes = std::min<std::size_t>(256, core::generationSize("w13-tree-max-bytes", 256));
@@ -3722,7 +3804,7 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
             if (!sinkSplit && u < aggregation.nodes.size()) continue;
             if (!megaCone && ownership.decodeFamilyByNode[u] != kNoCensusNode) continue;
             if (round > 0 && (groups[u] == 0 || nodeOps[u].size() < 512 ||
-                              ticks < std::max<double>(1100.0, static_cast<double>(hotTicks))))
+                              ticks < std::max<double>(1100.0 * policy.rho, hotTicks)))
                 continue;
             const double ratio = islandCP[c] / std::max(1.0, meanCP);
             const bool hot = ratio > 1.0;
@@ -3744,12 +3826,12 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
             const auto c = island[u];
             const auto& ops = nodeOps[u];
             const auto ticks = finish[u] - start[u];
-            const bool isMega = megaCone && (ticks >= 1400.0 || ops.size() >= 1800);
+            const bool isMega = megaCone && (ticks >= 1400.0 * policy.rho || ops.size() >= 1800);
             const bool exposed = candidate.hot;
             const std::size_t maxPerIsland = megaCone ? (exposed ? 72 : 36) : (exposed ? 48 : 24);
             if (added[c] >= maxPerIsland || (groups.size() - initialN) >= taskBudget) continue;
 
-            const std::size_t targetMaxWays = (isMega && (ticks >= 2200.0 || ops.size() >= 3600)) ? megaWays : ways;
+            const std::size_t targetMaxWays = (isMega && (ticks >= 2200.0 * policy.rho || ops.size() >= 3600)) ? megaWays : ways;
             std::size_t groupBudget = targetMaxWays;
             if (groups[u] != 0) {
                 const auto curProducers = groupBranchCount[groups[u]];
@@ -3761,16 +3843,18 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
             if (budget < 2) continue;
             if (!std::ranges::all_of(ops, [&](OperationId op) { return cut.operation[op.index] == c; }))
                 continue;
-            const bool deep = candidate.hot && ticks >= 2000;
+            const bool deep = candidate.hot && ticks >= 2000 * policy.rho;
             ++considered[c];
             const std::size_t effMaxValues = isMega ? megaMaxValues : std::min<std::size_t>(maxValues, deep ? 16 : 8);
             const std::size_t effMaxBytes = isMega ? megaMaxBytes : std::min<std::size_t>(maxBytes, deep ? 256 : 128);
             const auto resolveDirect = [&](OperationId def) { return ownership.ownerByOp[def.index]; };
+            SplitDiagnostics diag;
             const auto plan = findFanInCut(graph, analysis, ops, ownership.representatives[u], u, resolveDirect,
                                            finish, start[u], ticks, budget, effMaxValues, effMaxBytes,
-                                           cut.staticPredef.get(), candidate.hot, isMega, megaCone ? &decodeRowOps : nullptr, nullptr);
+                                           cut.staticPredef.get(), diag, candidate.hot, isMega, megaCone ? &decodeRowOps : nullptr, nullptr);
+            if (debug && policy.enabled) diag.log(c, u, policy.rho);
             peakGain[c] = std::max(peakGain[c], plan.gain);
-            const double threshold = (candidate.hot || isMega)
+            const double threshold = policy.enabled ? policy.margin(candidate.hot, isMega, false) : (candidate.hot || isMega)
                 ? std::min(180.0, 0.30 * hotTicks)
                 : std::min(250.0, 0.30 * minTicks);
             if (!plan.ways || plan.gain < threshold) continue;
@@ -3880,7 +3964,9 @@ void splitPostB1MegaClusters(const Graph& graph, Schedule& schedule,
 
     const auto oldSize = dag.leaders.size();
     const uint64_t maxBoxEmissionCost = kMaxBoxEmissionCost;
-    const auto hotTicks = core::generationSize("w13-tree-min-ticks", 600);
+    const StaticSplitPolicy policy(cut.staticPredef.get());
+    const double hotTicks = core::generationOption("w13-tree-min-ticks")
+        ? core::generationSize("w13-tree-min-ticks", 600) : 600 * policy.rho;
     const auto megaMaxValues = kMegaMaxValues;
     const auto megaMaxBytes = kMegaMaxBytes;
     const bool debug = core::generationFlag("mtask-debug");
@@ -3953,10 +4039,12 @@ void splitPostB1MegaClusters(const Graph& graph, Schedule& schedule,
         const OperationId rootOp = std::ranges::find(ops, ownership.representatives[u]) != ops.end()
             ? ownership.representatives[u]
             : ops.back();
+        SplitDiagnostics diag;
         const auto plan = findFanInCut(graph, analysis, ops, rootOp, u, resolveLeader,
                                        finish, start[u], ticks, budget, megaMaxValues, megaMaxBytes,
-                                       cut.staticPredef.get(), true, true, &decodeRowOps, &phaseVisible);
-        const double threshold = std::min(180.0, 0.30 * static_cast<double>(hotTicks));
+                                       cut.staticPredef.get(), diag, true, true, &decodeRowOps, &phaseVisible);
+        if (debug && policy.enabled) diag.log(c, u, policy.rho);
+        const double threshold = policy.enabled ? policy.margin(true, true, false) : std::min(180.0, 0.30 * hotTicks);
         if (!plan.ways || plan.gain < threshold) continue;
         const auto base = ownership.representatives.size();
         if (base + plan.ways > kNoCensusNode) break;

@@ -163,6 +163,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/demand.cpp
     lib/transform/grhsim-partition/state-cut.cpp
     lib/transform/grhsim-partition/static-predef.cpp
+    lib/transform/grhsim-partition/static-activity.cpp
     lib/transform/grhsim-partition/events.cpp
     lib/transform/grhsim-partition/verify-events.cpp
     lib/transform/grhsim-partition/verify-events-order.cpp

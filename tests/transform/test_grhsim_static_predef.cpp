@@ -252,9 +252,13 @@ Result run(const Files& files, Source src, int warm, int flags, int threads, boo
     if (active && predefined) check(before == snapshot(), "predefined guide changed");
     if (active) {
         const auto& costs = *s.stateCut->staticPredef;
-        check(!costs.activityEnabled && costs.liveQ == costs.bodyQ, "L2 stub changed costs");
-        for (auto op : s.units)
-            check(op.index < costs.bodyQ.size() && costs.wakeProb(op) == 1, "missing clone costs");
+        check(costs.activityEnabled == bool(flags & 1), "activity eligibility");
+        if (!(flags & 1)) check(costs.liveQ == costs.bodyQ, "L1 costs changed");
+        for (auto op : s.units) {
+            check(op.index < costs.bodyQ.size() && costs.liveTicks(op) > 0 &&
+                  costs.liveTicks(op) <= costs.bodyTicks(op), "missing clone costs");
+            if (!(flags & 1)) check(costs.wakeProb(op) == 1, "L1 wake");
+        }
     }
     partitionGraph(g, s, threads, model);
     const auto& cut = *s.stateCut;
@@ -307,9 +311,9 @@ void matrix() {
             const auto base = run(files, src, warm, 0, 1);
             check(base == run(files, src, warm, 1, 1), "L2 without L1 changed schedule");
             const auto l1 = run(files, src, warm, 2, 1);
-            check(l1 == run(files, src, warm, 3, 1), "L2 stub changed schedule");
+            const auto l2 = run(files, src, warm, 3, 1);
             if (warm || src == Source::BoolDiff || src == Source::Profile)
-                check(l1 == base, "legacy schedule changed");
+                check(l1 == base && l2 == base, "legacy schedule changed");
         }
     }
     const auto flat = run(files, Source::Null, 0, 0, 1, false);
@@ -326,6 +330,11 @@ void matrix() {
         for (int rep = 0; rep < 3; ++rep)
             check(ref == run(files, Source::Placement, 0, 2, threads, true, true), "thread determinism");
     check(ref == run(files, Source::Null, 0, 2, 1, true, true), "zero-trace paths disagree");
+    const auto l2 = run(files, Source::Placement, 0, 3, 1, true, true);
+    for (int threads : {1, 2, 4, 8})
+        for (int rep = 0; rep < 3; ++rep)
+            check(l2 == run(files, Source::Placement, 0, 3, threads, true, true), "L2 thread determinism");
+    check(l2 == run(files, Source::Null, 0, 3, 1, true, true), "L2 paths disagree");
 }
 
 void costs() {
@@ -570,12 +579,210 @@ void oracle() {
     }
 }
 
-// TODO(L2): correlation identities, width-sensitive equality, clock fanout,
-// array cell activity and terminal-only attenuation.
+struct ActivityFixture : Fixture {
+    Schedule schedule;
+    StaticPredefModel model;
+    StaticCutFeatures features;
+    std::vector<StaticValue> values;
+
+    ValueId pure(OperationKind kind, std::initializer_list<ValueId> args, int w = 1) {
+        const auto id = add(kind, args);
+        schedule.units.push_back(id);
+        return result(id, w);
+    }
+    ValueId constant(std::string literal, int w = 1) {
+        auto id = add(grh::op::constant, {});
+        g.setAttr(id, "constValue", std::move(literal));
+        return result(id, w);
+    }
+    ValueId clock() {
+        auto edge = add(sim::op::edgeDetect, {input("clk")});
+        g.setAttr(edge, "edge", std::string("posedge"));
+        schedule.cones.event.push_back(edge);
+        return result(edge);
+    }
+    OperationId writer(std::string name, ValueId fire, ValueId en, ValueId data) {
+        state(name, logic(g.valueWidth(data)));
+        auto id = add(sim::op::registerWritePort, {fire, en, data});
+        g.setAttr(id, "regSymbol", name);
+        schedule.units.push_back(id);
+        return id;
+    }
+    void evaluate() {
+        const auto size = g.operations().back().index + 1;
+        features = buildStaticFeatures(g, schedule, size, model);
+        evaluateStaticActivity(g, schedule, size, features, model, &values);
+        check(model.activityEnabled && features.sanitized == 0 && std::isfinite(features.activityResidual),
+              "invalid activity model");
+        for (auto v : g.values()) {
+            const auto [b, z, a, cell] = values[v.index];
+            const auto w = g.valueWidth(v);
+            check(b >= 0 && b <= 1 && z >= b && z <= std::min(1.f, w * b) &&
+                  a >= 0 && a <= std::min({1.f, 2 * z, 2 * w * (1 - b)}) &&
+                  cell >= 0 && cell <= a, "invalid value probability");
+        }
+        for (auto id : schedule.units)
+            check(model.wakeProb(id) >= 0.01999 && model.wakeProb(id) <= 1 &&
+                  model.liveQ[id.index] && model.liveQ[id.index] <= model.bodyQ[id.index], "invalid demand");
+    }
+    StaticValue get(ValueId v) const { return values[v.index]; }
+    double wake(ValueId v) const { return model.wakeProb(g.valueDef(v)); }
+};
+
+void identities() {
+    namespace op = grh::op;
+    ActivityFixture f;
+    auto a = f.input("a"), b = f.input("b");
+    auto independent = f.pure(op::bitAnd, {a, f.pure(op::bitNot, {b})});
+    auto zero = f.pure(op::bitAnd, {a, f.pure(op::bitNot, {f.pure(op::assign, {a})})});
+    auto other = f.pure(op::bitXor, {a, a});
+    auto chain = f.pure(op::bitAnd, {a, b});
+    for (auto s : {"c", "d"}) chain = f.pure(op::bitAnd, {chain, f.input(s)});
+    std::vector<ValueId> eq;
+    for (auto w : {1, 4, 8, 12, 16})
+        eq.push_back(f.pure(op::eq, {f.input("x" + std::to_string(w), w), f.input("y" + std::to_string(w), w)}));
+    auto mux = f.pure(op::mux, {a, b, b});
+    f.evaluate();
+    check(f.get(independent).b > 0 && f.get(independent).b < 0.5, "false correlation");
+    for (auto v : {zero, other})
+        check(!f.get(v).a && !f.get(v).b && f.wake(v) > 0.2, "wake and output correlation");
+    check(f.get(chain).b > 0 && f.get(chain).b < 0.25, "conjunction did not decay");
+    check(f.get(mux).a == f.get(b).a, "identical mux arms");
+    float previous = 1;
+    for (auto v : eq) {
+        check(f.get(v).b > 0 && f.get(v).b < previous && f.wake(v) > 0.2, "comparison width");
+        previous = f.get(v).b;
+    }
+}
+
+void clockAndSinks() {
+    ActivityFixture f;
+    const auto clk = f.clock(), data = f.input("data"), en = f.input("en");
+    const auto cold = f.pure(grh::op::eq, {f.input("x", 16), f.input("y", 16)});
+    const auto hot = f.constant("1'b1");
+    const auto plain = f.pure(grh::op::assign, {data});
+    const auto observed = f.pure(grh::op::assign, {data});
+    const auto shared = f.pure(grh::op::assign, {data});
+    const auto dpi = f.pure(grh::op::assign, {data});
+    f.schedule.cones.visible.push_back(plain);
+    const auto task = f.add(sim::op::systemTask, {clk, cold, observed, shared, plain, dpi});
+    f.schedule.units.push_back(task);
+    f.schedule.units.push_back(f.add(sim::op::dpicCall, {clk, en, dpi}));
+    const auto a = f.writer("cold", clk, cold, shared);
+    const auto b = f.writer("hot", clk, hot, shared);
+    for (int j = 0; j < 1000; ++j) f.writer("s" + std::to_string(j), clk, en, data);
+    f.evaluate();
+    check(std::abs(f.wake(plain) - 0.216) < 0.00002 && f.wake(plain) == f.wake(shared) &&
+          f.wake(dpi) == f.wake(plain), "clock flooding or functional attenuation");
+    check(std::abs(f.wake(observed) - (0.02 + 0.98 * 0.75 * 0.2)) < 0.00002 &&
+          std::abs(f.model.wakeProb(task) - (0.02 + 0.98 * 0.75 * 0.08)) < 0.00003, "terminal attenuation");
+    check(f.model.enableProb(a) < 0.001 && f.model.enableProb(b) == 1 &&
+          f.model.liveTicks(a) < f.model.liveTicks(b), "writer sensitivity");
+    const std::array cluster{a, b};
+    const auto expected = 4 + std::llround(0.8 * (f.model.liveTicks(a) + f.model.liveTicks(b)) +
+        0.2 * (f.model.bodyTicks(a) + f.model.bodyTicks(b)) * f.model.wakeProb(b));
+    check(f.model.clusterLiveTicks(cluster) == uint64_t(expected), "cluster hedge");
+}
+
+void arrays() {
+    ActivityFixture f;
+    const auto clk = f.clock(), one = f.constant("1'b1"), index = f.constant("8'd7", 8);
+    f.state("mem", logic(32, 256));
+    const auto decl = f.g.operations().back();
+    auto read = [&](ValueId idx) {
+        auto v = f.pure(grh::op::registerReadArrayPort, {idx}, 32);
+        f.g.setAttr(f.g.valueDef(v), "regSymbol", std::string("mem"));
+        return v;
+    };
+    auto other = read(f.constant("8'd23", 8)), hit = read(f.constant("8'd7", 8));
+    auto wr = f.add(sim::op::registerWriteArrayPort, {clk, one, index, f.input("word", 32)});
+    f.g.setAttr(wr, "regSymbol", std::string("mem"));
+    f.schedule.units.push_back(wr);
+    f.evaluate();
+    const auto rate = f.model.stateToggleRate(decl);
+    check(rate > 0.5 && std::abs(f.get(hit).a - rate) < 0.00002 &&
+          std::abs(256 * f.get(other).a - rate) < 0.00002, "array cell dilution");
+}
+
+void activityPlacement() {
+    // Equal length, independent state chains. Only the writer predicates
+    // distinguish the alternating hot and cold lanes.
+    auto cut = [](bool active) {
+        const TestGeneration opts{"-gen-hier-repcut=1", "-gen-static-predef-l1=1",
+                                  "-gen-static-predef-l2=" + std::to_string(active)};
+        Fixture f;
+        auto edge = f.add(sim::op::edgeDetect, {f.input("clock")});
+        f.g.setAttr(edge, "edge", std::string("posedge"));
+        const auto clk = f.result(edge);
+        const auto x = f.input("x", 16), y = f.input("y", 16);
+        std::vector<OperationId> last;
+        for (int i = 0; i < 48; ++i) {
+            const auto name = "r" + std::to_string(i);
+            f.state(name, logic(32));
+            const auto read = f.add(grh::op::registerReadPort, {});
+            f.g.setAttr(read, "regSymbol", name);
+            auto v = f.result(read, 32);
+            for (int j = 0; j < 31; ++j) v = f.result(f.add(grh::op::bitNot, {v}), 32);
+            last.push_back(f.g.valueDef(v));
+            const auto enable = f.result(f.add(grh::op::eq, {x, (i % 2) ? y : x}));
+            const auto port = f.add(sim::op::registerWritePort, {clk, enable, v});
+            f.g.setAttr(port, "regSymbol", name);
+            f.g.setAttr(port, "writerOrder", int64_t(0));
+        }
+        Schedule s;
+        s.simThreads = 8;
+        s.cacheGroups = 4;
+        s.capacity = 1;
+        s.partitionMode = PartitionMode::EventTwoLayer;
+        s.exactWakeSources = s.sameActivity = true;
+        s.cones = classifyCones(f.g, 1, false, {}, true);
+        coarsenGraph(f.g, s, 1);
+        cutStateCones(f.g, s, 1);
+        const auto& m = *s.stateCut->staticPredef;
+        check(m.bodyTicks(last[0]) == m.bodyTicks(last[1]), "unequal static cone");
+        if (active) check(m.liveTicks(last[1]) < m.liveTicks(last[0]), "missing feedback sensitivity");
+        std::vector<uint64_t> load(4);
+        for (auto id : s.units) load.at(s.stateCut->operation[id.index]) += m.liveQ[id.index];
+        Ids owners;
+        for (auto id : last) owners.push_back(s.stateCut->operation[id.index]);
+        return std::pair{owners, load};
+    };
+    const auto l1 = cut(false), l2 = cut(true);
+    check(l1.first != l2.first && l1.second != l2.second, "activity did not affect placement");
+}
+
+void fuzzActivity() {
+    namespace op = grh::op;
+    std::mt19937 random(4137);
+    constexpr OperationKind binary[]{op::bitAnd, op::bitOr, op::bitXor, op::bitXnor, op::add, op::mul,
+                                    op::div, op::sub, op::mod, op::shl, op::aShr, op::lShr};
+    for (int j = 0; j < 500; ++j) {
+        ActivityFixture f;
+        const int w = 1 + random() % 160;
+        std::vector<ValueId> pool{f.input("x", w), f.input("y", w), f.input("z", w)};
+        auto pick = [&] { return pool[random() % pool.size()]; };
+        for (int i = 0; i < 80; ++i) {
+            auto x = pick(), y = pick();
+            auto k = binary[random() % std::size(binary)];
+            if (i % 4 == 0) {
+                const auto sel = f.pure(op::eq, {x, y});
+                pool.push_back(f.pure(op::mux, {sel, pick(), pick()}, w));
+            } else if (i % 7 == 0) pool.push_back(f.pure(op::bitNot, {x}, w));
+            else pool.push_back(f.pure(k, {x, y}, w));
+        }
+        f.evaluate();
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        identities();
+        clockAndSinks();
+        arrays();
+        activityPlacement();
+        fuzzActivity();
         costs();
         dispersion();
         largeGuardedRoot();

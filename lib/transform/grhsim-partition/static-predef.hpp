@@ -60,8 +60,13 @@ StaticStatePrice priceStaticState(const core::LogicalType& type, uint32_t writer
                                   double toggleRate, bool provenImmutable = false) noexcept;
 StaticCutFeatures buildStaticFeatures(const core::Graph& graph, const Schedule& schedule,
                                       std::size_t size, StaticPredefModel& model);
+// Optional test observation of final bit density, nonzero and word/cell change.
+struct StaticValue {
+    float b = 0.5f, z = 0.5f, a = 0.25f, cell = 0.25f;
+};
 void evaluateStaticActivity(const core::Graph& graph, const Schedule& schedule, std::size_t size,
-                            StaticCutFeatures& features, StaticPredefModel& model);
+                            StaticCutFeatures& features, StaticPredefModel& model,
+                            std::vector<StaticValue>* observations = nullptr);
 
 struct StaticVertex {
     uint64_t body = 0, live = 0, wide = 0, privateQ = 0, depth = 0, liveDepth = 0;

@@ -286,12 +286,6 @@ StaticCutFeatures buildStaticFeatures(const core::Graph& graph, const Schedule& 
     return f;
 }
 
-void evaluateStaticActivity(const core::Graph&, const Schedule&, std::size_t,
-                            StaticCutFeatures&, StaticPredefModel& model) {
-    // TODO(L2): replace the unit-wake prior initialized by buildStaticFeatures.
-    model.activityEnabled = false;
-}
-
 void StaticPlacement::accumulate(const StaticPredefModel& model, uint32_t i, std::span<const uint32_t> dst) {
     auto share = [&](uint32_t w, std::size_t j) {
         return w / dst.size() + (j < w % dst.size());
@@ -643,7 +637,7 @@ class StaticRefiner {
         m.p3 = traffic.p3;
         // Width has little independent predictive value after calibration.
         // Keep it as a small stress term, outside source selection.
-        const std::array<double, 4> pi = activity ? std::array{0.25, 0.45, 0.15, 0.15}
+        const std::array<double, 4> pi = activity ? std::array{0.30, 0.55, 0.025, 0.125}
                                                   : std::array{0.85, 0.0, 0.025, 0.125};
         double variance = 0;
         for (uint32_t c = 0; c < p; ++c) {
@@ -688,7 +682,7 @@ class StaticRefiner {
         const double rep = 0.5 * (norm(m.active, base.active) + norm(m.work, base.work));
         // Different islands can peak on body and live work. Reward reducing
         // either overload even when the other still sets the maximum.
-        m.objective = 0.60 * weighted + 0.50 * tail + 0.15 * variance / p + 0.005 * m.collision
+        m.objective = 0.60 * weighted + 0.50 * tail + (activity ? 8.0 : 0.15) * variance / p + 0.005 * m.collision
                     + 0.06 * j2 + 0.14 * j3 + 1.50 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
         return m;
     }

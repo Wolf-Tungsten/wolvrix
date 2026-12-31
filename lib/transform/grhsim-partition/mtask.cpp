@@ -1,3 +1,4 @@
+#include "static-predef.hpp"
 #include "core/generation_options.hpp"
 #include "transform/grhsim-partition/mtask.hpp"
 
@@ -4716,6 +4717,8 @@ void planMTasksIsland(
     const std::size_t K = islandNodes.size();
     const std::size_t numOrig = schedule.nodes.size();
     const bool hasGuide = model && model->sampleCount() > 0;
+    const auto* staticModel = schedule.stateCut ? schedule.stateCut->staticPredef.get() : nullptr;
+    const bool hasLiveCosts = hasGuide || staticModel;
 
     std::vector<uint32_t> origComputeRank(numOrig, 0);
     for (std::size_t i = 0; i < schedule.compute.size(); ++i)
@@ -4778,7 +4781,9 @@ void planMTasksIsland(
                 }
         }
         cl.cost = computeNodeCost(graph, schedule.nodes[u]);
-        if (hasGuide) {
+        if (staticModel) {
+            cl.liveCost = staticModel->clusterLiveTicks(schedule.nodes[u].members);
+        } else if (hasGuide) {
             const auto rawOpt = model->calibratedNodeWeight(cl.cost, schedule.nodes[u].members);
             const uint64_t maxSane = std::max<uint64_t>(cl.cost * 8, 65536);
             cl.liveCost = std::clamp<uint64_t>(rawOpt, 1, maxSane);
@@ -4915,7 +4920,7 @@ void planMTasksIsland(
     for (auto& nd : nodes) {
         const uint64_t extra = 64 * std::min<std::size_t>(8, nd.succ.size() / 8);
         nd.cost += extra;
-        if (!hasGuide) nd.liveCost += extra;
+        if (!hasLiveCosts) nd.liveCost += extra;
         totalCost += extra;
     }
     rebuild();
@@ -4963,7 +4968,7 @@ void planMTasksIsland(
             }
             origSnap.nodeToLocal.emplace(islandNodes[i], i);
         }
-        const std::size_t rawK = (hasGuide && model->scenarioCount() >= 2) ? model->scenarioCount() : 0;
+        const std::size_t rawK = (hasGuide && !staticModel && model->scenarioCount() >= 2) ? model->scenarioCount() : 0;
         const std::size_t nScen = rawK > 0 ? std::min<std::size_t>(rawK, 48) : 1;
         origSnap.nScen = nScen;
         origSnap.scenProb.assign(nScen, 1.0 / double(nScen));
@@ -5008,7 +5013,7 @@ void planMTasksIsland(
             }
         } else {
             for (uint32_t i = 0; i < K; ++i) {
-                const double w = double(std::max<uint64_t>(1, hasGuide ? origSnap.liveCost[i] : origSnap.cost[i]));
+                const double w = double(std::max<uint64_t>(1, hasLiveCosts ? origSnap.liveCost[i] : origSnap.cost[i]));
                 origSnap.origDur[i] = static_cast<float>(w);
                 origSnap.origDurMean[i] = w;
             }
@@ -5074,7 +5079,7 @@ void planMTasksIsland(
         }
         if (!placedKm1) {
             uint64_t prefix = 0;
-            const uint64_t denom = std::max<uint64_t>(1, totalCost);
+            const uint64_t denom = std::max<uint64_t>(1, staticModel ? totalLive : totalCost);
             std::unordered_map<uint32_t, uint32_t> compPart;
             for (auto u : order) {
                 uint32_t p = static_cast<uint32_t>(std::min<uint64_t>(B - 1, prefix * B / denom));
@@ -5083,7 +5088,7 @@ void planMTasksIsland(
                     p = it->second;
                 }
                 nodes[u].part = p;
-                prefix += nodes[u].cost;
+                prefix += staticModel ? nodes[u].liveCost : nodes[u].cost;
             }
         }
         // Wave 13 Pillar 1: Spread siblings of the same splitGroup across distinct home lanes.
@@ -5118,13 +5123,13 @@ void planMTasksIsland(
     const uint64_t cpCap = large
         ? std::max<uint64_t>(rawCP * 9 / 8, (totalCost * 6) / std::max<uint64_t>(1, 5 * B))
         : UINT64_MAX / 4;
-    const uint64_t liveCpCap = (large && hasGuide)
+    const uint64_t liveCpCap = (large && hasLiveCosts)
         ? std::max<uint64_t>(rawLiveCP * (enableP10CpSqueeze ? 17 : 18) / 16,
                              (totalLive * 6) / std::max<uint64_t>(1, 5 * B))
         : UINT64_MAX / 4;
     // P10C-2: Bound per-task live cost strictly to max(totalLive/(4B), rawLiveCP/6) instead of rawLiveCP,
     // preventing coarsening from bundling 3k-5k t/c of unrelated nodes into a single bloated CP task!
-    const uint64_t liveTaskCap = hasGuide
+    const uint64_t liveTaskCap = hasLiveCosts
         ? (enableP10CpSqueeze
                ? std::max<uint64_t>(totalLive / std::max<uint64_t>(1, 4 * B), rawLiveCP / 6)
                : std::max<uint64_t>(rawLiveCP, totalLive / std::max<uint64_t>(1, 4 * B)))
@@ -5263,7 +5268,7 @@ void planMTasksIsland(
                 // P10C-2: Isolate critical/near-critical nodes (within 12.5% of CP) from bulk high-slack
                 // nodes during horizontal bucketing so bulk ops never stretch the island critical path!
                 auto isCritNode = [&](uint32_t u) -> uint8_t {
-                    if (!enableP10CpSqueeze || !hasGuide || curLiveCP == 0) return 0u;
+                    if (!enableP10CpSqueeze || !hasLiveCosts || curLiveCP == 0) return 0u;
                     const uint64_t path = nodes[u].liveTop + nodes[u].liveCost + nodes[u].liveTail;
                     return (path * 8 >= curLiveCP * 7) ? 1u : 0u;
                 };
@@ -5284,7 +5289,7 @@ void planMTasksIsland(
                 uint64_t bCost = 0, bLive = 0;
                 for (auto u : sorted) {
                     const uint64_t eCap = lvlCap[nodes[u].level];
-                    const uint64_t eLiveCap = hasGuide ? lvlLiveCap[nodes[u].level] : UINT64_MAX / 4;
+                    const uint64_t eLiveCap = hasLiveCosts ? lvlLiveCap[nodes[u].level] : UINT64_MAX / 4;
                     if (bucket == UINT32_MAX || nodes[bucket].level != nodes[u].level ||
                         nodes[bucket].eventClass != nodes[u].eventClass ||
                         (!mixExp && nodes[bucket].expWriter != nodes[u].expWriter) ||
@@ -5351,7 +5356,7 @@ void planMTasksIsland(
             contractDeg1Isl(cap, cpCap, liveCpCap, liveTaskCap, /*ignorePart=*/false, target);
         if (order.size() > target) {
             const uint64_t cap2 = std::max(cap, totalCost / std::max<std::size_t>(1, target / 2));
-            const uint64_t liveCap2 = hasGuide
+            const uint64_t liveCap2 = hasLiveCosts
                 ? std::max<uint64_t>(liveTaskCap, totalLive / std::max<std::size_t>(1, 3 * B))
                 : UINT64_MAX / 4;
             bucketIsl(cap2, B, cpCap, liveCpCap, liveCap2, maxSlotsTask, false);
@@ -5368,7 +5373,7 @@ void planMTasksIsland(
             const uint64_t liveCp3 = (liveCpCap < UINT64_MAX / 8)
                 ? std::max<uint64_t>(rawLiveCP * 5 / 4, (totalLive * 13) / std::max<uint64_t>(1, 10 * B))
                 : liveCpCap;
-            const uint64_t liveCap3 = hasGuide
+            const uint64_t liveCap3 = hasLiveCosts
                 ? std::max<uint64_t>(liveTaskCap * 3 / 2, totalLive / std::max<std::size_t>(1, 2 * B))
                 : UINT64_MAX / 4;
             bucketIsl(cap3, std::max<std::size_t>(1, B / 2), cp3, liveCp3, liveCap3, maxSlotsTask * 2, false);
@@ -5382,7 +5387,7 @@ void planMTasksIsland(
         if (enableP10CpSqueeze && order.size() > B * 16) {
             const std::size_t minCnt = std::max<std::size_t>(B * 16, target / 2);
             const uint64_t capDeg = std::max(cap * 2, totalCost / std::max<std::size_t>(1, target / 2));
-            const uint64_t liveDeg = hasGuide
+            const uint64_t liveDeg = hasLiveCosts
                 ? std::max<uint64_t>(liveTaskCap, totalLive / std::max<std::size_t>(1, 3 * B))
                 : UINT64_MAX / 4;
             contractDeg1Isl(capDeg, cpCap, liveCpCap, liveDeg, /*ignorePart=*/true, minCnt);
@@ -5620,14 +5625,14 @@ void planMTasksIsland(
     std::vector<uint64_t> bottom(nodes.size(), 0);
     std::vector<uint32_t> remaining(nodes.size(), 0);
     auto weightOf = [&](uint32_t u) -> uint64_t {
-        return hasGuide ? nodes[u].liveCost : nodes[u].cost;
+        return hasLiveCosts ? nodes[u].liveCost : nodes[u].cost;
     };
     uint64_t totalSchedW = 0;
     for (auto u : order) totalSchedW += weightOf(u);
     const uint64_t meanTaskW = M ? (totalSchedW / M) : 1;
     // Align with runtime CcdLocalPlan::scheduleLocal() transfer/wait penalty (~120t) when calibrated,
     // scaled gently when using uncalibrated static cost units.
-    const uint64_t xLanePen = (hasGuide && model->hasSiliconCalibration())
+    const uint64_t xLanePen = (staticModel || (hasGuide && model->hasSiliconCalibration()))
         ? uint64_t{120}
         : std::clamp<uint64_t>(meanTaskW / 5, 120u, 800u);
     const uint64_t homeAffBonus = std::max<uint64_t>(40u, xLanePen / 3);

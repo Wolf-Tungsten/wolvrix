@@ -183,6 +183,8 @@ constexpr Definition definitions[] = {
     {"sparse-nba-change-filter", Kind::Boolean},
     {"sparse-nba-emit", Kind::Boolean},
     {"sparse-state-align", Kind::Choice, "0 none lane ccd"},
+    {"static-predef-l1", Kind::Boolean},
+    {"static-predef-l2", Kind::Boolean},
     {"structure-cross-values", Kind::Boolean},
     {"structure-examples", Kind::Text},
     {"structure-instance-phases", Kind::Text},

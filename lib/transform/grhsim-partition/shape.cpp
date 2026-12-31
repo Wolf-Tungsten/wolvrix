@@ -1,3 +1,4 @@
+#include "static-predef.hpp"
 #include "core/generation_options.hpp"
 #include "transform/grhsim-partition/shape.hpp"
 #include "transform/grhsim-partition/skeleton.hpp"
@@ -3493,7 +3494,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                     continue;
                 }
                 const uint32_t trueBytes = static_cast<uint32_t>(rawBytes);
-                const double tr = hasShadowGuide ? guideModel->stateToggleRatePerCycle(row.declaration) : 0.05;
+                const double tr = cut.staticPredef ? cut.staticPredef->stateToggleRate(row.declaration)
+                    : (hasShadowGuide ? guideModel->stateToggleRatePerCycle(row.declaration) : 0.05);
                 // Cycle-equivalent pull weight: dynamic memcpy + descriptor cost + static footprint/scan floor.
                 const double physW = tr * (12.0 + double(trueBytes) / 16.0) + 1.5 + double(trueBytes) / 1024.0;
                 const uint64_t hotW = std::max<uint64_t>(1u, static_cast<uint64_t>(std::llround(physW * 256.0)));

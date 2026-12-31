@@ -162,6 +162,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/demand.cpp
     lib/transform/grhsim-partition/state-cut.cpp
+    lib/transform/grhsim-partition/static-predef.cpp
     lib/transform/grhsim-partition/events.cpp
     lib/transform/grhsim-partition/verify-events.cpp
     lib/transform/grhsim-partition/verify-events-order.cpp
@@ -680,6 +681,10 @@ target_link_libraries(grhsim-mtask-schedule-test PRIVATE wolvrix-lib)
 target_compile_definitions(grhsim-mtask-schedule-test PRIVATE
     WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-mtask")
 register_test_exe(grhsim-mtask-schedule-test)
+
+add_executable(grhsim-static-predef-test tests/transform/test_grhsim_static_predef.cpp)
+target_link_libraries(grhsim-static-predef-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-static-predef-test)
 
 add_executable(grhsim-native-km1-test tests/transform/test_grhsim_native_km1.cpp)
 target_link_libraries(grhsim-native-km1-test PRIVATE wolvrix-lib)

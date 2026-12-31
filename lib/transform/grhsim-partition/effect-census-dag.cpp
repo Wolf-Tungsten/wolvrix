@@ -1,3 +1,4 @@
+#include "static-predef.hpp"
 #include "core/generation_options.hpp"
 #include "effect-census.hpp"
 #include "event-packing-cost.hpp"
@@ -3316,14 +3317,17 @@ ValueId sharedTaskEnableSpan(const Graph& graph, std::span<const OperationId> op
 }
 
 std::pair<double, uint64_t> estimateClusterLiveTicks(const Graph& graph, std::span<const OperationId> ops,
-                                                     const guide::Model* costModel, bool megaCone)
+                                                     const guide::Model* costModel, bool megaCone,
+                                                     const StaticPredefModel* staticModel)
 {
     uint64_t cost = 4;
     for (auto op : ops)
         cost += guide::estimateEmissionSize(graph.opKind(op), guide::emissionSizeWidth(graph, op)).value_or(1);
     const bool guided = costModel && costModel->sampleCount() > 0;
     double ticks = static_cast<double>(ops.size());
-    if (guided) {
+    if (staticModel) {
+        ticks = staticModel->clusterLiveTicks(ops);
+    } else if (guided) {
         ticks = static_cast<double>(std::clamp<uint64_t>(
             costModel->calibratedNodeWeight(cost, ops, megaCone ? 0.0 : -1.0),
             1, std::max<uint64_t>(cost * 8, 65536)));
@@ -3332,9 +3336,22 @@ std::pair<double, uint64_t> estimateClusterLiveTicks(const Graph& graph, std::sp
         // Prevent dormant single-predicate systemTask monoliths behind `if (taskEnable)`
         // from inflating islandCP and masking hot critical-path candidates.
         if (const auto enable = sharedTaskEnableSpan(graph, ops)) {
-            const double enProb = guided ? std::clamp(costModel->trueProb(enable), 0.0, 1.0) : 0.01;
-            if (enProb < 0.10)
-                ticks = 28.0 + ticks * enProb;
+            if (staticModel) {
+                double body = 4, enProb = 0.01;
+                bool found = false;
+                for (auto op : ops) {
+                    body += staticModel->bodyTicks(op);
+                    if (staticModel->activityEnabled && !found && graph.opKind(op) == sim::op::systemTask) {
+                        enProb = staticModel->enableProb(op);
+                        found = true;
+                    }
+                }
+                if (enProb < 0.10) ticks = std::min(ticks, 28.0 + body * enProb);
+            } else {
+                const double enProb = guided ? std::clamp(costModel->trueProb(enable), 0.0, 1.0) : 0.01;
+                if (enProb < 0.10)
+                    ticks = 28.0 + ticks * enProb;
+            }
         }
     }
     return {ticks, cost};
@@ -3366,7 +3383,7 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
                       CensusNode owner, ResolveOwner&& resolveOwner,
                       std::span<const double> finish, double start, double ticks,
                       std::size_t maxWays, std::size_t maxValues, std::size_t maxBytes,
-                      bool hot, bool megaMode = false,
+                      const StaticPredefModel* staticModel, bool hot, bool megaMode = false,
                       const std::unordered_set<uint32_t>* anchoredOps = nullptr,
                       const LocalValues* phaseVisible = nullptr)
 {
@@ -3428,7 +3445,8 @@ FanInCut findFanInCut(const Graph& graph, const EventAnalysis& analysis,
             }
         }
         local.emplace(op.index, i);
-        work[i] = guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
+        work[i] = staticModel ? staticModel->liveTicks(op)
+                              : guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
         total += work[i];
     }
     if (total <= 0 || !local.contains(root.index)) return {};
@@ -3680,7 +3698,7 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
         std::vector<uint32_t> island(curN);
         for (auto u : curOrder) {
             island[u] = cut.operation[ownership.representatives[u].index];
-            const auto [ticks, _] = estimateClusterLiveTicks(graph, nodeOps[u], costModel, megaCone);
+            const auto [ticks, _] = estimateClusterLiveTicks(graph, nodeOps[u], costModel, megaCone, cut.staticPredef.get());
             finish[u] = start[u] + ticks;
             for (auto arc : dag.outgoing[u]) start[arc.to] = std::max(start[arc.to], finish[u]);
             if (island[u] < p) islandCP[island[u]] = std::max(islandCP[island[u]], finish[u]);
@@ -3750,7 +3768,7 @@ std::vector<uint32_t> splitGiantEventNodes(const Graph& graph, const Schedule& s
             const auto resolveDirect = [&](OperationId def) { return ownership.ownerByOp[def.index]; };
             const auto plan = findFanInCut(graph, analysis, ops, ownership.representatives[u], u, resolveDirect,
                                            finish, start[u], ticks, budget, effMaxValues, effMaxBytes,
-                                           candidate.hot, isMega, megaCone ? &decodeRowOps : nullptr, nullptr);
+                                           cut.staticPredef.get(), candidate.hot, isMega, megaCone ? &decodeRowOps : nullptr, nullptr);
             peakGain[c] = std::max(peakGain[c], plan.gain);
             const double threshold = (candidate.hot || isMega)
                 ? std::min(180.0, 0.30 * hotTicks)
@@ -3888,7 +3906,7 @@ void splitPostB1MegaClusters(const Graph& graph, Schedule& schedule,
     std::vector<uint64_t> emitCosts(oldSize);
     bool anyCandidate = false;
     for (auto u : topo) {
-        const auto [ticks, eCost] = estimateClusterLiveTicks(graph, leaderOps[u], costModel, true);
+        const auto [ticks, eCost] = estimateClusterLiveTicks(graph, leaderOps[u], costModel, true, cut.staticPredef.get());
         emitCosts[u] = eCost;
         finish[u] = start[u] + ticks;
         for (auto arc : dag.outgoing[u]) start[arc.to] = std::max(start[arc.to], finish[u]);
@@ -3937,7 +3955,7 @@ void splitPostB1MegaClusters(const Graph& graph, Schedule& schedule,
             : ops.back();
         const auto plan = findFanInCut(graph, analysis, ops, rootOp, u, resolveLeader,
                                        finish, start[u], ticks, budget, megaMaxValues, megaMaxBytes,
-                                       true, true, &decodeRowOps, &phaseVisible);
+                                       cut.staticPredef.get(), true, true, &decodeRowOps, &phaseVisible);
         const double threshold = std::min(180.0, 0.30 * static_cast<double>(hotTicks));
         if (!plan.ways || plan.gain < threshold) continue;
         const auto base = ownership.representatives.size();

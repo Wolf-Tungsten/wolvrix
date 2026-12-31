@@ -1,5 +1,6 @@
 #include "core/generation_options.hpp"
 #include "state-cut.hpp"
+#include "static-predef.hpp"
 
 #include "../repcut-placement.hpp"
 #include "core/attributes.hpp"
@@ -18,12 +19,15 @@
 
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <ranges>
+#include <span>
 #include <sstream>
 #include <string_view>
 
@@ -171,6 +175,11 @@ public:
         : inputs_(inputs), cost_(cost), roots_(roots), users_(p, Indices(cost.size())),
           members_(cost.size()), load(p) {
         for (uint32_t v = 0; v < part.size(); ++v) update(v, part[v], true);
+    }
+
+    StaticRefineStats refineStatic(Indices& part, const HyperGraph& h, const StaticPlacement& data,
+                                   const StaticPredefModel& model, uint32_t lanes) {
+        return partition::refineStatic({inputs_, cost_, roots_, users_, members_, load, part}, h, data, model, lanes);
     }
 
     void refine(Indices& part, const HyperGraph& h) {
@@ -2500,24 +2509,6 @@ static Indices solvePhysicalPairing(std::span<const uint64_t> traffic, uint32_t 
     return lane;
 }
 
-static uint64_t storageBytesOf(const core::LogicalType& lt) noexcept {
-    if (lt.kind == ValueType::Real) return 8u;
-    if (lt.kind == ValueType::String) return 32u;
-    auto uintBytes = [](int64_t w) noexcept -> uint64_t {
-        if (w <= 8) return 1u;
-        if (w <= 16) return 2u;
-        if (w <= 32) return 4u;
-        if (w <= 64) return 8u;
-        return static_cast<uint64_t>((w + 63) / 64) * 8u;
-    };
-    if (!lt.shape.empty()) {
-        const int64_t lw = std::max<int64_t>(1, lt.leafWidth());
-        const uint64_t elems = static_cast<uint64_t>(std::max<int64_t>(1, lt.width / lw));
-        return elems * uintBytes(lw);
-    }
-    return uintBytes(lt.width);
-}
-
 static std::vector<int32_t> quantizeCutWeights(std::span<const uint64_t> raw, uint64_t maxSum) {
     uint64_t sum = 0;
     for (auto w : raw) sum += std::max<uint64_t>(1, w);
@@ -2575,10 +2566,28 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
 
     const auto& units = schedule.units;
     const auto size = std::ranges::max(graph.operations(), {}, &OperationId::index).index + 1;
+    const char* warmAssignPath = wantHier ? core::generationOption("warmstart-islands") : nullptr;
+    const char* warmProfilePath = wantHier ? core::generationOption("warmstart-profile") : nullptr;
+    const bool hasWarmAssign = warmAssignPath && warmAssignPath[0] != '\0';
+    const bool hasWarmProfile = warmProfilePath && warmProfilePath[0] != '\0';
     const bool useGuide = wantHier && model && model->sampleCount() > 0;
+    const bool hasTracedGuide = useGuide && (model->source() == guide::ModelSource::BoolDiff ||
+                                             model->source() == guide::ModelSource::Profile);
+    const bool isZeroTraceHier = wantHier && !hasTracedGuide && !hasWarmAssign && !hasWarmProfile;
+    const bool staticL1 = isZeroTraceHier && core::generationFlag("static-predef-l1", true);
+    const bool staticL2 = staticL1 && core::generationFlag("static-predef-l2", true);
+    const bool useLegacyGuideCosts = useGuide && !staticL1;
+    std::shared_ptr<StaticPredefModel> staticModel;
+    StaticPlacement placement;
+    if (staticL1) {
+        staticModel = std::make_shared<StaticPredefModel>();
+        placement.features = buildStaticFeatures(graph, schedule, size, *staticModel);
+        if (staticL2) evaluateStaticActivity(graph, schedule, size, placement.features, *staticModel);
+        placement.readState.assign(size, none);
+    }
     guide::RepCutScenarioTable scenTbl;
     std::vector<uint32_t> opToUnitIdx;
-    if (useGuide) {
+    if (useLegacyGuideCosts) {
         guide::RepCutCostOptions repOpts;
         repOpts.scenarios = 96;
         const bool physAux = [] {
@@ -2619,16 +2628,22 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const auto i = op.index;
         const auto kind = graph.opKind(op);
         compute[i] = true;
-        const uint32_t statSz = guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
-        statCost[i] = statSz;
-        if (useGuide && opToUnitIdx[i] < scenTbl.opLiveBlend.size()) {
-            const double lv = scenTbl.estimatedLiveCost(opToUnitIdx[i]);
-            cost[i] = (lv > 1e-6)
-                ? static_cast<uint32_t>(std::min<uint64_t>(
-                      UINT32_MAX / 4, std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(lv * 256.0)))))
-                : 0u;
+        if (staticL1) {
+            statCost[i] = staticModel->bodyQ[i];
+            cost[i] = (4ULL * staticModel->liveQ[i] + statCost[i] + 2) / 5;
+            if (isRead(kind)) placement.readState[i] = stateDeclaration(graph, op).index;
         } else {
-            cost[i] = statSz;
+            const uint32_t statSz = guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
+            statCost[i] = statSz;
+            if (useLegacyGuideCosts && opToUnitIdx[i] < scenTbl.opLiveBlend.size()) {
+                const double lv = scenTbl.estimatedLiveCost(opToUnitIdx[i]);
+                cost[i] = (lv > 1e-6)
+                    ? static_cast<uint32_t>(std::min<uint64_t>(
+                          UINT32_MAX / 4, std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(lv * 256.0)))))
+                    : 0u;
+            } else {
+                cost[i] = statSz;
+            }
         }
         if (isWrite(kind)) {
             const auto decl = stateDeclaration(graph, op);
@@ -2647,6 +2662,16 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             if (!def || !compute[def.index]) continue;
             inputs[i].push_back(def.index);
             token = tie(token, producer[def.index]);
+        }
+        if (staticL1) {
+            auto& f = placement.features;
+            uint64_t depth = 0, liveDepth = 0;
+            for (auto d : inputs[i]) {
+                depth = std::max(depth, f.depthQ[d]);
+                liveDepth = std::max(liveDepth, f.liveDepthQ[d]);
+            }
+            f.depthQ[i] = depth + statCost[i];
+            f.liveDepthQ[i] = liveDepth + staticModel->liveQ[i];
         }
         if (!graph.opResults(op).empty()) producer[i] = token;
     }
@@ -2686,7 +2711,11 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                     isGiantDecl[op.index] = 1u;
                 }
             }
-            if (!giantDecls.empty()) {
+            if (staticL1 && !giantDecls.empty()) {
+                std::ranges::sort(giantDecls, std::greater{});
+                placement.admitGiants(schedule, p, statCost, inputs, vertex, outputs, giantDecls,
+                                      state, parent, protectedGiantDecl);
+            } else if (!giantDecls.empty()) {
                 std::ranges::sort(giantDecls, std::greater{});
                 // Helper: evaluate Gamma = max_comp(W_comp) / (W_total / I) for a trial parent DSU.
                 auto evalGamma = [&](const Indices& trialP) -> double {
@@ -2699,7 +2728,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                     uint64_t totW = 0;
                     for (auto op : units) {
                         if (vertex[op.index] != none) {
-                            const uint64_t w = useGuide ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
+                            const uint64_t w = useLegacyGuideCosts ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
                             compW[tFind(vertex[op.index])] += w;
                             totW += w;
                         }
@@ -2790,11 +2819,36 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     if (h.nodeWeights.size() < 2 && !wantHier) return;
     std::vector<uint64_t> rawNodeW(h.nodeWeights.size(), 0);
     std::vector<Indices> roots(h.nodeWeights.size());
+    if (staticL1) {
+        placement.vertices.resize(roots.size());
+        placement.declToSid.assign(size, none);
+        for (auto op : graph.operations()) {
+            if (state[op.index] == none) continue;
+            placement.declToSid[op.index] = static_cast<uint32_t>(placement.states.size());
+            auto& info = placement.states.emplace_back();
+            const auto type = dialect::grh::stateLogicalType(graph, op);
+            info.writerCount = staticModel->writerCount(op);
+            static_cast<StaticStatePrice&>(info) =
+                priceStaticState(type, info.writerCount, staticModel->stateToggleRate(op));
+            info.decl = op;
+            info.bits = type.width;
+            info.ownerVertex = remap[state[op.index]];
+            info.protectedGiant = protectedGiantDecl[op.index];
+            if (info.protectedGiant) placement.vertices[info.ownerVertex].pinned = true;
+        }
+        placement.readers.resize(placement.states.size());
+        placement.readersSat.resize(placement.states.size());
+    }
     for (auto op : units) if (vertex[op.index] != none) {
         auto v = remap[vertex[op.index]];
-        const uint64_t w = useGuide ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
-        rawNodeW[v] += w;
-        h.nodeWeights[v] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, w));
+        if (staticL1) {
+            rawNodeW[v] += cost[op.index];
+            placement.accumulate(*staticModel, op.index, std::span(&v, 1));
+        } else {
+            const uint64_t w = useLegacyGuideCosts ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
+            rawNodeW[v] += w;
+            h.nodeWeights[v] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, w));
+        }
         roots[v].push_back(op.index);
         for (auto d : inputs[op.index]) users[d].push_back(v);
     }
@@ -2802,24 +2856,43 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const auto rv = remap[v];
         roots[rv].push_back(i);
         users[i].push_back(rv);
-        rawNodeW[rv] += 64;
-        h.nodeWeights[rv] += 64;
+        rawNodeW[rv] += staticL1 ? 256 : 64;
+        if (!staticL1) h.nodeWeights[rv] += 64;
     }
     std::unordered_map<Indices, uint64_t, KeyHash> weights;
     std::vector<bool> saturated(size);
-    const std::size_t satCap = useGuide ? 128u : 64u;
-    const std::size_t dedupCap = useGuide ? 512u : 256u;
+    const std::size_t satCap = (staticL1 || useLegacyGuideCosts) ? 128u : 64u;
+    const std::size_t dedupCap = (staticL1 || useLegacyGuideCosts) ? 512u : 256u;
     for (auto op : std::views::reverse(units)) {
         const auto i = op.index;
         if (vertex[i] != none) continue;
         auto& dst = users[i];
         unique(dst);
         saturated[i] = saturated[i] || dst.size() > satCap;
-        if (!saturated[i] && !dst.empty()) {
-            const uint64_t opLiveW = useGuide ? static_cast<uint64_t>(cost[i]) : uint64_t{1};
-            const uint64_t opEdgeW = useGuide ? std::max<uint64_t>(statCost[i], opLiveW) : uint64_t{1};
+        if (staticL1) {
+            if (saturated[i]) {
+                ++placement.satOps;
+                placement.satMass += statCost[i];
+            } else if (!dst.empty()) {
+                const auto base = cost[i] / dst.size(), rem = cost[i] % dst.size();
+                for (std::size_t j = 0; j < dst.size(); ++j) rawNodeW[dst[j]] += base + (j < rem);
+                placement.accumulate(*staticModel, i, dst);
+                if (dst.size() > 1) weights[dst] += (3ULL * cost[i] + statCost[i] + 2) / 4;
+            }
+            // Saturation suppresses the KM1 edge only. Keep exact read membership for refinement.
+            auto& sid = placement.readState[i];
+            if (sid != none) sid = placement.declToSid[sid];
+            if (sid != none && !placement.readersSat[sid]) {
+                auto& pins = placement.readers[sid];
+                if (!saturated[i]) pins.insert(pins.end(), dst.begin(), dst.end());
+                if (pins.size() > satCap) unique(pins);
+                placement.readersSat[sid] = saturated[i] || pins.size() > satCap;
+            }
+        } else if (!saturated[i] && !dst.empty()) {
+            const uint64_t opLiveW = useLegacyGuideCosts ? static_cast<uint64_t>(cost[i]) : uint64_t{1};
+            const uint64_t opEdgeW = useLegacyGuideCosts ? std::max<uint64_t>(statCost[i], opLiveW) : uint64_t{1};
             for (auto n : dst) {
-                const uint64_t addW = useGuide ? (opLiveW / dst.size()) : (64 / dst.size());
+                const uint64_t addW = useLegacyGuideCosts ? (opLiveW / dst.size()) : (64 / dst.size());
                 rawNodeW[n] += addW;
                 h.nodeWeights[n] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, addW));
             }
@@ -2833,7 +2906,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                     if (pins.size() > 1) {
                         uint64_t sw = 1;
                         const auto lt = dialect::grh::stateLogicalType(graph, decl);
-                        if (useGuide) {
+                        if (useLegacyGuideCosts) {
                             const double tr = model->stateToggleRatePerCycle(decl);
                             const uint64_t bytes = storageBytesOf(lt);
                             if (lt.shape.empty()) {
@@ -2870,6 +2943,34 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         Indices{}.swap(dst);
     }
     users.clear();
+    if (staticL1) {
+        for (uint32_t v = 0; v < roots.size(); ++v) {
+            h.nodeWeights[v] = static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, rawNodeW[v]));
+            auto& info = placement.vertices[v];
+            for (auto i : roots[v]) {
+                info.depth = std::max(info.depth, placement.features.depthQ[i]);
+                info.liveDepth = std::max(info.liveDepth, placement.features.liveDepthQ[i]);
+            }
+        }
+        placement.detectMega(p, staticModel->activityEnabled);
+        // The refiner only needs depth and width stress after vertex scoring.
+        auto& f = placement.features;
+        Indices{}.swap(f.opCodeUnits);
+        std::vector<uint8_t>{}.swap(f.opLimbHeavy);
+        std::vector<uint8_t>{}.swap(f.opIndexed);
+        std::vector<uint64_t>{}.swap(f.liveDepthQ);
+        for (uint32_t sid = 0; sid < placement.states.size(); ++sid) {
+            auto& pins = placement.readers[sid];
+            if (placement.readersSat[sid]) continue;
+            const auto& info = placement.states[sid];
+            pins.push_back(info.ownerVertex);
+            unique(pins);
+            if (pins.size() < 2) continue;
+            const auto denom = std::max<std::size_t>(1, std::min<std::size_t>(p - 1, pins.size() - 1));
+            const uint64_t sw = info.p3Q + info.locQ + (info.p2Q + denom / 2) / denom;
+            weights[pins] += std::clamp<uint64_t>(sw, 1, UINT32_MAX / 16);
+        }
+    }
     std::vector<uint64_t> rawEdgeW;
     h.edges.reserve(weights.size());
     rawEdgeW.reserve(weights.size());
@@ -2882,10 +2983,6 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     sortedEdges.clear();
 
-    const char* warmAssignPath = wantHier ? core::generationOption("warmstart-islands") : nullptr;
-    const char* warmProfilePath = wantHier ? core::generationOption("warmstart-profile") : nullptr;
-    const bool hasWarmAssign = warmAssignPath && warmAssignPath[0] != '\0';
-    const bool hasWarmProfile = warmProfilePath && warmProfilePath[0] != '\0';
     bool usedWarmStart = false;
     std::vector<double> islandBlendP1;
 
@@ -3049,12 +3146,20 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         std::fprintf(stderr, "[mtask-dbg-warmstart-load] file=%s matchedStates=%zu/%zu matchedNonState=%zu verts=%zu\n",
                      warmAssignPath, matchedStates, totalStates, matchedNonState, nVerts);
     } else if (wantHier) {
+        const auto start = staticL1 ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
         part = solveKm1Outer(h, rawNodeW, rawEdgeW, p, /*imbalance=*/0.03);
+        if (staticL1) placement.km1Ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
     } else {
         part = solve(h, p);
     }
     Closures closure(inputs, cost, roots, part, p);
-    if (wantHier && hasWarmProfile) {
+    if (staticL1) {
+        const auto stats = closure.refineStatic(part, h, placement, *staticModel, hierGeom->lanesPerIsland);
+        if (core::generationFlag("mtask-debug"))
+            logStaticPlacement(schedule, h, part, placement, *staticModel, *hierGeom, stats, useGuide);
+    } else if (wantHier && hasWarmProfile) {
         const bool shadowCost = core::generationFlag("repcut-shadow-cost", true);
         const uint64_t p3ByteCap = shadowCost ? uint64_t{16384} : uint64_t{1024};
         const std::size_t nRoots = h.nodeWeights.size();
@@ -3122,7 +3227,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             const auto lt = dialect::grh::stateLogicalType(graph, op);
             const bool isArr = !lt.shape.empty();
             const uint64_t bytes = storageBytesOf(lt);
-            const double tr = useGuide ? model->stateToggleRatePerCycle(op) : 0.1;
+            const double tr = useLegacyGuideCosts ? model->stateToggleRatePerCycle(op) : 0.1;
             const uint32_t nW = std::max<uint32_t>(1, stateWriteOps[sid]);
             if (isArr) {
                 const uint64_t effB = std::min<uint64_t>(bytes, 8192);
@@ -3278,8 +3383,8 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         for (const auto& row : wctx.islP1)
             islandBlendP1.push_back(std::inner_product(row.begin(), row.begin() + wctx.numWorkloads,
                                                        wctx.wlWeights.begin(), 0.0));
-        closure.refineWarmStart(part, h, useGuide ? &scenTbl : nullptr, opToUnitIdx, statCost, wctx, islandBlendP1);
-    } else if (wantHier && !usedWarmStart && useGuide && scenTbl.numScenarios > 0) {
+        closure.refineWarmStart(part, h, useLegacyGuideCosts ? &scenTbl : nullptr, opToUnitIdx, statCost, wctx, islandBlendP1);
+    } else if (wantHier && !usedWarmStart && useLegacyGuideCosts && scenTbl.numScenarios > 0) {
         const bool cpAware = core::generationFlag("repcut-cp-aware", true);
         const bool shadowCost = core::generationFlag("repcut-shadow-cost", true);
         const uint64_t p3ByteCap = shadowCost ? uint64_t{16384} : uint64_t{1024};
@@ -3418,7 +3523,8 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             const auto lt = dialect::grh::stateLogicalType(graph, op);
             // Weight physical pairing by expected active transfer + footprint (avoiding single giant-array dominance).
             uint64_t w = lt.width;
-            if (wantHier && useGuide) {
+            if (staticL1) w = placement.states[placement.declToSid[op.index]].p3Q;
+            else if (wantHier && useLegacyGuideCosts) {
                 const double tr = model->stateToggleRatePerCycle(op);
                 const uint64_t bytes = storageBytesOf(lt);
                 const uint64_t effB = lt.shape.empty() ? bytes : std::min<uint64_t>(bytes, 256);
@@ -3428,6 +3534,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             traffic[b * p + a] += w;
         }
     }
+    placement = {};
     Indices lane(p);
     if (wantHier) {
         const bool wantExactPair = [] {
@@ -3510,6 +3617,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const auto m = closure.members(op.index);
         if (m) expectedClones += static_cast<std::size_t>(std::popcount(m)) - 1;
     }
+    if (staticModel) staticModel->reserveOps(size + expectedClones + 1);
     std::vector<guide::ClonedOpRecord> clonedRecords;
     const bool inheritGuide = useGuide && model && model->supportsCloneInheritance() && expectedClones > 0;
     if (inheritGuide)
@@ -3570,6 +3678,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 canonOrigOp.resize(local.index + 1);
                 canonOrigRes.resize(local.index + 1);
             }
+            if (staticModel) staticModel->inherit(canonOrigOp[i], local);
             canonOrigOp[local.index] = op;
             canonOrigRes[local.index] = out;
             if (inheritGuide)
@@ -3597,6 +3706,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const std::size_t opBudget = static_cast<std::size_t>(double(units.size()) * budgetFrac);
 
         if (opBudget > 0) {
+            if (staticModel) staticModel->reserveOps(cut.operation.size() + opBudget);
             namespace gop = dialect::grh::op;
             const std::size_t curSize = cut.operation.size();
             std::vector<uint8_t> sharedPhase(curSize, 0u);
@@ -3648,7 +3758,8 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                 topoRank[op.index] = static_cast<uint32_t>(idx);
                 const auto orig = canonOrigOp[op.index];
                 double w = 1.0;
-                if (useGuide && orig && orig.index < opToUnitIdx.size() && opToUnitIdx[orig.index] != none)
+                if (staticModel) w = staticModel->liveTicks(orig);
+                else if (useLegacyGuideCosts && orig && orig.index < opToUnitIdx.size() && opToUnitIdx[orig.index] != none)
                     w = std::max(0.01, scenTbl.estimatedLiveCost(opToUnitIdx[orig.index]));
                 else if (orig && orig.index < statCost.size())
                     w = double(std::max<uint32_t>(1u, statCost[orig.index]));
@@ -3789,6 +3900,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                             graph.copyValueSrcLoc(mCopy, graph, mOut);
                             if (mClone.index >= cut.operation.size()) cut.operation.resize(mClone.index + 1);
                             cut.operation[mClone.index] = isl;
+                            if (staticModel) staticModel->inherit(canonOrigOp[m.index], mClone);
                             if (inheritGuide && m.index < canonOrigOp.size() && canonOrigOp[m.index] && canonOrigRes[m.index])
                                 clonedRecords.push_back({canonOrigOp[m.index], mClone, canonOrigRes[m.index], mCopy});
                             repl.emplace(mOut, mCopy);
@@ -3815,6 +3927,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             }
         }
     }
+    cut.staticPredef = std::move(staticModel);
     if (wantHier) schedule.copies.clear();
     if (inheritGuide && !clonedRecords.empty()) {
         std::size_t maxOpIdx = 0, maxValIdx = 0;
@@ -3831,7 +3944,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
                      "[mtask-dbg-hier-repcut] C=%u B=%u units=%zu clones=%zu opRep=%.3fx",
                      cut.islandCount, cut.lanesPerIsland, units.size(), cut.copies,
                      double(units.size() + cut.copies) / double(std::max<std::size_t>(1, units.size())));
-        if (useGuide && scenTbl.numScenarios > 0) {
+        if (useLegacyGuideCosts && scenTbl.numScenarios > 0) {
             std::vector<double> scT(p * scenTbl.numScenarios, 0.0);
             std::vector<double> wlT(p * 4, 0.0);
             for (std::size_t ui = 0; ui < units.size(); ++ui) {
@@ -4507,7 +4620,12 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
             cut.commitKind[s] = lt.shape.empty() ? CommitKind::ExportScalar : CommitKind::ExportArray;
             ++cut.exports;
             for (auto id : row.writers) hasExportWriter[id] = 1u;
-            if (!row.writers.empty()) {
+            if (!row.writers.empty() && cut.staticPredef) {
+                const auto& costs = *cut.staticPredef;
+                const auto price = priceStaticState(lt, costs.writerCount(row.declaration),
+                                                    costs.stateToggleRate(row.declaration));
+                nodeExportCommitCost[row.writers.front()] += price.p2Q / 256;
+            } else if (!row.writers.empty()) {
                 // P9C-2: Estimate Phase-2 p_commit work for this exported state and charge it
                 // ONCE to row.writers.front() (multi-writer states share one multiExportComp!).
                 const double tr = hasModelCommit ? model->stateToggleRatePerCycle(row.declaration) : 0.10;
@@ -4721,8 +4839,9 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
             cut.commitOwner[s] = baseLane;
         }
         if (cut.exported[s]) {
-            if (hasModel) {
-                const double tr = model->stateToggleRatePerCycle(row.declaration);
+            if (cut.staticPredef || hasModel) {
+                const double tr = cut.staticPredef ? cut.staticPredef->stateToggleRate(row.declaration)
+                                                   : model->stateToggleRatePerCycle(row.declaration);
                 if (tr >= 0.10) cut.exportHotBucket[s] = 0u;
                 else if (tr >= 0.01) cut.exportHotBucket[s] = 1u;
                 else if (tr >= 0.001) cut.exportHotBucket[s] = 2u;

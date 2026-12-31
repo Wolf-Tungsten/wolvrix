@@ -54,7 +54,9 @@ void annotations() {
         {"class":"chisel3.experimental.EnumAnnotations$EnumVecAnnotation","target":"top.top.state","typeName":"State","fields":[["a","b"],["c"]]},
         {"class":"sifive.enterprise.firrtl.NestedPrefixModulesAnnotation","target":"~top|top","prefix":"chip_","inclusive":true},
         {"class":"firrtl.transforms.DontTouchAnnotation","target":"top.top.state"},
-        {"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"top.top"}
+        {"class":"sifive.enterprise.firrtl.IgnoreFullAsyncResetAnnotation","target":"top.top"},
+        {"class":"xiangshan.transforms.DisableAllPrintAnnotation"},
+        {"class":"xiangshan.transforms.RemoveAssertAnnotation"}
     )JSON");
     require(legacy.success(), diagnostics(legacy));
     auto chiselDesign = roundTrip(*legacy.design);
@@ -62,10 +64,17 @@ void annotations() {
     const auto raw = chiselGraph.metadata("firrtl.annotations");
     require(raw && chiselGraph.declaredSymbols().size() == 1, "dotted DontTouch did not anchor its target");
     const auto& json = std::get<std::vector<std::string>>(*raw);
-    require(json.size() == 6 && json[0].find("\"Busy\":1") != std::string::npos &&
+    require(json.size() == 8 && json[0].find("\"Busy\":1") != std::string::npos &&
             json[1].find("top.top.state") != std::string::npos && json[3].find("\"inclusive\":true") != std::string::npos,
             "Chisel annotations lost raw payload or order");
+    require(json[6] == R"({"class":"xiangshan.transforms.DisableAllPrintAnnotation"})" &&
+            json[7] == R"({"class":"xiangshan.transforms.RemoveAssertAnnotation"})",
+            "XSAI release annotations did not round-trip as targetless records");
     for (const auto malformed : {
+             R"JSON({"class":"xiangshan.transforms.DisableAllPrintAnnotation","target":"~top|top"})JSON",
+             R"JSON({"class":"xiangshan.transforms.RemoveAssertAnnotation","extra":"x"})JSON",
+             R"JSON({"class":"xiangshan.transforms.UnknownAnnotation"})JSON",
+             R"JSON({"class":"firrtl.transforms.DontTouchAnnotation"})JSON",
              R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"other.top"})JSON",
              R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"top..state"})JSON",
              R"JSON({"class":"firrtl.passes.InlineAnnotation","target":"top.missing"})JSON",

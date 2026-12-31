@@ -123,6 +123,12 @@ on the circuit's top module. `sifive.enterprise.firrtl.NestedPrefixModulesAnnota
 records `prefix` and the boolean `inclusive` for downstream naming. Graph
 identity and simulation use the original FIRRTL module names.
 
+XSAI's Chisel 6 release flow also emits two targetless FIRRTL 3.3.0 records,
+`xiangshan.transforms.DisableAllPrintAnnotation` and
+`xiangshan.transforms.RemoveAssertAnnotation`. Each contains only `class`.
+Ingest preserves the embedded JSON on the top module. XSAI runs PrintControl
+before serialization, so ingest leaves any remaining FIRRTL effects intact.
+
 All other records require class and target. Circuit/module targets are checked.
 Hierarchical DontTouch is currently rejected; unresolved direct targets fail.
 Register targets anchor the state operation; its read result can use a generated

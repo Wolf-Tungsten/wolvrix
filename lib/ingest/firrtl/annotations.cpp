@@ -7,6 +7,10 @@
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 namespace {
+// XSAI's PrintControl has already transformed the circuit before serialization.
+constexpr std::string_view disableAllPrint = "xiangshan.transforms.DisableAllPrintAnnotation";
+constexpr std::string_view removeAssert = "xiangshan.transforms.RemoveAssertAnnotation";
+
 // The lexer validates JSON. Interpret one annotation at a time without a
 // generic tree for the large circuit-level payload.
 class Reader {
@@ -36,7 +40,8 @@ public:
             record.range.end = base_ + cursor_;
             if (!record.fields.contains("class")) fail("annotation requires class and target");
             record.kind = record.fields.at("class");
-            if (chisel6_ && record.kind == "chisel3.experimental.EnumAnnotations$EnumDefAnnotation") {
+            if (chisel6_ && (record.kind == "chisel3.experimental.EnumAnnotations$EnumDefAnnotation" ||
+                             record.kind == disableAllPrint || record.kind == removeAssert)) {
                 record.target = "~" + std::string(circuit_) + "|" + std::string(circuit_);
             } else {
                 if (!record.fields.contains("target")) fail("annotation requires class and target");
@@ -248,6 +253,8 @@ void validateAnnotations(const Source& source, const AnnotationIndex& result, bo
         schemas["firrtl.passes.wiring.SinkAnnotation"] = {"class", "target", "pin"};
     }
     if (embedded && source.version() == "3.3.0") {
+        schemas[std::string(disableAllPrint)] = {"class"};
+        schemas[std::string(removeAssert)] = {"class"};
         schemas["chisel3.experimental.EnumAnnotations$EnumDefAnnotation"] = {"class", "typeName", "definition"};
         schemas["chisel3.experimental.EnumAnnotations$EnumComponentAnnotation"] = {"class", "target", "enumTypeName"};
         schemas["chisel3.experimental.EnumAnnotations$EnumVecAnnotation"] = {"class", "target", "typeName", "fields"};

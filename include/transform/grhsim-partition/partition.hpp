@@ -329,6 +329,7 @@ struct StateCut {
     uint32_t lanesPerIsland = 0; // == geometry.lanesPerIsland (B)
     HierGeometry geometry;
     std::vector<uint32_t> islandOfNode;
+    std::vector<double> islandBlendP1; // Measured warm-start P1 by logical island, empty without a profile.
     std::vector<uint32_t> commitOwner;
     std::vector<CommitKind> commitKind;
     std::vector<uint8_t> exportHotBucket; // 0=hottest..4=coldest exported state bucket for dense CL packing

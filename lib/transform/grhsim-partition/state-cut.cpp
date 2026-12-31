@@ -1202,13 +1202,55 @@ public:
         bool allowExportColoc = true;
     };
 
+    struct WarmResult {
+        double ratio;
+        uint64_t activeOps;
+        int64_t exports, remoteBits;
+        std::array<char, 512> summary{};
+    };
+
     void refineWarmStart(Indices& part, const HyperGraph& h,
                          const guide::RepCutScenarioTable* scenTbl,
                          const Indices& opToUnitIdx, const Indices& statCost,
-                         const WarmStartContext& ctx) {
+                         const WarmStartContext& ctx, std::span<const double> initBlendP1) {
+        if (load.size() <= 1 || part.empty() || (ctx.maxMovedVerticesExplicit && ctx.maxMovedVertices == 0)) return;
+        // Run both searches from the measured assignment. Replaying only
+        // changed roots restores exact closure counts without a second DAG.
+        Indices saved = part;
+        auto swapAssignment = [&] {
+            for (uint32_t v = 0; v < part.size(); ++v) {
+                if (part[v] == saved[v]) continue;
+                update(v, part[v], false);
+                update(v, saved[v], true);
+                std::swap(part[v], saved[v]);
+            }
+        };
+        const auto base = refineWarmStartPass(part, h, scenTbl, opToUnitIdx, statCost, ctx, initBlendP1, false);
+        const double mean = std::accumulate(initBlendP1.begin(), initBlendP1.end(), 0.0) / double(load.size());
+        if (std::ranges::max(initBlendP1) <= ctx.targetRatio * mean) {
+            std::fputs(base.summary.data(), stderr);
+            return;
+        }
+        swapAssignment();
+        const auto refined = refineWarmStartPass(part, h, scenTbl, opToUnitIdx, statCost, ctx, initBlendP1, true);
+        // Once the original search meets the target, don't trade additional
+        // replication or traffic for a lower predicted ratio.
+        const bool moreCostly = refined.activeOps > base.activeOps || refined.exports > base.exports ||
+                                refined.remoteBits > base.remoteBits;
+        const bool keepBase = refined.ratio >= base.ratio || (base.ratio <= ctx.targetRatio && moreCostly);
+        if (keepBase) swapAssignment();
+        if (core::generationFlag("mtask-debug"))
+            std::fprintf(stderr, "[mtask-dbg-warmstart] base=%.3fx refined=%.3fx selected=%s\n",
+                         base.ratio, refined.ratio, keepBase ? "base" : "refined");
+        std::fputs((keepBase ? base : refined).summary.data(), stderr);
+    }
+
+    WarmResult refineWarmStartPass(Indices& part, const HyperGraph& h,
+                                   const guide::RepCutScenarioTable* scenTbl,
+                                   const Indices& opToUnitIdx, const Indices& statCost,
+                                   const WarmStartContext& ctx, std::span<const double> initBlendP1, bool enhanced) {
         const std::size_t p = load.size();
         const std::size_t nVerts = part.size();
-        if (p <= 1 || nVerts == 0 || (ctx.maxMovedVerticesExplicit && ctx.maxMovedVertices == 0)) return;
         const std::size_t nWl = std::clamp<std::size_t>(ctx.numWorkloads, 1, kMaxWarmWorkloads);
         const bool hasScen = scenTbl && scenTbl->numScenarios > 0 && !opToUnitIdx.empty();
         const bool trackExports = ctx.numTrackedStates > 0 &&
@@ -1398,8 +1440,6 @@ public:
             return meanB > 1e-6 ? (maxB / meanB) : 1.0;
         };
         const double initRatio = ratioOf(curP1);
-        std::vector<double> initBlendP1(p, 0.0);
-        for (std::size_t c = 0; c < p; ++c) initBlendP1[c] = blendP1Of(static_cast<uint32_t>(c));
         const double initMeanBlendP1 =
             std::accumulate(initBlendP1.begin(), initBlendP1.end(), 0.0) / double(std::max<std::size_t>(1, p));
         // Scale-invariant p2/p3 phase tick budgets proportional to observed mean island P1.
@@ -1416,6 +1456,13 @@ public:
             return t > ctx.targetRatio * initMeanBlendP1 &&
                    t - initMeanBlendP1 >= 0.75 * (peakBlend - initMeanBlendP1);
         }) > 2;
+        // A spread of donors can miss the near-peak test. Broaden the P1
+        // objective independently of multiPeak's traffic prices and caps.
+        const auto countAboveMean106 = std::ranges::count_if(initBlendP1, [&](double t) {
+            return t > 1.06 * initMeanBlendP1;
+        });
+        const bool multiDonor = multiPeak ||
+            (enhanced && hasScen && countAboveMean106 >= 3 && peakBlend > 1.10 * initMeanBlendP1);
         WlVec initialMean{};
         for (const auto& row : ctx.islP1)
             for (std::size_t w = 0; w < nWl; ++w) initialMean[w] += row[w] / double(p);
@@ -1462,13 +1509,13 @@ public:
                 }
                 // Anchor excess work to the measured mean. Raising the mean
                 // with clones must not count as relieving an overloaded source.
-                const double mn = multiPeak ? initialMean[w] : sm / double(p);
+                const double mn = multiDonor ? initialMean[w] : sm / double(p);
                 for (uint32_t c = 0; c < p; ++c) {
                     const double val = (c == c1) ? v1[w] : ((c == c2) ? v2[w] : curP1[c][w]);
                     const double over = std::max(0.0, val - mn);
                     sq += over * over;
                 }
-                obj += ctx.wlWeights[w] * (multiPeak ? mx + std::sqrt(sq)
+                obj += ctx.wlWeights[w] * (multiDonor ? mx + std::sqrt(sq)
                     : mx + 0.15 * mx2 + 0.05 * std::sqrt(sq / double(p)));
             }
             return obj;
@@ -1575,32 +1622,44 @@ public:
             return 0.5 * initMeanBlendP1 * over * over;
         };
 
+        // Count group rejections separately from failed destination trials.
+        struct MoveStats {
+            std::size_t size = 0, locked = 0, cold = 0, noDst = 0, noRelief = 0, noGain = 0;
+            std::size_t localClone = 0, globalClone = 0, stat = 0, overshoot = 0, intake = 0, live = 0;
+            std::size_t array = 0, exports = 0, bits = 0, splits = 0, families = 0, moved = 0;
+        };
+        std::vector<MoveStats> stats(p);
+        double currentMean = initMeanBlendP1;
+        auto overloaded = [&](uint32_t c) { return blendP1Of(c) > ctx.targetRatio * currentMean; };
         auto tryMoveGroup = [&](std::span<const uint32_t> group, double maxRepMult,
                                 std::size_t& movedVerts, std::size_t& movedGroups,
                                 bool colocMode = false, bool* trySiblings = nullptr) -> bool {
-            if (group.empty() || movedVerts + group.size() > (colocMode ? kColocMaxVerts : effMaxMoved))
-                return false;
+            if (group.empty()) return false;
             const uint32_t src = part[group.front()];
+            auto& st = stats[src];
+            if (movedVerts + group.size() > (colocMode ? kColocMaxVerts : effMaxMoved)) {
+                ++st.size;
+                return false;
+            }
             WlVec grpTick{};
             double grpBlendTick = 0.0;
             for (uint32_t v : group) {
-                if (part[v] != src) return false;
-                if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) return false;
+                if (part[v] != src || (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v])) {
+                    ++st.locked;
+                    return false;
+                }
                 for (std::size_t w = 0; w < nWl; ++w) {
                     grpTick[w] += ctx.vertexTick[v][w];
                     grpBlendTick += ctx.wlWeights[w] * ctx.vertexTick[v][w];
                 }
             }
-            if (!colocMode && grpBlendTick <= 1e-6) return false;
+            if (!colocMode && grpBlendTick <= 1e-6) { ++st.noRelief; return false; }
 
             WlVec meanW{};
-            double meanBlend = 0.0;
-            for (uint32_t c = 0; c < p; ++c) {
+            const double meanBlend = currentMean;
+            for (uint32_t c = 0; c < p; ++c)
                 for (std::size_t w = 0; w < nWl; ++w) meanW[w] += curP1[c][w];
-                meanBlend += blendP1Of(c);
-            }
             for (std::size_t w = 0; w < nWl; ++w) meanW[w] /= double(p);
-            meanBlend /= double(p);
             const double srcBlend = blendP1Of(src);
             if (!colocMode) {
                 bool srcOver = srcBlend > meanBlend * 1.02;
@@ -1608,7 +1667,11 @@ public:
                     for (std::size_t w = 0; w < nWl; ++w)
                         if (curP1[src][w] > meanW[w] * 1.04) { srcOver = true; break; }
                 }
-                if (!srcOver || (multiPeak && srcBlend < meanBlend * (ctx.targetRatio + 0.02))) return false;
+                const double sourceFloor = ctx.targetRatio + (enhanced ? 0.0 : 0.02);
+                if (!srcOver || (multiPeak && srcBlend < meanBlend * sourceFloor)) {
+                    ++st.cold;
+                    return false;
+                }
             }
 
             uint64_t candidates = 0;
@@ -1624,14 +1687,14 @@ public:
                         candidates |= (uint64_t{1} << dst);
                 }
             }
-            if (!candidates) return false;
+            if (!candidates) { ++st.noDst; return false; }
 
             Share share;
             for (uint32_t v : group) {
                 share.live += attributed[v].live;
                 share.ops += attributed[v].ops;
             }
-            if (share.ops <= 0.0) return false;
+            if (share.ops <= 0.0) { ++st.noRelief; return false; }
             auto fraction = [&](double live, uint64_t ops) {
                 return std::min(1.0, share.live > 1e-9 ? live / share.live : double(ops) / share.ops);
             };
@@ -1712,7 +1775,11 @@ public:
                         deltaStat[dst] += sc;
                         deltaLive[dst] += lv;
                         if (deltaOpsCnt[dst] > maxAddOps || statLoad[dst] + deltaStat[dst] > statCap) {
-                            if (trySiblings && deltaOpsCnt[dst] > maxAddOps) *trySiblings = true;
+                            if (deltaOpsCnt[dst] > maxAddOps) {
+                                if (maxAddOps == remaining) ++st.globalClone;
+                                else ++st.localClone;
+                                if (trySiblings) *trySiblings = true;
+                            } else ++st.stat;
                             activeCand &= ~(uint64_t{1} << dst);
                             continue;
                         }
@@ -1736,7 +1803,7 @@ public:
                         // Charge incoming work at its source rate. A lightly loaded
                         // destination's P1 includes fixed stalls that do not migrate.
                         const double rate = std::max(alpha[src][w], invB);
-                        const double effAlphaDst = multiPeak ? rate : 0.5 * (alphaDst[dst][w] + rate);
+                        const double effAlphaDst = multiDonor ? rate : 0.5 * (alphaDst[dst][w] + rate);
                         newDstSum[w] = curSum[dst][w] + dSum;
                         newDstP1[w] = curP1[dst][w] + dSum * effAlphaDst;
                         newDstBlend += ctx.wlWeights[w] * newDstP1[w];
@@ -1746,15 +1813,15 @@ public:
                     }
                     const double blendLimit = colocMode ? (meanBlend * 1.025)
                                                         : (meanBlend * 1.03);
-                    if (overshoot || newDstBlend > blendLimit) continue;
-                    if (multiPeak && curLive[dst] + deltaLive[dst] > 1.2 * meanLive) continue;
+                    if (overshoot || newDstBlend > blendLimit) { ++st.overshoot; continue; }
+                    if (multiPeak && curLive[dst] + deltaLive[dst] > 1.2 * meanLive) { ++st.live; continue; }
                     // Large indivisible transfers may fill a cool island to the mean;
                     // keep normal intake damping for incremental moves.
                     if (!colocMode) {
                         const double gap = std::max(0.0, meanBlend - initBlendP1[dst]);
                         const double maxDstIntake = initBlendP1[dst] +
                             std::max(0.04 * meanBlend, hotGroup ? gap : 0.85 * gap);
-                        if (newDstBlend > maxDstIntake) continue;
+                        if (newDstBlend > maxDstIntake) { ++st.intake; continue; }
                     }
 
                     trial = traffic;
@@ -1800,11 +1867,12 @@ public:
                             changeTraffic(trial, sid, oldOwn, oldRem, newOwn, newRem);
                         }
                     }
-                    if (violatesHeavyArrayGuard) continue;
-                    if (trial.exports > maxAllowedExports || trial.remoteBits > maxAllowedRemoteBits) continue;
+                    if (violatesHeavyArrayGuard) { ++st.array; continue; }
+                    if (trial.exports > maxAllowedExports) { ++st.exports; continue; }
+                    if (trial.remoteBits > maxAllowedRemoteBits) { ++st.bits; continue; }
 
                     const double clonePen = clonePrice *
-                        double(multiPeak ? netNewClones : std::max<int64_t>(0, netNewClones));
+                        double(multiDonor ? netNewClones : std::max<int64_t>(0, netNewClones));
                     const auto peak = trial.peak();
                     const double p23DeltaTicks = hasP23Weights
                         ? phaseDelta(trial.p2 - p2BeforeRemove, p2TickPerUnit, peak.p2 - peakBefore.p2, initPeak.p2,
@@ -1813,22 +1881,25 @@ public:
                                      peak.readBytes - peakBefore.readBytes, initPeak.readBytes, p3RefTicks)
                         : (double(std::max<int64_t>(0, trial.exports - expBeforeRemove)) * 0.25 +
                            double(std::max<int64_t>(0, trial.remoteBits - rbitsBeforeRemove)) * 0.0003);
-                    if (colocMode && p23DeltaTicks >= -1e-3) continue;
+                    if (colocMode && p23DeltaTicks >= -1e-3) { ++st.noGain; continue; }
                     double penalty = 0.0;
                     if (multiPeak) {
                         penalty += double(trial.exports - expBeforeRemove) * exportPrice +
                                    double(trial.remoteBits - rbitsBeforeRemove) * bitPrice;
-                        // Prefer whole modules and fill spare capacity only up to
-                        // the actual relief at the source, never the cloned work.
+                        // Prefer whole modules.
                         if (!colocMode)
                             penalty += (group.size() == 1 ? 0.0001 : 0.00005) * initMeanBlendP1;
-                        const double spare = std::max(0.0, meanBlend - blendP1Of(dst));
-                        const double shifted = std::min(srcBlend - newSrcBlend, newDstBlend - blendP1Of(dst));
-                        if (meanBlend > 0.0) penalty -= spare / meanBlend * shifted;
                         penalty += livePenalty(curLive[dst] + deltaLive[dst]) - livePenalty(curLive[dst]) +
                                    livePenalty(curLive[src] - removedLive) - livePenalty(curLive[src]);
                     }
+                    // Credit spare capacity only up to actual source relief.
+                    if (multiDonor && meanBlend > 0.0) {
+                        const double spare = std::max(0.0, meanBlend - blendP1Of(dst));
+                        const double shifted = std::min(srcBlend - newSrcBlend, newDstBlend - blendP1Of(dst));
+                        penalty -= spare / meanBlend * shifted;
+                    }
                     const double candObj = penalty + evalObjWith(src, newSrcP1, dst, newDstP1) + clonePen + p23DeltaTicks;
+                    if (candObj + 1e-4 >= baseObj) ++st.noGain;
                     if (candObj + 1e-4 < bestObj) {
                         bestObj = candObj;
                         best = dst;
@@ -1839,6 +1910,7 @@ public:
                     }
                 }
             } else {
+                ++st.noRelief;
                 if (trySiblings) *trySiblings = true;
             }
 
@@ -1859,7 +1931,11 @@ public:
                 curP1[best] = bestDstP1;
                 curSum[src] = bestSrcSum;
                 curSum[best] = bestDstSum;
+                currentMean = 0.0;
+                for (uint32_t c = 0; c < p; ++c) currentMean += blendP1Of(c);
+                currentMean /= double(p);
                 cachedRatio = ratioOf(curP1);
+                st.moved += group.size();
                 baseObj = evalObjWith(none, zeroVec, none, zeroVec);
                 movedVerts += group.size();
                 ++movedGroups;
@@ -1955,26 +2031,58 @@ public:
             return moved;
         };
 
+        // A shallow prefix alone lumps unrelated counters together. Strip
+        // trailing indices (including both bounds of a histogram bucket).
+        auto indexedStem = [](std::string_view sym) -> std::string_view {
+            const auto sep = sym.find('$');
+            if (sep == sym.npos || sep == 0 || sym.find('$', sep + 1) != sym.npos || sym.starts_with('@'))
+                return {};
+            const auto end = sym.size();
+            while (sym.size() > sep + 1) {
+                const auto digits = sym.find_last_not_of("0123456789") + 1;
+                if (digits == sym.size()) break;
+                sym = sym.substr(0, digits);
+                if (sym.ends_with('_')) sym.remove_suffix(1);
+            }
+            return sym.size() > sep + 1 && sym.size() < end ? sym : std::string_view{};
+        };
+        // Keep roots sharing a strong, local fanin adjacent across batch boundaries.
+        auto familyOrder = [&](uint32_t v) {
+            uint32_t best = none;
+            for (auto e : inc[v]) {
+                if (pins[e * p + part[v]] < 2 || h.edges[e].nodes.size() > 32) continue;
+                if (best == none || h.edges[e].weight > h.edges[best].weight) best = e;
+            }
+            return std::pair{best, std::string_view(ctx.vertexSymbol[v])};
+        };
+
         std::vector<double> modRepSchedule{1.35, 2.00, 3.00};
         if (excessImb > 0.06) modRepSchedule.push_back(4.50);
         if (needsBalance() && ctx.vertexSymbol.size() == nVerts) {
             for (const double modRepMult : modRepSchedule) {
                 std::size_t closureBudget = 256;
-                for (const unsigned depth : {8u, 1u, 7u, 6u, 5u, 9u, 10u, 11u}) {
+                const bool firstPass = modRepMult == modRepSchedule.front();
+                for (const unsigned depth : {0u, 8u, 1u, 7u, 6u, 5u, 9u, 10u, 11u}) {
+                    const bool family = depth == 0u;
+                    if (family && (!enhanced || !firstPass)) continue;
                     if (depth == 1u && !multiPeak) continue;
                     if (!needsBalance() || totalMovedVerts >= effMaxMoved) break;
                     std::unordered_map<std::string, Indices> modGroups;
                     for (uint32_t v = 0; v < nVerts; ++v) {
                         if (v < ctx.pinnedVertex.size() && ctx.pinnedVertex[v]) continue;
                         if (ctx.vertexSymbol[v].empty()) continue;
-                        const auto pfx = prefixAtDepth(ctx.vertexSymbol[v], depth);
+                        if (family && !overloaded(part[v])) continue;
+                        const auto pfx = family ? indexedStem(ctx.vertexSymbol[v])
+                                                : prefixAtDepth(ctx.vertexSymbol[v], depth);
                         if (pfx.empty()) continue;
                         modGroups[std::to_string(part[v]) + "|" + std::string(pfx)].push_back(v);
                     }
                     std::vector<std::pair<double, Indices>> rankedMods;
                     rankedMods.reserve(modGroups.size());
                     for (auto& [k, verts] : modGroups) {
-                        if (verts.size() < 2 || verts.size() > maxModVerts) continue;
+                        if (verts.size() < (family ? 4u : 2u)) continue;
+                        if (verts.size() > maxModVerts && (!enhanced || !firstPass || !overloaded(part[verts.front()])))
+                            continue;
                         double ts = 0.0;
                         for (uint32_t v : verts) ts += vBlendTick(v);
                         if (ts > 1e-3) rankedMods.emplace_back(ts, std::move(verts));
@@ -1983,39 +2091,46 @@ public:
                     for (auto& ranked : rankedMods) {
                         auto& verts = ranked.second;
                         if (!needsBalance() || totalMovedVerts >= effMaxMoved) break;
-                        bool trySiblings = false;
-                        bool movedWhole = tryMoveGroup(verts, modRepMult, totalMovedVerts, totalMovedGroups,
-                                                       false, &trySiblings);
-                        if (!movedWhole && closureBudget && trySiblings) {
-                            --closureBudget;
-                            movedWhole = tryClosure(verts, modRepMult);
-                        }
-                        // Split rejected modules before resorting to singletons.
-                        // Try disjoint, symbol-adjacent batches once at the initial
-                        // depth and for shallow hierarchies, down to four roots.
-                        if (multiPeak && !movedWhole && (depth == 8u || depth == 1u) &&
-                            modRepMult == modRepSchedule.front() && verts.size() >= 16 && needsBalance()) {
-                            std::ranges::stable_sort(verts, {}, [&](uint32_t v) { return ctx.vertexSymbol[v]; });
-                            auto split = [&](auto&& self, std::span<const uint32_t> batch) -> void {
-                                if (batch.size() < 8 || totalMovedVerts >= effMaxMoved || !needsBalance()) return;
-                                const auto mid = batch.size() / 2;
-                                for (auto half : {batch.first(mid), batch.subspan(mid)})
-                                    if (!tryMoveGroup(half, modRepMult, totalMovedVerts, totalMovedGroups))
-                                        self(self, half);
-                            };
-                            split(split, verts);
-                        }
-                        if (!movedWhole && depth == 11u && verts.size() >= 16 && needsBalance() &&
-                            totalMovedVerts < effMaxMoved) {
-                            std::ranges::stable_sort(verts, {}, [&](uint32_t v) { return ctx.vertexSymbol[v]; });
-                            const std::size_t mid = verts.size() / 2;
-                            tryMoveGroup(std::span<const uint32_t>(verts.data(), mid),
-                                         modRepMult, totalMovedVerts, totalMovedGroups);
-                            if (needsBalance() && totalMovedVerts < effMaxMoved) {
-                                tryMoveGroup(std::span<const uint32_t>(verts.data() + mid, verts.size() - mid),
-                                             modRepMult, totalMovedVerts, totalMovedGroups);
+                        const auto src = part[verts.front()];
+                        if (!family) {
+                            bool trySiblings = false;
+                            if (verts.size() > maxModVerts) {
+                                ++stats[src].size;
+                            } else if (tryMoveGroup(verts, modRepMult, totalMovedVerts, totalMovedGroups,
+                                                    false, &trySiblings)) {
+                                continue;
+                            }
+                            if (closureBudget && trySiblings) {
+                                --closureBudget;
+                                if (tryClosure(verts, modRepMult)) continue;
                             }
                         }
+                        // Try recursive subdivision on the first pass, then leave
+                        // the higher replication budgets for whole modules.
+                        const bool baseSplit = multiPeak && firstPass && (depth == 8u || depth == 1u);
+                        if (enhanced) {
+                            if (!firstPass || !overloaded(src) || (!family && verts.size() < 8)) continue;
+                        } else if (verts.size() < 16 || (!baseSplit && depth != 11u)) continue;
+                        if (family) std::ranges::sort(verts, {}, familyOrder);
+                        else std::ranges::stable_sort(verts, {}, [&](uint32_t v) -> const auto& {
+                            return ctx.vertexSymbol[v];
+                        });
+                        const auto limit = family ? std::min<std::size_t>(32, maxModVerts) : maxModVerts;
+                        auto split = [&](auto&& self, std::span<const uint32_t> batch) -> void {
+                            if (totalMovedVerts >= effMaxMoved || !needsBalance()) return;
+                            if (enhanced && !overloaded(part[batch.front()])) return;
+                            if (batch.size() <= limit && (family || batch.size() < verts.size())) {
+                                if (family) ++stats[src].families;
+                                if (tryMoveGroup(batch, modRepMult, totalMovedVerts, totalMovedGroups)) return;
+                                if (!enhanced && !baseSplit) return;
+                            }
+                            if (batch.size() < 8) return;
+                            ++stats[src].splits;
+                            const auto mid = batch.size() / 2;
+                            self(self, batch.first(mid));
+                            self(self, batch.subspan(mid));
+                        };
+                        split(split, verts);
                     }
                 }
             }
@@ -2216,7 +2331,21 @@ public:
             totalMovedGroups += colocMovedGroups;
         }
 
-        if (multiPeak && core::generationFlag("mtask-debug")) {
+        const double finRatio = ratioOf(curP1);
+        if (core::generationFlag("mtask-debug") && (enhanced || peakBlend <= ctx.targetRatio * initMeanBlendP1)) {
+            std::fprintf(stderr, "[mtask-dbg-warmstart] multiPeak=%d multiDonor=%d above106=%zu mean=%.0f search=%s\n",
+                         multiPeak, multiDonor, std::size_t(countAboveMean106), initMeanBlendP1,
+                         enhanced ? "refined" : "base");
+            for (uint32_t c = 0; c < p; ++c) {
+                const auto& st = stats[c];
+                std::fprintf(stderr, "[mtask-dbg-warmstart] I%u P1=%.0f->%.0f moved=%zu splits=%zu families=%zu "
+                             "reject(size=%zu locked=%zu cold=%zu noDst=%zu noRelief=%zu) "
+                             "dst(localClone=%zu globalClone=%zu stat=%zu overshoot=%zu intake=%zu live=%zu "
+                             "array=%zu exports=%zu bits=%zu noGain=%zu)\n",
+                             c, initBlendP1[c], blendP1Of(c), st.moved, st.splits, st.families,
+                             st.size, st.locked, st.cold, st.noDst, st.noRelief, st.localClone, st.globalClone,
+                             st.stat, st.overshoot, st.intake, st.live, st.array, st.exports, st.bits, st.noGain);
+            }
             for (std::size_t w = 0; w < nWl; ++w) {
                 std::fprintf(stderr, "[mtask-dbg-warmstart-p1] workload=%zu predicted=[", w);
                 for (uint32_t c = 0; c < p; ++c)
@@ -2224,8 +2353,8 @@ public:
                 std::fprintf(stderr, "]\n");
             }
         }
-        const double finRatio = ratioOf(curP1);
-        std::fprintf(stderr,
+        WarmResult result{finRatio, totalActiveOps, traffic.exports, traffic.remoteBits};
+        std::snprintf(result.summary.data(), result.summary.size(),
                      "[mtask-dbg-warmstart] moved=%zu(%zu grp, coloc=%zu/%zu grp) cap(mv=%zu expG=%.3f repG=%.3f mod=%zu) "
                      "opRep=%.3fx->%.3fx exports=%lld->%lld remoteBits=%lld->%lld predMaxMean=%.3fx->%.3fx closure=%zu/%zu\n",
                      totalMovedVerts, totalMovedGroups, colocMovedVerts, colocMovedGroups,
@@ -2234,6 +2363,7 @@ public:
                      static_cast<long long>(initExports), static_cast<long long>(traffic.exports),
                      static_cast<long long>(initRemoteBits), static_cast<long long>(traffic.remoteBits),
                      initRatio, finRatio, closureMoves, closureTrials);
+        return result;
     }
 };
 
@@ -2757,6 +2887,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     const bool hasWarmAssign = warmAssignPath && warmAssignPath[0] != '\0';
     const bool hasWarmProfile = warmProfilePath && warmProfilePath[0] != '\0';
     bool usedWarmStart = false;
+    std::vector<double> islandBlendP1;
 
     Indices part;
     if (wantHier && (p == 1 || h.nodeWeights.size() < p)) {
@@ -3143,7 +3274,11 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         }
         std::fprintf(stderr, "[mtask-dbg-warmstart-profile] file=%s workloads=%zu matchedStates=%zu/%zu\n",
                      warmProfilePath, wctx.numWorkloads, matchedStateRows, numTrackedStates);
-        closure.refineWarmStart(part, h, useGuide ? &scenTbl : nullptr, opToUnitIdx, statCost, wctx);
+        // Keep measured pressure even if refinement is disabled or predicts full relief.
+        for (const auto& row : wctx.islP1)
+            islandBlendP1.push_back(std::inner_product(row.begin(), row.begin() + wctx.numWorkloads,
+                                                       wctx.wlWeights.begin(), 0.0));
+        closure.refineWarmStart(part, h, useGuide ? &scenTbl : nullptr, opToUnitIdx, statCost, wctx, islandBlendP1);
     } else if (wantHier && !usedWarmStart && useGuide && scenTbl.numScenarios > 0) {
         const bool cpAware = core::generationFlag("repcut-cp-aware", true);
         const bool shadowCost = core::generationFlag("repcut-shadow-cost", true);
@@ -3359,6 +3494,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
 
     auto& cut = *(schedule.stateCut = std::make_shared<StateCut>());
     cut.hierarchical = wantHier;
+    cut.islandBlendP1 = std::move(islandBlendP1);
     cut.islandCount = wantHier ? hierGeom->logicalIslands : 0u;
     cut.lanesPerIsland = wantHier ? hierGeom->lanesPerIsland : 0u;
     if (wantHier) cut.geometry = *hierGeom;

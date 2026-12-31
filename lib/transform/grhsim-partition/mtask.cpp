@@ -5391,9 +5391,18 @@ void planMTasksIsland(
         }
     }
 
-    const bool bottleneck = std::ranges::any_of(order, [&](auto u) {
+    const bool hasSplitGroup = std::ranges::any_of(order, [&](auto u) {
         return nodes[u].splitGroup != 0;
     });
+    // An expensive island may have no legal tree split. Give it the same search budget.
+    const auto measuredHotIsland = [&] {
+        if (!schedule.stateCut) return false;
+        const auto& p1 = schedule.stateCut->islandBlendP1;
+        if (islandId >= p1.size()) return false;
+        const double mean = std::accumulate(p1.begin(), p1.end(), 0.0) / double(p1.size());
+        return p1[islandId] > 1.03 * mean;
+    }();
+    const bool bottleneck = hasSplitGroup || measuredHotIsland;
 
     if (enableEarlyRelease && B > 1 && order.size() >= 8 && origSnap.succ.size() == K) {
         const std::size_t nScenER = origSnap.nScen;
@@ -5600,9 +5609,10 @@ void planMTasksIsland(
     if (core::generationFlag("mtask-debug")) {
         const double avgCore = B ? double(totalLive) / double(B) : 1.0;
         const std::size_t finMaxD = order.empty() ? 0 : (nodes[order.back()].level + 1);
-        std::fprintf(stderr, "  [isl %u pccd=%u] supernodes=%zu -> tasks=%zu edges=%zu maxD=%zu liveCP/avgCore=%.2fx\n",
+        std::fprintf(stderr, "  [isl %u pccd=%u] supernodes=%zu -> tasks=%zu edges=%zu maxD=%zu liveCP/avgCore=%.2fx "
+                             "splitGroup=%d measuredHot=%d bottleneck=%d\n",
                      islandId, physicalCcd, K, order.size(), finDagEdges, finMaxD,
-                     avgCore > 0 ? double(finLiveCP) / avgCore : 0.0);
+                     avgCore > 0 ? double(finLiveCP) / avgCore : 0.0, hasSplitGroup, measuredHotIsland, bottleneck);
     }
 
     // 6. Intra-island 1xB locality-aware list scheduling (P8C-1b: runtime-aligned 120t/80t penalty!).

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <exception>
 #include <filesystem>
 #include <thread>
@@ -44,19 +45,26 @@ void parallelFor(std::size_t count, std::size_t threads, Body&& body)
             body(i);
         return;
     }
-    std::vector<std::exception_ptr> failures(workers);
+    // On wide SMT hosts let faster workers pick up additional contiguous blocks.
+    const auto blocks = workers > 16 && count / workers >= 4096 ? workers * 16 : workers;
+    std::atomic<std::size_t> next{workers};
+    std::vector<std::exception_ptr> failures(blocks);
     {
         std::vector<std::jthread> pool;
         pool.reserve(workers - 1);
         const auto run = [&, options = core::GenerationScope::current()](std::size_t worker) {
             const core::GenerationScope scope(options);
-            const auto start = worker * (count / workers) + std::min(worker, count % workers);
-            const auto end = start + count / workers + (worker < count % workers ? 1 : 0);
-            try {
-                for (std::size_t i = start; i < end; ++i)
-                    body(i);
-            } catch (...) {
-                failures[worker] = std::current_exception();
+            for (auto block = worker; block < blocks; block = next.fetch_add(1, std::memory_order_relaxed)) {
+                const auto start = block * (count / blocks) + std::min(block, count % blocks);
+                const auto end = start + count / blocks + (block < count % blocks ? 1 : 0);
+                try {
+                    for (std::size_t i = start; i < end; ++i)
+                        body(i);
+                } catch (...) {
+                    failures[block] = std::current_exception();
+                }
+                if (blocks == workers)
+                    break;
             }
         };
         for (std::size_t worker = 1; worker < workers; ++worker)
@@ -77,6 +85,7 @@ bool eliminateDeadCode(core::Graph& graph, std::size_t threads, bool requireDead
 bool reclaimStateOperands(core::Graph& graph, std::vector<core::ValueId> pending, bool keepDeclared = true);
 bool eliminateGraph(core::Graph& graph, std::size_t threads, bool requireDeadOperation, bool keepDeclared = true);
 bool shareGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+std::size_t shareModuleTemporaries(core::Graph& graph);
 bool simplifyCombinationalLeaf(core::Graph& graph);
 bool cheapenGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 enum class WordMatchSharing : uint8_t {

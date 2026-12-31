@@ -86,6 +86,7 @@ class Reconstruction {
     };
     std::map<std::string, TracePool> pools;
     std::size_t slots = 0;
+    std::size_t toggles = 0;
     bool coverage = core::generationOption("coverage");
     bool nets = core::generationOption("nets");
 
@@ -605,6 +606,20 @@ class Reconstruction {
         const auto edge = readAttribute<bool>(graph, op, "eventDriven").value_or(false);
         const auto initial = readAttribute<std::string>(graph, op, "procKind") == "initial";
         try {
+            if (label.starts_with("toggle\t")) {
+                const auto type = graph.valueLogicalType(args[2]);
+                const auto value = require(after, args[2]);
+                const auto width = type.leafWidth();
+                const auto lanes = type.width / width;
+                const auto words = lanes * ((std::size_t(width) + 63) / 64);
+                initialize.push_back("counts.defineToggle(" + quoteCpp(label) + ", " +
+                                     number(type.width) + ", " + number(words) + ");");
+                auto call = "counts.toggle<" + number(width) + ">(" + number(toggles++) + ", " + value;
+                if (type.shape.empty()) samples.push_back(call + ");");
+                else samples.push_back("for (std::size_t i = 0; i < " + number(lanes) +
+                                       "; ++i) " + call + "[i], i);");
+                return;
+            }
             auto predicate = condition(require(edge || initial ? before : after, args[2]));
             if (edge) predicate = condition(require(before, args[0])) + " && " + predicate;
             if (initial) predicate = "live.runtime_.evaluationCount() == 0 && " + predicate;
@@ -670,7 +685,7 @@ class Reconstruction {
             }
         }
         if (!machines.empty()) throw std::invalid_argument("No FSM register named " + machines.begin()->first);
-        if (!slots) throw std::invalid_argument("No reconstructible coverage sites. Check module filters or supply --fsm");
+        if (!slots && !toggles) throw std::invalid_argument("No reconstructible coverage sites. Check module filters or supply --fsm");
         for (const auto& gap : unavailable) {
             const auto id = number(slots++);
             initialize.push_back("counts.define(" + id + ", " + quoteCpp("unavailable-" + gap) + ");");

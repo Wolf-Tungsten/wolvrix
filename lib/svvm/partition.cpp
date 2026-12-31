@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "slang/ast/ASTVisitor.h"
 #include "slang/syntax/AllSyntax.h"
 #include "slang/syntax/SyntaxPrinter.h"
 #include "slang/text/Json.h"
@@ -70,6 +71,29 @@ void Runtime::selectDuts(const std::vector<std::string>& paths, const char* plan
         if (!inst) throw std::runtime_error("DUT instance not found: " + path);
     if (!plan) return;
 
+    // Visit the interpreted side only. Use elaborated symbols so relative
+    // and $root-qualified references share one probe per DUT instance.
+    std::map<std::string, std::map<std::string, const ValueSymbol*>> probes;
+    auto visitor = makeVisitor(
+        [&](auto& self, const InstanceSymbol& inst) {
+            if (!dutInstances.contains(&inst)) self.visitDefault(inst);
+        },
+        [&](auto& self, const GenerateBlockSymbol& block) {
+            if (!block.isUninstantiated) self.visitDefault(block);
+        },
+        [&](auto&, const HierarchicalValueExpression& expr) {
+            const auto& sym = expr.symbol;
+            if (sym.kind != SymbolKind::Variable && sym.kind != SymbolKind::Net) return;
+            auto full = sym.getHierarchicalPath();
+            for (auto& [path, inst] : selected) {
+                if (!full.starts_with(path + ".")) continue;
+                if (!sym.getType().isIntegral())
+                    fail(expr.sourceRange.start(), "expected packed DUT XMR: " + full);
+                probes[path].emplace(full.substr(path.size() + 1), &sym);
+            }
+        });
+    for (auto* top : compilation.getRoot().topInstances) top->visit(visitor);
+
     JsonWriter json;
     json.setPrettyPrint(true);
     // The launcher re-elaborates the TB. Reject stale compiled RTL even
@@ -94,6 +118,15 @@ void Runtime::selectDuts(const std::vector<std::string>& paths, const char* plan
         json.startObject();
         json.writeProperty("path");
         json.writeValue(path);
+        json.writeProperty("xmr");
+        json.startObject();
+        size_t index = 0;
+        for (auto& [name, symbol] : probes[path]) {
+            json.writeProperty(name);
+            json.writeValue(uint64_t(symbol->getType().getBitWidth()));
+            xmrs.emplace(symbol, Xmr{path, index++});
+        }
+        json.endObject();
         json.writeProperty("module");
         json.writeValue(inst->getDefinition().name);
         json.writeProperty("parameters");

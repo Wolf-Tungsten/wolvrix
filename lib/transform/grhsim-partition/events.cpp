@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -234,9 +235,9 @@ TopReasons EventAnalysis::Slot::outsideUserReasons(std::size_t operandIndex, boo
 
 const EventAnalysis::Slot* EventAnalysis::lookup(OperationId operation) const noexcept
 {
-    if (!operation || operation.graph != graph_ || operation.index >= operations_.size())
+    if (!operation || operation.graph != graph_ || !operations_ || operation.index >= operations_->size())
         return nullptr;
-    const auto& slot = operations_[operation.index];
+    const auto& slot = (*operations_)[operation.index];
     return slot.generation == operation.generation ? &slot : nullptr;
 }
 
@@ -306,6 +307,49 @@ void EventAnalysis::joinEvents(std::span<const std::pair<std::size_t, EventId>> 
         demands[node] = sets.join(demands[node], event);
 }
 
+// A Cones copy may have been edited or repartitioned. Match the exact inputs
+// read by analyzeEvents, including every live owner's phase, before reuse.
+struct ConeAnalysisCache {
+    uint64_t instance;
+    GraphId graph;
+    uint64_t revision;
+    uint64_t mutation;
+    std::shared_ptr<const std::vector<OperationId>> order;
+    std::mutex mutex;
+    struct Snapshot {
+        std::vector<Cone> owners;
+        std::vector<OperationId> event;
+        std::vector<OperationId> output;
+        std::vector<uint8_t> recomputable;
+        bool local;
+        std::optional<DetectorIdentities> identities;
+        EventAnalysis analysis;
+
+        bool matches(const Cones& cones, const std::vector<Cone>& phases,
+                     const DetectorIdentities* detectors) const {
+            return owners == phases && event == cones.event && output == cones.output &&
+                   local == cones.outputPhaseLocal && recomputable == cones.outputRecomputable &&
+                   identities.has_value() == (detectors != nullptr) &&
+                   (!detectors || identities->entries() == detectors->entries());
+        }
+    };
+    std::optional<Snapshot> snapshot;
+
+    ConeAnalysisCache(const Graph& g, std::vector<OperationId> sorted)
+        : instance(g.owner().instanceId()), graph(g.id()), revision(g.owner().revision()),
+          mutation(g.mutationEpoch()), order(std::make_shared<const std::vector<OperationId>>(std::move(sorted))) {}
+
+    bool matches(const Graph& g) const {
+        return instance == g.owner().instanceId() && graph == g.id() &&
+               revision == g.owner().revision() && mutation == g.mutationEpoch();
+    }
+};
+
+std::shared_ptr<ConeAnalysisCache> makeConeAnalysisCache(const Graph& graph, std::vector<OperationId> order)
+{
+    return std::make_shared<ConeAnalysisCache>(graph, std::move(order));
+}
+
 EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
                             const DetectorIdentities* detectorIdentities)
 {
@@ -316,25 +360,44 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
     if (operations.empty())
         return result;
     const auto maxIndex = std::ranges::max(operations, {}, &OperationId::index).index;
-    result.operations_.resize(static_cast<std::size_t>(maxIndex) + 1);
+    // Scatter once in map iteration order. Graph-local generation-zero IDs
+    // cover the normal case. Resolve other generations by their complete IDs.
+    std::vector<Cone> phases(static_cast<std::size_t>(maxIndex) + 1, Cone::Declaration);
+    for (const auto& [op, cone] : cones.operations)
+        if (op.graph == graph.id() && !op.generation && op.index <= maxIndex)
+            phases[op.index] = cone;
+    for (const auto op : operations) {
+        if (!op.generation) continue;
+        const auto it = cones.operations.find(op);
+        phases[op.index] = it == cones.operations.end() ? Cone::Declaration : it->second;
+    }
+    auto* cache = cones.analysisCache.get();
+    if (cache && !cache->matches(graph)) cache = nullptr;
+    if (cache) {
+        std::lock_guard lock(cache->mutex);
+        if (cache->snapshot && cache->snapshot->matches(cones, phases, detectorIdentities))
+            return cache->snapshot->analysis;
+    }
+    auto storage = std::make_shared<std::vector<EventAnalysis::Slot>>(phases.size());
+    auto& slots = *storage;
+    result.operations_ = std::move(storage);
     for (const auto operation : operations) {
-        auto& slot = result.operations_[operation.index];
+        auto& slot = slots[operation.index];
         slot.generation = operation.generation;
-        if (const auto cone = cones.operations.find(operation); cone != cones.operations.end()) {
-            slot.compute = cone->second == Cone::Compute;
-            slot.event = cone->second == Cone::Event;
-            slot.output = cone->second == Cone::Output;
-        }
+        const auto phase = phases[operation.index];
+        slot.compute = phase == Cone::Compute;
+        slot.event = phase == Cone::Event;
+        slot.output = phase == Cone::Output;
     }
     // A shared producer can have a distinct computation in each phase.
     for (const auto operation : cones.event)
-        result.operations_[operation.index].event = true;
+        slots[operation.index].event = true;
     for (const auto operation : cones.output)
-        result.operations_[operation.index].output = true;
+        slots[operation.index].output = true;
 
     forEachOutputValue(graph, [&](ValueId value) {
         if (const auto producer = graph.valueDef(value)) {
-            auto& slot = result.operations_[producer.index];
+            auto& slot = slots[producer.index];
             if (slot.output && !isOutputPhaseRecomputable(cones, producer))
                 slot.outputReasons |= reasonBit(TopReason::OutputConeOrPort);
             if (slot.compute && !isOutputPhaseRecomputable(cones, producer)) {
@@ -345,11 +408,11 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
     });
 
     EventSets sets(result.events_);
-    result.order_ = topologicalOperations(graph);
-    const auto& topological = result.order_;
+    result.order_ = cache ? cache->order : std::make_shared<const std::vector<OperationId>>(topologicalOperations(graph));
+    const auto& topological = *result.order_;
     for (auto position = topological.rbegin(); position != topological.rend(); ++position) {
         const auto operation = *position;
-        auto& consumer = result.operations_[operation.index];
+        auto& consumer = slots[operation.index];
         if (!consumer.compute && !consumer.output && !consumer.event)
             continue;
         consumer.delayedDisplay = isDelayedDisplay(graph, operation);
@@ -388,7 +451,7 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
             const auto producerOp = graph.valueDef(operands[i]);
             if (!producerOp)
                 continue;
-            auto& producer = result.operations_[producerOp.index];
+            auto& producer = slots[producerOp.index];
             if (producer.output && !isOutputPhaseRecomputable(cones, producerOp)) {
                 // Output can serve both port publication and delayed task arguments.
                 producer.outputReasons |= consumer.outputReasons;
@@ -408,6 +471,12 @@ EventAnalysis analyzeEvents(const Graph& graph, const Cones& cones,
                 producer.events.topReasons |= outside;
             }
         }
+    }
+    if (cache) {
+        std::lock_guard lock(cache->mutex);
+        cache->snapshot.emplace(ConeAnalysisCache::Snapshot{
+            std::move(phases), cones.event, cones.output, cones.outputRecomputable, cones.outputPhaseLocal,
+            detectorIdentities ? std::optional(*detectorIdentities) : std::nullopt, result});
     }
     return result;
 }

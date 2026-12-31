@@ -190,6 +190,14 @@ struct Runtime {
     std::unordered_map<std::string, ModelV2> models;
     std::unordered_map<std::string, RandomizeInitialX> modelInitializers;
     std::unordered_map<std::string, ModelHdl> modelHdl;
+    std::unordered_map<std::string, ModelXmr> modelXmr;
+    struct Xmr {
+        std::string module;
+        size_t index;
+        BoundModel* model = nullptr;
+    };
+    std::unordered_map<const ValueSymbol*, Xmr> xmrs;
+    V accessXmr(const ValueSymbol& sym, SourceLocation loc, const V* write = nullptr);
     std::unordered_map<std::string, const ModelDebug*> modelDebug;
     std::string debugDir = ".";
     std::string vcdPath = "dump.vcd";

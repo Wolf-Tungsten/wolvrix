@@ -9,8 +9,10 @@
 #include "transform/grhsim-progsynth/p13-wave.hpp"
 #include "transform/grhsim-progsynth/p15-wave.hpp"
 #include "transform/grhsim-progsynth/p16-wave.hpp"
+#include "transform/grhsim-simplify/simplify.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cctype>
 #include <cstdint>
@@ -2798,7 +2800,8 @@ bool runArrayRevCopyPass(std::vector<emit::ModelStatement>& stmts, ArrayLoopOptS
 } // namespace
 
 ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functions,
-                                        const std::unordered_set<std::string>& bytePools) {
+                                        const std::unordered_set<std::string>& bytePools,
+                                        std::size_t threads) {
     ArrayLoopOptStats stats;
     if (!core::generationFlag("progsynth-array-loop", true)) return stats;
 
@@ -2808,14 +2811,15 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
     std::size_t globalP13Uid = 0;
     p13_detail::runPack72DirectDpiPass(functions, stats, globalP13Uid);
 
-    for (auto& fn : functions) {
-        if (fn.isPublic) continue;
+    // From here on, each pass owns just one function and its local uid.
+    const auto optimize = [&](emit::ModelFunction& fn, ArrayLoopOptStats& stats) {
+        if (fn.isPublic) return;
         const bool isNodeOrBatch =
             fn.name.starts_with("compute_node_") || fn.name.starts_with("p_compute_batch_");
         const bool isSharedHelper =
             fn.name.starts_with("compute_shared_");
         if (!isNodeOrBatch && !isSharedHelper)
-            continue;
+            return;
 
         bool touched = false;
         std::size_t uid = 0;
@@ -2885,7 +2889,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
                 }
             }
             if (touched) ++stats.functionsTouched;
-            continue;
+            return;
         }
 
         bool hasLargeStmt = false;
@@ -2897,7 +2901,7 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             for (const auto& st : fn.statements) {
                 if (st.code.size() >= minLarge) { hasLargeStmt = true; break; }
             }
-            if (!hasLargeStmt) continue;
+            if (!hasLargeStmt) return;
         }
 
         // Phase-8 Wave 8.2: Certified Behavioral Synthesis passes run FIRST on original node/batch statements
@@ -3008,6 +3012,120 @@ ArrayLoopOptStats optimizeNodeFunctions(std::vector<emit::ModelFunction>& functi
             touched = true;
         }
         if (touched) ++stats.functionsTouched;
+    };
+
+    const auto workers = std::min(functions.size(), std::max<std::size_t>(1, threads));
+    std::vector<ArrayLoopOptStats> totals(workers);
+    std::atomic<std::size_t> next{0};
+    simplify::parallelFor(workers, workers, [&](std::size_t worker) {
+        ArrayLoopOptStats local;
+        for (;;) {
+            const auto i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= functions.size()) break;
+            optimize(functions[i], local);
+        }
+        totals[worker] = local;
+    });
+    for (const auto& part : totals) {
+        stats.functionsTouched += part.functionsTouched;
+        stats.rowOrRuns += part.rowOrRuns;
+        stats.rowOrRows += part.rowOrRows;
+        stats.maskedZeroRuns += part.maskedZeroRuns;
+        stats.maskedZeroElems += part.maskedZeroElems;
+        stats.maskedCopyRuns += part.maskedCopyRuns;
+        stats.maskedCopyElems += part.maskedCopyElems;
+        stats.maskedMod8Runs += part.maskedMod8Runs;
+        stats.maskedMod8Elems += part.maskedMod8Elems;
+        stats.maskedOrPairRuns += part.maskedOrPairRuns;
+        stats.maskedOrPairElems += part.maskedOrPairElems;
+        stats.guardedZeroKRuns += part.guardedZeroKRuns;
+        stats.guardedZeroKBlocks += part.guardedZeroKBlocks;
+        stats.guardedCopyKRuns += part.guardedCopyKRuns;
+        stats.guardedCopyKBlocks += part.guardedCopyKBlocks;
+        stats.pack56Tables += part.pack56Tables;
+        stats.pack56Entries += part.pack56Entries;
+        stats.memcpyLoops += part.memcpyLoops;
+        stats.memcpyLoopElems += part.memcpyLoopElems;
+        stats.arrayCopyRuns += part.arrayCopyRuns;
+        stats.arrayCopyElems += part.arrayCopyElems;
+        stats.sat2Runs += part.sat2Runs;
+        stats.sat2Elems += part.sat2Elems;
+        stats.prio3Runs += part.prio3Runs;
+        stats.prio3Tuples += part.prio3Tuples;
+        stats.bitPackRuns += part.bitPackRuns;
+        stats.bitPackWords += part.bitPackWords;
+        stats.revCopyRuns += part.revCopyRuns;
+        stats.revCopyElems += part.revCopyElems;
+        stats.p8VecNzRuns += part.p8VecNzRuns;
+        stats.p8VecNzLanes += part.p8VecNzLanes;
+        stats.p8PredSingle += part.p8PredSingle;
+        stats.p8PredWide += part.p8PredWide;
+        stats.p8PredTerms += part.p8PredTerms;
+        stats.p8SparseWriteLoops += part.p8SparseWriteLoops;
+        stats.p8SparseWriteGroups += part.p8SparseWriteGroups;
+        stats.p8GuardHoistGroups += part.p8GuardHoistGroups;
+        stats.p8GuardHoistWrites += part.p8GuardHoistWrites;
+        stats.p8SharedMaskHoisted += part.p8SharedMaskHoisted;
+        stats.p82RawDotOrs += part.p82RawDotOrs;
+        stats.p82OneHotIndexed += part.p82OneHotIndexed;
+        stats.p82ContigDotOrs += part.p82ContigDotOrs;
+        stats.p82DotOrTerms += part.p82DotOrTerms;
+        stats.p82PrioTrees += part.p82PrioTrees;
+        stats.p82PrioLanes += part.p82PrioLanes;
+        stats.p82CrossbarLoops += part.p82CrossbarLoops;
+        stats.p82CrossbarGroups += part.p82CrossbarGroups;
+        stats.p9VecPubRuns += part.p9VecPubRuns;
+        stats.p9VecPubElems += part.p9VecPubElems;
+        stats.p9GuardSkipRuns += part.p9GuardSkipRuns;
+        stats.p9GuardSkipBranches += part.p9GuardSkipBranches;
+        stats.p9WideZeroFills += part.p9WideZeroFills;
+        stats.p9CounterBanks += part.p9CounterBanks;
+        stats.p9CounterEntries += part.p9CounterEntries;
+        stats.p10BitIntExtracts += part.p10BitIntExtracts;
+        stats.p10ArrayBypasses += part.p10ArrayBypasses;
+        stats.p10Sat2Banks += part.p10Sat2Banks;
+        stats.p10Sat2Entries += part.p10Sat2Entries;
+        stats.p11WideVecPubRuns += part.p11WideVecPubRuns;
+        stats.p11WideVecPubElems += part.p11WideVecPubElems;
+        stats.p12BulkFuseRuns += part.p12BulkFuseRuns;
+        stats.p12BulkFuseElems += part.p12BulkFuseElems;
+        stats.p12BitIntBytePubRuns += part.p12BitIntBytePubRuns;
+        stats.p12BitIntBytePubElems += part.p12BitIntBytePubElems;
+        stats.p13Pack72Tables += part.p13Pack72Tables;
+        stats.p13Pack72Records += part.p13Pack72Records;
+        stats.p13Pack56DirectDpi += part.p13Pack56DirectDpi;
+        stats.p13DecodeUnpackRuns += part.p13DecodeUnpackRuns;
+        stats.p13DecodeUnpackLanes += part.p13DecodeUnpackLanes;
+        stats.p13CamModeAGroups += part.p13CamModeAGroups;
+        stats.p13CamModeAQueries += part.p13CamModeAQueries;
+        stats.p13CamModeBRuns += part.p13CamModeBRuns;
+        stats.p13CamModeBLanes += part.p13CamModeBLanes;
+        stats.p13FrameDotOrTrees += part.p13FrameDotOrTrees;
+        stats.p13FrameDotOrTerms += part.p13FrameDotOrTerms;
+        stats.p15PlaDecodeRuns += part.p15PlaDecodeRuns;
+        stats.p15PlaDecodeLanes += part.p15PlaDecodeLanes;
+        stats.p15ArrayMuxChains += part.p15ArrayMuxChains;
+        stats.p15ArrayMuxArraysElim += part.p15ArrayMuxArraysElim;
+        stats.p15ScalarPrioTrees += part.p15ScalarPrioTrees;
+        stats.p15ScalarPrioStages += part.p15ScalarPrioStages;
+        stats.p15PiecewisePackRuns += part.p15PiecewisePackRuns;
+        stats.p15PiecewisePackWords += part.p15PiecewisePackWords;
+        stats.p15GuardedSubBlocks += part.p15GuardedSubBlocks;
+        stats.p15RecordSlpBatches += part.p15RecordSlpBatches;
+        stats.p15RecordSlpInstances += part.p15RecordSlpInstances;
+        stats.p15TiledByteCopyRuns += part.p15TiledByteCopyRuns;
+        stats.p15TiledByteCopyElems += part.p15TiledByteCopyElems;
+        stats.w16GuardedCones += part.w16GuardedCones;
+        stats.w16GuardedMode1A += part.w16GuardedMode1A;
+        stats.w16GuardedMode1B += part.w16GuardedMode1B;
+        stats.w16GuardedOutputs += part.w16GuardedOutputs;
+        stats.w16GuardedMffcStmts += part.w16GuardedMffcStmts;
+        stats.w16FanoutGuards += part.w16FanoutGuards;
+        stats.w16FanoutOrBytes += part.w16FanoutOrBytes;
+        stats.w16ShannonFusions += part.w16ShannonFusions;
+        stats.w16ShannonBlocksFused += part.w16ShannonBlocksFused;
+        stats.w16IfFusions += part.w16IfFusions;
+        stats.w16IfBlocksFused += part.w16IfBlocksFused;
     }
 
     if (core::generationFlag("progsynth-array-loop-stats", false) ||

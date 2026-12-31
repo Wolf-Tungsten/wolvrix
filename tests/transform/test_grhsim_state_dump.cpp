@@ -160,6 +160,10 @@ bool checkPacked()
     using Wide = unsigned _BitInt(285);
     const std::array<Bits, 3> source{~Bits{0}, Bits{1} << 94, 0x123456789abcdefULL};
     const Wide packed = Wide{source[0]} | (Wide{source[1]} << 95) | (Wide{source[2]} << 190);
+    if (grh_runtime::packState<Wide, 285, 95>(source) != packed) return false;
+    const std::array<std::uint16_t, 4> lanes{0xfe01, 0xfe02, 0xffff, 0xff00};
+    if (grh_runtime::packState<std::uint64_t, 36, 9>(lanes) !=
+        (1ULL | (2ULL << 9) | (511ULL << 18) | (256ULL << 27))) return false;
     std::array<std::uint16_t, 24> dest{};
     dest.front() = 3;
     grh_runtime::copyBits(dest, 13, 7, source, 95, 61, 230);

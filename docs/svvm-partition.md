@@ -94,6 +94,24 @@ the DUT. Model destruction closes the writer. The optional `coverage` hook
 writes the RTL counters at finish; SVVM separately reports testbench
 covergroups. With no hooks, ordinary model evaluation is unchanged.
 
+## Static cross-module references
+
+The partition plan records an ordered `xmr` map per instance. Keys are
+paths relative to the DUT and values are packed bit widths. For example,
+`dut.u.state[7:4]` and `$root.tb.dut.u.state` share the same entry
+`"u.state": 129` for a 129-bit declaration. SVVM visits the elaborated TB
+and skips selected RTL bodies. It checks the plan again before binding.
+
+The optional `svvm_model_xmr_v1` hook takes the instance, zero-based plan
+index, word buffer, word count and write flag. It returns success and uses
+the V1 port word layout. A 129-bit read fills three words, with bit 128
+in the low bit of the third word. Only referenced signals get probe ports.
+Retained registers use the live backdoor for immediate readback and
+whole-register or slice deposits. Deposits request reevaluation. Other
+probes read the last settled value. The two-state adapter rejects unknown
+deposits, unpacked targets and writes to read-only probes. A clocked
+property uses the preponed snapshot, including for previous-cycle reads.
+
 ## UVM register access
 
 Pass `--backdoor-path partition_hdl.dut.state` for each register to expose.

@@ -98,6 +98,44 @@ void checkSimplifyOptions()
             "accepted conflicting -unread-pairs=1 with -bitplanes=1");
 }
 
+void checkParallelDemands()
+{
+    // Roots on both sides of the traversal block boundary share a producer.
+    // Keep enough peers for a parallel level and give just one the maximum.
+    Design design;
+    auto& graph = design.createGraph("dut");
+    const auto input = [&](std::string_view name) {
+        const auto v = graph.createValue(graph.internSymbol(name),
+            {ValueType::Logic, 64, false, LogicDomain::TwoState, {}});
+        graph.bindInputPort(name, v);
+        return v;
+    };
+    const auto add = graph.createTemporaryOperation(grh::op::add);
+    graph.addOperand(add, input("a"));
+    graph.addOperand(add, input("b"));
+    const auto sum = graph.createTemporaryValue({ValueType::Logic, 64, false, LogicDomain::TwoState, {}});
+    graph.addResult(add, sum);
+    std::vector<OperationId> expected{add};
+    for (int i = 0; i < 9216; ++i) {
+        const auto slice = graph.createTemporaryOperation(grh::op::sliceStatic);
+        const int width = i % 8 ? 61 : i == 8200 ? 47 : 13;
+        const auto result = graph.createTemporaryValue({ValueType::Logic, width, false, LogicDomain::TwoState, {}});
+        graph.addOperand(slice, sum);
+        graph.addResult(slice, result);
+        graph.setAttr(slice, "sliceStart", int64_t{0});
+        graph.setAttr(slice, "sliceEnd", int64_t{width - 1});
+        if (i % 8 == 0) {
+            graph.bindOutputPort("out_" + std::to_string(i), result);
+            expected.push_back(slice);
+        }
+    }
+    require(simplify::eliminateDeadCode(graph, 4) && std::ranges::equal(graph.operations(), expected),
+            "Dead-code traversal lost a shared producer or changed operation order");
+    require(simplify::cheapenGraph(graph, 4, false) && graph.valueWidth(sum) == 47,
+            "Parallel consumers failed to preserve the maximum live demand");
+    require(graph.validateUseLists().empty(), "Parallel rewrites corrupted use lists");
+}
+
 void checkArithmeticPrefixes()
 {
     Design design;
@@ -2925,6 +2963,7 @@ int main()
         checkSimplifyOptions();
         checkPackedLogic();
         checkPackedAliases();
+        checkParallelDemands();
         checkArithmeticPrefixes();
         checkHierarchicalSimplification();
         checkElimination();

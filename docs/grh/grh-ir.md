@@ -1606,6 +1606,7 @@ XMR 写。用于写入其他模块层次中的信号或存储单元。
 **attrs**:
 - `name` (string): 系统函数名（去掉 `$`），IR 不限制具体函数名
 - `hasSideEffects` (bool, 可选): 是否带副作用（如 `$random`）
+- `hierScope` (string, 可选): 当格式化类系统函数（如 `$sformatf`/`$psprintf`）使用 `%m`/`%M` 或动态格式串，且所在上下文处于子实例或 generate 块内时，记录相对于顶层模块的层次前缀（非空字符串）
 
 **常见系统函数示例**（非穷举）：
 
@@ -1649,6 +1650,7 @@ assign time_val = $time;
 - `eventEdge` (string[]): 触发边沿列表，长度等于事件信号数
 - `procKind` (string): 过程块类型，建议值为 `"initial"`/`"final"`/`"always"`/`"always_comb"`/`"always_latch"`/`"always_ff"`
 - `hasTiming` (bool): 是否显式时序控制
+- `hierScope` (string, 可选): 当格式化/打印/断言类系统任务使用 `%m`/`%M` 或动态格式串，且所在上下文处于子实例或 generate 块内时，记录相对于顶层模块的层次前缀（非空字符串）
 
 **常见系统任务示例**（非穷举）：
 - `$display/$write/$strobe`

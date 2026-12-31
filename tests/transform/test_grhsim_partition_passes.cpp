@@ -6641,6 +6641,14 @@ void testEventConstantBoundary()
     const auto init = std::ranges::find(shape.initialize, f.value(one), &emit::Statement::servedValue);
     require(init != shape.initialize.end() && init->code.ends_with(" = 0x1ULL;\n"),
             "A constant shared by two clock domains needs one initialized cell");
+    const auto clear = init->code.substr(0, init->code.find('[')) + ".fill({});\n";
+    const auto reset = std::ranges::find(shape.initialize, clear, &emit::Statement::code);
+    require(reset < init, "The pool reset must precede the constant write");
+    std::iter_swap(reset, init);
+    const auto reordered = partition::verifyShape(f.graph, schedule, shape, 1, &*plan.local);
+    require(std::ranges::find(reordered, "Incorrect constant boundary initialization") != reordered.end(),
+            "Plan verification missed a pool reset overwriting an initialized constant");
+    std::iter_swap(reset, init);
     init->code.replace(init->code.find("0x1ULL"), 6, "0x0ULL");
     const auto issues = partition::verifyShape(f.graph, schedule, shape, 1, &*plan.local);
     require(std::ranges::find(issues, "Incorrect constant boundary initialization") != issues.end(),

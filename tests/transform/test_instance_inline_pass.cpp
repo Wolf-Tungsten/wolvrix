@@ -1,13 +1,16 @@
 #include "core/wolvrix.hpp"
 #include "dialect/grh/ops.hpp"
 #include "core/transform.hpp"
+#include "transform/hier_flatten.hpp"
 #include "transform/instance_inline.hpp"
 
 #include <array>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace wolvrix::lib::transform;
@@ -285,6 +288,58 @@ int main()
         {
             return fail("Expected instance-inline to reject graphs with unresolved XMR");
         }
+    }
+
+    {
+        Design design;
+        auto &child = design.createGraph("child"), &mid = design.createGraph("mid"), &top = design.createGraph("top");
+        design.markAsTop("top");
+        auto bindIn = [](Graph &g, const char *n) { auto v = g.createValue(g.internSymbol(n), 1, false); g.bindInputPort(n, v); return v; };
+        auto mkStr = [](Graph &g, std::string s) {
+            auto v = g.createTemporaryValue({ValueType::String, 0, false});
+            auto c = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::constant);
+            g.addResult(c, v); g.setAttr(c, "constValue", std::move(s)); return v;
+        };
+        const auto cClk = bindIn(child, "clk"), cEn = bindIn(child, "en");
+        for (const auto &[fmt, scope] : {std::pair{"C:%m", ""}, std::pair{"CG:%m", "gen[0]"}, std::pair{"PLAIN", ""}}) {
+            auto op = child.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemTask);
+            child.addOperand(op, cEn); child.addOperand(op, mkStr(child, fmt)); child.addOperand(op, cClk);
+            child.setAttr(op, "name", std::string("display")); child.setAttr(op, "eventEdge", std::vector<std::string>{"posedge"});
+            child.setAttr(op, "procKind", std::string("always")); child.setAttr(op, "hasTiming", true);
+            if (*scope) child.setAttr(op, ::wolvrix::lib::dialect::grh::kHierScope, std::string(scope));
+        }
+        auto sf = child.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::systemFunction);
+        child.addOperand(sf, mkStr(child, "SF:%M")); child.addResult(sf, child.createTemporaryValue({ValueType::String, 0, false}));
+        child.setAttr(sf, "name", std::string("sformatf"));
+
+        auto addInst = [&](Graph &g, std::string mod, std::string name, std::string hier = {}) {
+            auto op = g.createTemporaryOperation(::wolvrix::lib::dialect::grh::op::instance);
+            g.addOperand(op, bindIn(g, "clk")); g.addOperand(op, bindIn(g, "en"));
+            g.setAttr(op, "moduleName", std::move(mod)); g.setAttr(op, "instanceName", std::move(name));
+            if (!hier.empty()) g.setAttr(op, "sv.hierPath", std::move(hier));
+            g.setAttr(op, "inputPortName", std::vector<std::string>{"clk", "en"});
+            g.setAttr(op, "outputPortName", std::vector<std::string>{});
+        };
+        addInst(mid, "child", "u_child", "arr[2].u_child");
+        addInst(top, "mid", "u_mid");
+
+        auto check = [](const Graph &g, std::string base, std::string gen) {
+            std::map<std::string, std::string> got;
+            for (const auto opId : g.operations()) {
+                const auto op = g.getOperation(opId);
+                if (op.kind() != ::wolvrix::lib::dialect::grh::op::systemTask &&
+                    op.kind() != ::wolvrix::lib::dialect::grh::op::systemFunction) continue;
+                const auto fmt = getAttrString(g.getOperation(g.valueDef(op.operands()[op.kind() == ::wolvrix::lib::dialect::grh::op::systemTask ? 1 : 0])), "constValue").value_or("");
+                got[fmt] = getAttrString(op, ::wolvrix::lib::dialect::grh::kHierScope).value_or("");
+            }
+            return got == (std::map<std::string, std::string>{{"C:%m", base}, {"CG:%m", gen}, {"PLAIN", ""}, {"SF:%M", base}});
+        };
+        PassDiagnostics diags;
+        if (!runInlinePass(design, "top.u_mid.u_child", diags, true) || !check(mid, "arr[2].u_child", "arr[2].u_child.gen[0]"))
+            return fail("instance-inline hierScope mismatch");
+        PassManager pm; pm.addPass(std::make_unique<HierFlattenPass>());
+        if (!pm.run(design, diags).success || diags.hasError() || !check(top, "u_mid.arr[2].u_child", "u_mid.arr[2].u_child.gen[0]"))
+            return fail("hier-flatten after instance-inline hierScope mismatch");
     }
 
     return 0;

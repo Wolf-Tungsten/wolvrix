@@ -1,11 +1,15 @@
 #include "core/op_definition.hpp"
 
+#include <array>
 #include <stdexcept>
 
 namespace wolvrix::lib::core {
 namespace {
     struct Registry {
         std::unordered_map<OperationKind, const OpDefination*> byKind;
+        // The built-in dialects occupy the first two 64K ranges. Keep
+        // arbitrary extension kinds in the general registry.
+        std::array<std::array<const OpDefination*, 256>, 2> common{};
         std::unordered_map<std::string_view, const OpDefination*> byName;
     };
 
@@ -31,12 +35,16 @@ void registerOpDefinations(std::span<const OpDefination* const> definitions)
     }
     for (const OpDefination* definition : definitions) {
         entries.byKind.emplace(definition->kind, definition);
+        const auto id = static_cast<uint32_t>(definition->kind);
+        if ((id & ~0x100ffu) == 0) entries.common[id >> 16][id & 255] = definition;
         entries.byName.emplace(definition->name, definition);
     }
 }
 
 const OpDefination* findOpDefinition(OperationKind kind) noexcept
 {
+    const auto id = static_cast<uint32_t>(kind);
+    if ((id & ~0x100ffu) == 0) return registry().common[id >> 16][id & 255];
     const auto& entries = registry().byKind;
     const auto it = entries.find(kind);
     return it == entries.end() ? nullptr : it->second;

@@ -453,7 +453,7 @@ resumed.eval();
   | 适用条件 | 结果 |
   | --- | --- |
   | `clog2(x)` | 非零工作值先减 1，再右移至零并计次 |
-  | `sformatf(fmt, ...)`、`psprintf(fmt, ...)` | 纯函数。`Runtime::sformat` 复用系统任务的 `format`，将结果写入字符串并发布。`%m` 使用 `RuntimeOptions.instancePath` 指定的 DUT 根路径，缺省使用模型顶层名 |
+  | `sformatf(fmt, ...)`、`psprintf(fmt, ...)` | 纯函数。`Runtime::sformat` 复用系统任务的 `format`，将结果写入字符串并发布。`%m`/`%M` 使用 `RuntimeOptions.instancePath` 指定的 DUT 根路径（缺省使用模型顶层名）；存在非空 `hierScope` 时追加 `.hierScope` |
   | `countones/onehot/onehot0(x)` | 循环 `bits &= bits - 1` 到零，分别给计数、`count == 1`、`count <= 1` |
   | `isunknown/bits/signed/unsigned(x)` | 分别给二态零、输入宽度、原输入位模式（后两种） |
   | `time/realtime()`、`random/urandom()` | 前两种读取求值计数，`realtime` 转为 `double`；后两种使用运行时随机数 |
@@ -483,7 +483,7 @@ resumed.eval();
   | `event-two-layer` 的 String 常量参数 | 短列表把只读视图直接交给 `arg`。参数表用守卫内的 `static constexpr` 视图和 `loadStringArgument<std::string_view>`。同一参数重复出现时复用视图基址 |
   | `strobe/fstrobe`、`monitor/fmonitor` | 通过调用守卫时注册捕获 `this` 的回调。前两种追加到本次求值队列，后两种安装或替换持续监视回调。回调才从 Output 作用域读值；`beginEval` 清队列并增计数，收敛后 `endEval` 先监视再按入队顺序执行 strobe |
   | 已安装监视器 | 以各实参的十六进制渲染或字符串、Real 的 64 位位模式的十进制文本，构造逐项带长度的快照。已启用且待首次刷新或快照变化时显示。无论启用状态均保存快照并清待刷新位。更换回调或 `monitoron` 标为待刷新，`monitoroff` 禁用，`monitoron` 启用。重置恢复启用状态并清回调、快照、队列和待刷新位 |
-  | 格式与普通输出 | 首参数为 String 才用作格式（文件输出先取描述符，见 E-04）。`%%` 输出百分号，`%m` 输出作用域，缺参数时保留格式标记。余参用默认格式，已有文本时在非 String 余参前加空格。`write/fwrite` 保持原文，其他显示追加换行 |
+  | 格式与普通输出 | 首参数为 String 才用作格式（文件输出先取描述符，见 E-04）。`%%` 输出百分号，`%m`/`%M` 输出作用域（根路径，存在非空 `hierScope` 时追加 `.hierScope`），缺参数时保留格式标记。余参用默认格式，已有文本时在非 String 余参前加空格。`write/fwrite` 保持原文，其他显示追加换行 |
   | `name=write` 且 `firrtl.effectKind=printf` | FIRRTL `printf` 写入标准错误，不自动换行。普通 SV `$write` 和 FIRRTL `cover` 的命中消息仍写入标准输出。 |
   | 格式字段 | `-` 左对齐、`0` 右对齐补零，精度由小数点后数字指定。`%b/%o/%h/%x` 为 Bits 选进制，`%c` 取低字节，`%s` 由高到低输出有效字节，其余走十进制。只有有符号十进制允许负号，`%u/%t` 用无符号值。Real 的 `e/f` 用科学／定点格式 |
   | 日志和终止 | 日志加任务名前缀。`info` 发标准输出，`warning/error/fatal` 发标准错误。`fatal/finish/stop` 以 Bits 首参为退出码，缺省 `fatal` 失败、其余成功。有非空终止消息才输出，然后关闭文件、刷新标准流并退出 |
@@ -868,6 +868,7 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | 来源开启时计划校验报告须无缺失。香山开启往返校验时从检查点在新会话重放，规范 JSON 字节相同。关闭自动检查点时须给模型目录并关闭往返 | `FIRRTL provenance missing for … operations`、`Partition plan checkpoint round trip changed stable GRH JSON bytes`、`--no-store-grh-checkpoints requires --emit-cpp-dir`、`--no-store-grh-checkpoints requires --no-roundtrip-verify` | `scripts/grhsim/emit.py` · `run_emit`、`generate_from_existing_entry`；`scripts/wolvrix_xs_grhsim.py` · `parse_args`、`run_event_staged` |
 | 有 LocalPlan 时按原图、冻结分区和快照选项重算成员改写、表达式、替换和值别名、装载、谓词缓存及守卫。旧模式比对节点、总量及组合／写／调用三类统计；`event-two-layer` 按实际混箱成员重放，并逐项复核 `byEvent.top/gate` 汇总，不读取三类 `NodeKind` 投影。 | `Stage-three local plan has the wrong node count`、`Invalid stage-three local rewrite in node …`、`Stage-three local rewrite count does not match its node plans` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyLocalPlan`；`lib/transform/grhsim-partition/local.cpp` · `replayLocalNodes`、`NodePlanner::run` |
 | Compute 语句、事件门、分段、分派项数、活动表标记、可选局部计划的长度等于节点数，NBA 行数等于状态数；类名和文件名非空，边界值数目与顺序不变 | 尺寸错提前结束 Shape 校验，报 `Shape partition, gates or NBA table differ from the stage-two checkpoint`；另有 `Shape lacks model class or file name`、`Shape boundary count differs from the stage-two checkpoint`、`Shape changed boundary for …` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
+| 事件模式中由初始化代替 Compute 发布的内部标量常量必须在所属池清零后按字面量写入一次。每个池只清零一次 | `Incorrect constant boundary initialization`、`Repeated Compute storage initialization` | `lib/transform/grhsim-partition/verify-plan.cpp` · `checkEventActivityPublications` |
 | 旧模式的 Compute 门文本非空且仅空事件门列表对应 `true`。各模式的段端点首项大于 0、递增并以语句数结束，无端点时帧字段为空。分段语句与箱尾使用的帧字段须各有一个声明，每个帧字段须被引用，复用帧槽的下标须在声明范围内。事件模式有叶段调用守卫时，守卫表按段对齐，每个非空守卫对应一个已在前段赋值的帧布尔写使能 | `Compute node … has an inconsistent event gate`、`Compute node … has inconsistent segment boundaries`、`Compute node … has inconsistent segment frame storage` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的存活箱须有 `⊤` 或非空规范 `G`。核对 `G` 中每个检测器都有独立声明的 Event 持久脉冲槽及对应 Event 语句的写入，并据此复算 `Shape::nodeGates`，`⊤` 为 `true`，`G` 为各脉冲的逻辑或 | `has a missing or invalid sn_event`、`Event detector has no persistent Event slot`、`Event detector persistent slot is not written by p_event`、`has an inconsistent sn_event gate` | `lib/transform/grhsim-partition/shape.cpp` · `planStorageAndScopes`；`lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape` |
 | `event-two-layer` 的混箱边界与调度顺序一一对应，常量 String 在边界表中留空槽。校验重算 String 常量和纯别名。关闭活动驱动输出时 `outputPorts` 为空，`deferredOutputs` 为假。Output／afterOutput 读取相位局部、Output 持久槽、Compute 发布槽、输入槽或 String 字面量，覆盖普通输出、inout `_out`／`_oe` 及收敛后的延迟显示 | `Event Shape boundary storage differs from the schedule`、`Event-two-layer string literals differ from graph constants and aliases`、`Event Output phase storage is missing or aliases Compute storage`、`Event output ports do not cover the graph` | `lib/transform/grhsim-partition/verify-plan.cpp` · `verifyShape`、`checkStatements`、`checkOutputPorts` |

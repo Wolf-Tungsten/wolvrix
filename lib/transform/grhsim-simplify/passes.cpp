@@ -1,6 +1,8 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 
 #include "../grhsim-stats.hpp"
+#include "state-index.hpp"
+#include "sweep-analysis.hpp"
 #include "core/attributes.hpp"
 #include "core/detail/allocator.hpp"
 #include "core/op_definition.hpp"
@@ -61,27 +63,9 @@ struct StateReport {
     bool present = false;
 };
 
-StateCounts countState(const Graph& graph, std::size_t threads)
+StateCounts countState(const StateIndex::Rows& rows)
 {
-    StateCounts counts;
-    const auto operations = graph.operations();
-    constexpr std::size_t shardSize = 4096;
-    std::vector<StateCounts> shards((operations.size() + shardSize - 1) / shardSize);
-    parallelFor(shards.size(), threads, [&](std::size_t i) {
-        const auto begin = i * shardSize;
-        for (const auto operation : operations.subspan(begin, std::min(shardSize, operations.size() - begin))) {
-            const auto kind = graph.opKind(operation);
-            shards[i].states += kind == grh::op::registerDecl || kind == grh::op::latch;
-            shards[i].writes += sim::isWriter(kind);
-            shards[i].hasLatch |= kind == grh::op::latch;
-        }
-    });
-    for (const auto& shard : shards) {
-        counts.states += shard.states;
-        counts.writes += shard.writes;
-        counts.hasLatch |= shard.hasLatch;
-    }
-    return counts;
+    return {rows.declarations, static_cast<int64_t>(rows.writers.size()), rows.hasLatch};
 }
 
 struct WriteGroupKey {
@@ -97,16 +81,14 @@ struct WriteGroupHash {
     }
 };
 
-bool annotateWriteGroups(Graph& graph, std::size_t threads, bool enabled, StateStats& stats)
+bool annotateWriteGroups(Graph& graph, std::size_t threads, bool enabled, StateStats& stats,
+                         std::span<const OperationId> writers)
 {
-    std::vector<OperationId> writers;
-    for (const auto operation : graph.operations())
-        if (sim::isWriter(graph.opKind(operation))) writers.push_back(operation);
-
     struct Group { int64_t size = 0; int64_t id = 0; };
     std::vector<WriteGroupKey> keys(writers.size());
     std::unordered_map<WriteGroupKey, Group, WriteGroupHash> groups;
     if (enabled) {
+        groups.reserve(writers.size());
         // Import shares normalized fire expressions. The empty fire identifies level writes.
         parallelFor(writers.size(), threads, [&](std::size_t i) {
             const auto operands = graph.opOperands(writers[i]);
@@ -166,12 +148,12 @@ bool isUnconditionalInitialTask(const Graph& graph, OperationId operation)
            isAlwaysEnabled(graph, graph.opOperands(operation)[1]);
 }
 
-RoundProtection roundProtection(const Graph& graph)
+RoundProtection roundProtection(const Graph& graph, std::span<const OperationId> events)
 {
     RoundProtection protection;
     std::vector<ValueId> eventInputs;
     bool hasDpiResult = false;
-    for (const auto operation : graph.operations()) {
+    for (const auto operation : events) {
         const auto kind = graph.opKind(operation);
         // Stateless functions cannot observe an extra settling round. Their
         // held results can still feed a clock, so retain the event check below.
@@ -216,30 +198,33 @@ bool optimizeState(Graph& graph, std::size_t threads, const StateOptions& option
         }
     }
     if (std::ranges::none_of(stateFlags, [&](const auto& flag) { return effective.*flag.second; })) return false;
-    const auto before = countState(graph, threads);
+    StateIndex index;
+    const auto scan = [&]() -> const StateIndex::Rows& { return index.scan(graph, threads); };
+    const auto before = countState(scan());
     StateStats stats;
     bool changed = false;
     for (unsigned round = 0; round < 16; ++round) {
-        const bool split = splitStateArrays(graph, effective, stats, threads);
-        const auto protect = (effective.coalesce || effective.unread) ? roundProtection(graph) : RoundProtection{};
+        const bool split = splitStateArrays(graph, effective, stats, threads, index);
+        const auto protect = (effective.coalesce || effective.unread)
+            ? roundProtection(graph, scan().events) : RoundProtection{};
         // None of the state rewrites can introduce a latch declaration.
-        const bool gates = before.hasLatch && foldClockGates(graph, effective, stats);
-        const bool writes = optimizeStateWrites(graph, threads, effective, protect.coalescing, stats);
-        const bool declarations = optimizeStateDeclarations(graph, threads, effective, protect.unread, stats);
+        const bool gates = before.hasLatch && foldClockGates(graph, effective, stats, scan().operations);
+        const bool writes = optimizeStateWrites(graph, threads, effective, protect.coalescing, stats, scan().writers);
+        const bool declarations = optimizeStateDeclarations(graph, threads, effective, protect.unread, stats, index);
         changed |= split || gates || writes || declarations;
         if (!split && !gates && !declarations) break;
         // A deep gate tree can outlive the general state iteration budget.
         // Each extra step removes at least one latch and creates none.
         if (round == 15 && gates) {
-            while (foldClockGates(graph, effective, stats)) {}
+            while (foldClockGates(graph, effective, stats, scan().operations)) {}
         }
     }
-    if (effective.bitplanes && !before.hasLatch && !roundProtection(graph).unread)
+    if (effective.bitplanes && !before.hasLatch && !roundProtection(graph, scan().events).unread)
         changed |= transposeBitPlanes(graph, threads, effective.keepDeclared);
     if (effective.packNarrow)
-        changed |= packNarrowStates(graph, threads, effective.keepDeclared);
-    const auto after = changed ? countState(graph, threads) : before;
-    changed |= annotateWriteGroups(graph, threads, effective.groups, stats);
+        changed |= packNarrowStates(graph, threads, effective.keepDeclared, index);
+    const auto after = countState(scan());
+    changed |= annotateWriteGroups(graph, threads, effective.groups, stats, scan().writers);
     publishStateCounts(graph, "before", before);
     publishStateCounts(graph, "after", after);
     for (const auto& [name, member] : stateCounters) {
@@ -437,16 +422,28 @@ public:
                         result.changed |= normalizeGraph(*graph, options_.threads);
                         break;
                     case Step::Eliminate:
-                        result.changed |= eliminateGraph(*graph, options_.threads, options_.requireDeadOperation, keepDeclared);
-                        break;
                     case Step::Share:
-                        result.changed |= shareGraph(*graph, options_.threads, keepDeclared);
-                        break;
                     case Step::Cheapen: {
-                        const bool changed = cheapenGraph(*graph, options_.threads, keepDeclared);
-                        const auto live = graph->operations();
-                        if (changed && options_.compactSparse && !live.empty() && live.back().index > 2 * live.size())
-                            graph->compactForRewrite();
+                        constexpr auto key = "grhsim.simplify.sweep";
+                        SweepAnalysis analysis(*graph, keepDeclared);
+                        if (auto* cached = getSessionValue<SweepAnalysis>(key)) {
+                            if (cached->matches(*graph, keepDeclared)) analysis = std::move(*cached);
+                            eraseSessionValue(key);
+                        }
+                        bool changed;
+                        if (options_.step == Step::Eliminate)
+                            changed = eliminateGraph(*graph, options_.threads, options_.requireDeadOperation,
+                                                     keepDeclared, analysis);
+                        else if (options_.step == Step::Share)
+                            changed = shareGraph(*graph, options_.threads, keepDeclared, analysis);
+                        else {
+                            changed = cheapenGraph(*graph, options_.threads, keepDeclared, analysis);
+                            const auto live = graph->operations();
+                            if (changed && options_.compactSparse && !live.empty() && live.back().index > 2 * live.size())
+                                graph->compactForRewrite();
+                        }
+                        if (!changed && options_.step != Step::Cheapen && analysis.matches(*graph, keepDeclared))
+                            setSessionValue(key, std::move(analysis));
                         result.changed |= changed;
                         break;
                     }

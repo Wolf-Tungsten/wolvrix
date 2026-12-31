@@ -3025,6 +3025,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                       "backdoor_read_real", "backdoor_write_real", "backdoor_read_string", "backdoor_write_string"});
     ValueNames computeNames, eventNames, outputNames;
     ValueSet initializedConstants;
+    std::vector<Statement> constantInitializers;
     Storage persistent("grh_storage_");
     if (schedule.demand) for(auto w : schedule.demand->writers)
         computeNames.emplace(graph.opOperands(w)[2],persistent.add("std::uint64_t"));
@@ -3138,7 +3139,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 if (boundary.event || boundary.output || boundary.nba || boundary.producer != id) continue;
                 if (const auto bits = simplify::logicConstant(graph, value)) {
                     initializedConstants.insert(value);
-                    shape.initialize.push_back({op, assignment(entry->second, hexWord(bits->getRawPtr()[0])), {}, value});
+                    constantInitializers.push_back({op, assignment(entry->second, hexWord(bits->getRawPtr()[0])), {}, value});
                 }
             }
         }
@@ -3203,6 +3204,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     addConeFields(persistent, graph, schedule.cones.output, outputReads, {},
                   maxFunctionOps, outputNames, elements, stringLiterals);
     persistent.declare(shape);
+    // declare() clears each pool on every init(). Compute omits these writes.
+    shape.initialize.insert(shape.initialize.end(), std::make_move_iterator(constantInitializers.begin()),
+                            std::make_move_iterator(constantInitializers.end()));
     if (!schedule.decodeFamilies.empty())
         addDecoderSelection(shape, schedule.decodeFamilies.size());
     for (const auto& [id, name] : eventNames) computeNames.try_emplace(id, name);

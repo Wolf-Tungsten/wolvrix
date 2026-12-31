@@ -3,7 +3,10 @@
 
 #include "internal.hpp"
 
+#include <functional>
+#include <map>
 #include <optional>
+#include <vector>
 
 namespace wolvrix::lib::ingest::firrtl::detail {
 struct Annotation {
@@ -13,6 +16,7 @@ struct Annotation {
     std::map<std::string, std::string> fields;
     std::string raw;
     Range range;
+    std::optional<SourcePosition> sidecarPosition;
 };
 struct AnnotationIndex {
     std::map<std::string, uint64_t> counts;
@@ -21,11 +25,21 @@ struct AnnotationIndex {
     // group. This avoids rescanning the circuit annotation payload per graph.
     std::map<std::string, std::vector<std::size_t>> byModule;
 };
+struct FullResetModuleEntry {
+    std::shared_ptr<const Source> source;
+    std::size_t index = 0;
+};
 AnnotationIndex readAnnotations(const Source& source);
 AnnotationIndex parseAnnotations(std::string_view text);
 void validateAnnotations(const Source& source, const AnnotationIndex& annotations, bool embedded = false);
-std::optional<std::string> fullResetPort(const Source& source, std::string_view module, const AnnotationIndex& annotations);
-void validateFullReset(const ModuleBody& body, std::string_view port);
+bool isFullResetAnnotation(std::string_view kind) noexcept;
+bool isExcludeFullResetAnnotation(std::string_view kind) noexcept;
+void planFullReset(const std::map<std::string, FullResetModuleEntry>& modules,
+                   const std::map<const Source*, AnnotationIndex>& annotations,
+                   const std::vector<std::string>& tops,
+                   const FirrtlOptions& options,
+                   const std::function<void(const std::string&)>& onPortAdded,
+                   std::vector<IngestDiagnostic>& diagnostics);
 std::span<const std::size_t> moduleAnnotations(const Source& source, std::string_view module,
                                                const AnnotationIndex& annotations);
 void applyAnnotations(const Source& source, const Module& module, const AnnotationIndex& annotations, core::Graph& graph);

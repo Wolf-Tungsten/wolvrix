@@ -1,6 +1,7 @@
 #include "internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <functional>
@@ -42,6 +43,11 @@ struct ModuleBytes {
 // Recognize only indentation and lexical boundaries. No body token, identifier,
 // literal, or syntax node is constructed during the circuit index pass.
 ModuleBytes moduleBytes(std::string_view text, Range start) {
+    static constexpr auto special = [] {
+        std::array<bool, 256> table{};
+        for (const unsigned char c : std::string_view("\n;\"'@([{<)]}>")) table[c] = true;
+        return table;
+    }();
     const uint64_t indentation = start.column - 1;
     uint64_t cursor = start.begin - indentation, line = start.line;
     uint64_t interfaceEnd = text.size();
@@ -67,19 +73,28 @@ ModuleBytes moduleBytes(std::string_view text, Range start) {
                 }
             }
         }
+        cursor = content;
         char quote = 0;
-        bool info = false, comment = false;
+        bool info = false;
         while (cursor < text.size()) {
+            if (!quote && !info) {
+                while (cursor < text.size() && !special[static_cast<unsigned char>(text[cursor])]) ++cursor;
+                if (cursor == text.size()) break;
+            }
             const auto c = text[cursor++];
             if (c == '\n') { ++line; break; }
-            if (comment) continue;
             if (quote || info) {
                 if (c == '\\' && cursor < text.size() && text[cursor] != '\n') { ++cursor; continue; }
                 if (quote && c == quote) quote = 0;
                 else if (info && c == ']') info = false;
                 continue;
             }
-            if (c == ';') { comment = true; continue; }
+            if (c == ';') {
+                const auto newline = text.find('\n', cursor);
+                cursor = newline == text.npos ? text.size() : newline + 1;
+                if (newline != text.npos) ++line;
+                break;
+            }
             if (c == '\"' || c == '\'') { quote = c; continue; }
             if (c == '@' && cursor < text.size() && text[cursor] == '[') { ++cursor; info = true; continue; }
             if (c == '(' || c == '[' || c == '{' || c == '<') ++groups;
@@ -698,8 +713,8 @@ void Parser::index(Source::Impl& output, const FirrtlOptions& options, bool byte
     const auto begin = peek().range.begin;
     integer64(number(), true); expect("."); integer64(number(), true); expect("."); const auto patch = number(); integer64(patch, true);
     output.version = source_.text().substr(begin, patch.range.end - begin);
-    if (output.version != "7.0.0" && output.version != "6.0.0" && output.version != "3.3.0") {
-        throw Error(start.range, "unsupported FIRRTL version '" + std::string(output.version) + "' (supported: 3.3.0, 6.0.0, 7.0.0)");
+    if (output.version != "7.0.0" && output.version != "6.0.0" && output.version != "4.0.0" && output.version != "3.3.0") {
+        throw Error(start.range, "unsupported FIRRTL version '" + std::string(output.version) + "' (supported: 3.3.0, 4.0.0, 6.0.0, 7.0.0)");
     }
     if (options.expectedVersion && *options.expectedVersion != output.version)
         throw Error(start.range, "FIRRTL version does not match expectedVersion='" + *options.expectedVersion + "'");
@@ -1117,9 +1132,34 @@ detail::SharedModuleResult detail::parseSharedModule(std::shared_ptr<const Sourc
     return result;
 }
 
+detail::SharedModuleResult detail::parseUncachedModule(std::shared_ptr<const Source> source, std::size_t module) {
+    SharedModuleResult result; result.source = std::move(source);
+    if (!result.source || module >= result.source->modules().size()) {
+        result.diagnostics.push_back({IngestSeverity::Error, "invalid FIRRTL module index", {}, "ingest-firrtl"}); return result;
+    }
+    const auto& declaration = result.source->modules()[module];
+    ModuleBody contents;
+    try {
+        detail::Parser parser(*result.source, contents.arena, result.diagnostics,
+            declaration.range.begin - declaration.indentation, declaration.range.end,
+            declaration.range.line, declaration.indentation);
+        auto syntax = parser.module(declaration);
+        contents.interface = std::move(syntax.interface);
+        contents.statements = std::move(syntax.statements);
+        applyWiring(*result.source, module, contents);
+        applyFullReset(*result.source, module, contents);
+        result.sharedBody = std::make_shared<const ModuleBody>(std::move(contents));
+    } catch (const detail::Error& error) {
+        if (result.diagnostics.size() < detail::kMaxErrors)
+            result.diagnostics.push_back(detail::diagnostic(*result.source, error, declaration.name));
+    }
+    return result;
+}
+
 void detail::ParsedModuleCache::parseLocked(const Source& source, std::size_t module) {
     if (parsed) return;
     diagnostics.clear();
+    fullResetApplied = false;
     const auto& declaration = source.modules()[module];
     ModuleBody contents;
     try {
@@ -1130,7 +1170,9 @@ void detail::ParsedModuleCache::parseLocked(const Source& source, std::size_t mo
         contents.interface = std::move(syntax.interface);
         contents.statements = std::move(syntax.statements);
         applyWiring(source, module, contents);
-        body = std::make_shared<const ModuleBody>(std::move(contents));
+        applyFullReset(source, module, contents);
+        fullResetApplied = (findFullReset(source, module) != nullptr);
+        body = std::make_shared<ModuleBody>(std::move(contents));
     } catch (const detail::Error& error) {
         if (diagnostics.size() < detail::kMaxErrors)
             diagnostics.push_back(detail::diagnostic(source, error, declaration.name));

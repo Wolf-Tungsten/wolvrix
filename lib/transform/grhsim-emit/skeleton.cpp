@@ -6893,12 +6893,26 @@ void visitModelCalls(std::string_view code, const auto& visit)
 
 // Archive extraction follows unresolved references. Keep dispatchers ahead of
 // their leaves and place each shared variant next to its first calling batch.
-std::size_t orderByteFunctions(Skeleton& model)
+std::size_t orderByteFunctions(Skeleton& model, std::size_t threads)
 {
     auto& functions = model.functions;
     std::unordered_map<std::string_view, std::size_t> names;
+    names.reserve(functions.size());
     for (std::size_t i = 0; i < functions.size(); ++i) names.emplace(functions[i].name, i);
+    // Retain call order and multiplicity for both traversal and caller counts.
+    std::vector<std::vector<std::size_t>> nodeCalls(functions.size());
+    simplify::parallelFor(functions.size(), threads, [&](std::size_t i) {
+        for (const auto& statement : functions[i].statements) {
+            if (statement.code.find("compute_node_") == std::string::npos) continue;
+            visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
+                if (!child.starts_with("compute_node_")) return;
+                const auto it = names.find(child);
+                if (it != names.end()) nodeCalls[i].push_back(it->second);
+            });
+        }
+    });
     std::vector<std::size_t> order;
+    order.reserve(functions.size());
     std::vector<bool> seen(functions.size());
     const auto add = [&](std::size_t i) {
         if (seen[i]) return false;
@@ -6909,6 +6923,11 @@ std::size_t orderByteFunctions(Skeleton& model)
     const auto tree = [&](auto& self, std::string_view name, std::string_view prefix) -> void {
         const auto it = names.find(name);
         if (it == names.end() || !add(it->second) || prefix.empty()) return;
+        if (prefix == "compute_node_") {
+            for (const auto child : nodeCalls[it->second])
+                self(self, functions[child].name, prefix);
+            return;
+        }
         for (const auto& statement : functions[it->second].statements) {
             if (prefix != "p_nba" && statement.code.find(prefix) == std::string::npos) continue;
             visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
@@ -6940,21 +6959,16 @@ std::size_t orderByteFunctions(Skeleton& model)
         }
     }
     tree(tree, "p_compute_event", "p_compute_event_");
-    for (const auto& function : functions) {
+    for (std::size_t i = 0; i < functions.size(); ++i) {
+        const auto& function = functions[i];
         if (!function.name.starts_with("p_compute_batch_")) continue;
         if (const auto entry = entries.find(function.name); entry != entries.end())
             order.push_back(entry->second);
         tree(tree, function.name, "compute_shared_");
         // Batches are ordered by home lane. Keep their outlined hot callees
         // on the same instruction stream, leaving cold frames for the suffix.
-        for (const auto& statement : function.statements) {
-            if (statement.code.find("compute_node_") == std::string::npos) continue;
-            visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
-                if (!child.starts_with("compute_node_")) return;
-                const auto it = names.find(child);
-                if (it != names.end() && !functions[it->second].cold) tree(tree, child, "compute_node_");
-            });
-        }
+        for (const auto child : nodeCalls[i])
+            if (!functions[child].cold) tree(tree, functions[child].name, "compute_node_");
     }
     std::unordered_map<std::string_view, std::size_t> lastHelper;
     for (auto i = order.size(); i-- > 0;) {
@@ -6980,14 +6994,8 @@ std::size_t orderByteFunctions(Skeleton& model)
     }
     const auto coldBegin = order.size();
     std::vector<std::size_t> callers(functions.size());
-    for (const auto& function : functions) {
-        for (const auto& statement : function.statements) {
-            if (statement.code.find("compute_node_") == std::string::npos) continue;
-            visitModelCalls(statement.code, [&](std::size_t, std::string_view child) {
-                if (child.starts_with("compute_node_") && names.contains(child)) ++callers[names.at(child)];
-            });
-        }
-    }
+    for (const auto& calls : nodeCalls)
+        for (const auto child : calls) ++callers[child];
     for (const bool shared : {true, false}) {
         for (std::size_t i = 0; i < functions.size(); ++i) {
             const auto& name = functions[i].name;

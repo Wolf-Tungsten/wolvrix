@@ -528,7 +528,7 @@ void addDagEdges(Dag& dag, const Graph& graph, const EventAnalysis& analysis,
         return operation ? owners[operation.index] : kNoCensusNode;
     };
 
-    std::unordered_map<OperationId, std::vector<CensusNode>, OperationIdHash> writersByState;
+    slang::flat_hash_map<OperationId, std::vector<CensusNode>, OperationIdHash> writersByState;
     for (CensusNode effect = 0; effect < aggregation.nodes.size(); ++effect) {
         bool writes = false;
         for (const auto operation : aggregation.nodes[effect].effects) {
@@ -1030,7 +1030,7 @@ class StructuralEventCost {
 public:
     StructuralEventCost(const Graph& graph, const Schedule& schedule, const EventNodeOwnership& ownership,
                         const Dag& dag, const EventAnalysis& analysis, const LocalValues& phaseValues,
-                        bool bundleRegisterWakes)
+                        bool bundleRegisterWakes, std::size_t threads)
         : schedule_(schedule), clusters_(dag.leaders.size())
     {
         const auto owner = [&](OperationId op) {
@@ -1041,13 +1041,13 @@ public:
             OperationId port;
             uint32_t wake;
         };
-        std::unordered_map<OperationId, Writer, OperationIdHash> writers;
-        std::vector<std::vector<OperationId>> guarded(clusters_.size());
+        slang::flat_hash_map<OperationId, Writer, OperationIdHash> writers;
+        std::vector<std::vector<OperationId>> members(clusters_.size());
         for (const auto op : schedule.units) {
             const auto kind = graph.opKind(op);
-            if (!isWrite(kind) && !isCall(kind))
-                continue;
             const auto node = owner(op);
+            if (node != kNoCensusNode) members[node].push_back(op);
+            if (!isWrite(kind) && !isCall(kind)) continue;
             if (node != kNoCensusNode) {
                 clusters_[node].hasEffects = true;
                 clusters_[node].hasWrites |= isWrite(kind);
@@ -1076,18 +1076,15 @@ public:
                 writer.wake = bundles.try_emplace(key, writer.wake).first->second;
             }
         }
-        for (const auto op : schedule.units) {
-            const auto node = owner(op);
-            if (node == kNoCensusNode)
-                continue;
+        // Each cluster owns disjoint operations. Preserve schedule order
+        // within the cluster and finish before the first contraction.
+        const auto inspect = [&](CensusNode node, OperationId op) {
             const auto kind = graph.opKind(op);
             auto& cluster = clusters_[node];
             if (kind == simplify::fixedPoint || isCall(kind) || operationEffect(graph, op) == OpEffect::External ||
                 ownership.decodeFamilyByNode[node] != kNoCensusNode)
                 cluster.guards.eligible = false;
-            if (cluster.hasEffects)
-                guarded[node].push_back(op);
-            else
+            if (!cluster.hasEffects)
                 cluster.size += guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
             for (const auto value : activityOperands(graph, op)) {
                 const auto def = graph.valueDef(value);
@@ -1111,7 +1108,7 @@ public:
             } else if (isInputSample(graph, op)) {
                 cluster.add(Source::Sample, 0);
             }
-        }
+        };
         LocalValues decoderValues;
         for (const auto& family : schedule.decodeFamilies) {
             decoderValues.insert(family.input);
@@ -1122,11 +1119,12 @@ public:
             if (const auto node = owner(graph.valueDef(value)); node != kNoCensusNode)
                 clusters_[node].guards.eligible = false;
         std::vector<uint32_t> position(ownership.ownerByOp.size());
-        for (CensusNode node = 0; node < clusters_.size(); ++node) {
+        simplify::parallelFor(clusters_.size(), threads, [&](CensusNode node) {
             auto& cluster = clusters_[node];
+            for (const auto op : members[node]) inspect(node, op);
             if (cluster.hasEffects) {
                 Node box;
-                box.members = std::move(guarded[node]);
+                box.members = std::move(members[node]);
                 if (cluster.hasWrites)
                     orderEventMembers(graph, analysis, box, ownership.ownerByOp, dag, node, position, true);
                 else
@@ -1136,7 +1134,7 @@ public:
             }
             std::ranges::sort(cluster.sources);
             cluster.sources.erase(std::ranges::unique(cluster.sources).begin(), cluster.sources.end());
-        }
+        });
     }
 
     using WakeKey = std::pair<EventId, std::vector<uint64_t>>;
@@ -1768,11 +1766,11 @@ public:
 
     void run(std::span<const CensusNode> order, EventContractionMetrics& metrics, const Graph& graph,
              const Schedule& schedule, const EventAnalysis& analysis, const EventNodeOwnership& ownership,
-             std::span<const OperationId> nba, const guide::Model* jointModel = nullptr)
+             std::span<const OperationId> nba, std::size_t threads, const guide::Model* jointModel = nullptr)
     {
         if (exactCycles_ && schedule.exactWakeSources) {
             const auto phaseValues = phasePublications(graph, schedule, nba);
-            cost_.emplace(graph, schedule, ownership, dag_, analysis, phaseValues, plan_.bundleRegisterWakes);
+            cost_.emplace(graph, schedule, ownership, dag_, analysis, phaseValues, plan_.bundleRegisterWakes, threads);
             cost_->trackReaders(graph, analysis, ownership, phaseValues);
         }
         metrics.semanticNodes = order.size();
@@ -2373,6 +2371,7 @@ private:
 
     void mergeLinks(CensusNode from, CensusNode into)
     {
+        dirty_[from] = dirty_[into] = 1;
         auto& retired = links_[from];
         auto& kept = links_[into];
         for (const auto& [reader, kinds] : retired.outgoing) {
@@ -2383,6 +2382,7 @@ private:
             }
         }
         for (const auto& [producer, kinds] : retired.incoming) {
+            dirty_[producer] = 1;
             links_[producer].outgoing.erase(from);
             if (producer != into) {
                 links_[producer].outgoing[into] |= kinds;
@@ -2395,6 +2395,7 @@ private:
     void rebuildDag()
     {
         for (CensusNode from = 0; from < links_.size(); ++from) {
+            if (!std::exchange(dirty_[from], 0)) continue;
             auto& arcs = dag_.outgoing[from];
             arcs.clear();
             arcs.reserve(links_[from].outgoing.size());
@@ -2417,6 +2418,7 @@ private:
     Dag& dag_;
     NodeEvents& sets_;
     std::vector<ClusterLinks> links_;
+    std::vector<uint8_t> dirty_ = std::vector<uint8_t>(links_.size());
     std::vector<EventId> events_;
     std::vector<EventId> fixed_;
     std::vector<EventId> external_;
@@ -4061,7 +4063,7 @@ struct EventPlanning {
         auto external = collectExternalDemands(graph, schedule, analysis, ownership, lattice, nba);
         EventContraction contraction(policy, dag, lattice, aggregation, std::move(external), order,
                                      model.sampleCount() == 0);
-        contraction.run(order, metrics, graph, schedule, analysis, ownership, nba, jointModel);
+        contraction.run(order, metrics, graph, schedule, analysis, ownership, nba, threads, jointModel);
         metrics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         metrics.peakRssKiB = processPeakRssKiB();
         return {contraction.takeEvents(), std::move(lattice), contraction.takeRoots()};
@@ -4088,7 +4090,7 @@ struct EventPlanning {
             pricing.phaseValues = phasePublications(graph, schedule, nba);
             if (schedule.exactWakeSources && !model.sampleCount()) {
                 pricing.structural.emplace(graph, schedule, ownership, dag, analysis, pricing.phaseValues,
-                                           bundleRegisterWakes);
+                                           bundleRegisterWakes, threads);
                 pricing.savings = singleReaderValues(graph, schedule, analysis, ownership, dag, nba);
             }
         }

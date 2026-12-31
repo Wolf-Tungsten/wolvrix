@@ -716,6 +716,11 @@ private:
     struct SrcLocHash {
         std::size_t operator()(const SrcLocRecord& loc) const noexcept;
     };
+    void reserveSrcLocRecords(std::size_t count);
+    RecordId internSrcLocRecord(const SrcLocRecord& record);
+    RecordId* findSrcLocSlot(const SrcLocRecord& record);
+    // Large imports use a bounded probe into IDs, with srcLocIds_ as overflow.
+    std::vector<RecordId> srcLocSlots_;
     slang::flat_hash_map<SrcLocRecord, RecordId, SrcLocHash> srcLocIds_;
     std::shared_ptr<detail::StringPool> stringPool_;
     std::vector<StringId> attrKeys_;
@@ -1104,8 +1109,33 @@ private:
         uint32_t index = 0;
     };
 
-    std::size_t valueIndex(ValueId value) const;
-    std::size_t opIndex(OperationId op) const;
+    // Keep graph identity, bounds and liveness checks in the inline read path.
+    std::size_t valueIndex(ValueId value) const {
+        const auto row = std::size_t(value.index) - 1;
+        if (row < values_.size() && graphId_.valid() && value.graph == graphId_) [[likely]]
+            return row;
+        invalidIndex(value);
+    }
+    std::size_t opIndex(OperationId op) const {
+        const auto row = std::size_t(op.index) - 1;
+        if (row < operations_.size() && graphId_.valid() && op.graph == graphId_) [[likely]]
+            return row;
+        invalidIndex(op);
+    }
+    std::size_t liveValueRow(ValueId value) const {
+        const auto row = valueIndex(value);
+        if (!values_.alive_[row]) [[unlikely]] erasedValue();
+        return row;
+    }
+    std::size_t liveOpRow(OperationId op) const {
+        const auto row = opIndex(op);
+        if (!operations_.alive_[row]) [[unlikely]] erasedOperation();
+        return row;
+    }
+    [[noreturn]] void invalidIndex(ValueId value) const;
+    [[noreturn]] void invalidIndex(OperationId op) const;
+    [[noreturn]] static void erasedValue();
+    [[noreturn]] static void erasedOperation();
     void reserveSemanticIds(std::size_t additional);
     Range storeSemanticIds(std::span<const SemanticId> ids);
     Range storeMutableOpSemanticIds(std::size_t row, std::span<const SemanticId> ids);
@@ -1141,7 +1171,11 @@ private:
     std::vector<Port> inputPorts_;
     std::vector<Port> outputPorts_;
     std::vector<InoutPort> inoutPorts_;
-    slang::flat_hash_map<uint32_t, SymbolBinding, std::hash<uint32_t>> symbolIndex_;
+    // Graph-owned symbols have consecutive IDs. Standalone builders can
+    // supply arbitrary IDs and must not allocate up to the largest one.
+    std::vector<SymbolBinding> symbolIndex_;
+    slang::flat_hash_map<uint32_t, SymbolBinding, std::hash<uint32_t>> sparseSymbols_;
+    const SymbolBinding* symbolBinding(SymbolId symbol) const noexcept;
 };
 
 class Value {
@@ -1236,7 +1270,7 @@ public:
         std::weak_ptr<GraphStore> source_, target_;
         uint64_t sourceEpoch_ = 0, targetEpoch_ = 0;
         std::vector<GraphPayload::RecordId> records_;
-        std::shared_ptr<const std::vector<GraphPayload::StringId>> blockStrings_;
+        std::shared_ptr<std::vector<GraphPayload::StringId>> blockStrings_;
         slang::flat_hash_map<GraphPayload::StringId, GraphPayload::StringId,
                              std::hash<GraphPayload::StringId>> strings_;
     };
@@ -1323,6 +1357,7 @@ public:
     const std::string& symbol() const noexcept { return symbol_; }
     const GraphId& id() const noexcept { return graphId_; }
     Design& owner() const noexcept { return *owner_; }
+    uint64_t mutationEpoch() const noexcept { return mutationEpoch_; }
 
     std::span<const AttrKV> metadata() const;
     std::array<std::span<const AttrKV>, 2> metadataSegments() const noexcept;
@@ -1337,6 +1372,8 @@ public:
     void reserveDeclaredSymbolCapacity(std::size_t count);
     void reserveValueCapacity(std::size_t count);
     void reserveOperationCapacity(std::size_t count);
+    std::size_t srcLocCount() const noexcept { return store_->srcLocs_.size() - 1; }
+    void reserveSrcLocCapacity(std::size_t count);
     void reserveOpOperandCapacity(OperationId op, std::size_t count);
     void reserveOpResultCapacity(OperationId op, std::size_t count);
     void reserveOpAttrCapacity(OperationId op, std::size_t count);
@@ -1444,7 +1481,7 @@ public:
     // not change the legacy SemanticTree or GrhVerify validation contract.
     std::vector<std::string> validateSemanticBindings() const;
     // Read-only, linear validation of operand/use-list links. Empty means valid.
-    std::string validateUseLists() const;
+    std::string validateUseLists(std::size_t threads = 1) const;
     // Source endpoints, distinct from implementation owner SemanticIds.
     std::span<const SemanticBinding> semanticBindings() const noexcept { return semanticBindings_; }
     void addSemanticBinding(SemanticBinding binding);
@@ -1522,28 +1559,65 @@ public:
     OperationId referencedOperation(OperationId user, std::string_view key) const;
     SymbolId valueSymbol(ValueId value) const noexcept;
     SymbolId operationSymbol(OperationId op) const noexcept;
-    int32_t valueWidth(ValueId value) const;
-    bool valueSigned(ValueId value) const;
-    ValueType valueType(ValueId value) const;
-    LogicDomain valueDomain(ValueId value) const;
+    int32_t valueWidth(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.width_[data.liveValueRow(value)];
+    }
+    bool valueSigned(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.isSigned_[data.liveValueRow(value)];
+    }
+    ValueType valueType(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.type_[data.liveValueRow(value)];
+    }
+    LogicDomain valueDomain(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.domain_[data.liveValueRow(value)];
+    }
     LogicalType valueLogicalType(ValueId value) const;
     // Explicit semantic type changes; callers must update producers and users.
     void setValueLogicalType(ValueId value, const LogicalType& type);
     // Array structural view of a value; empty span = scalar. See
     // valueShape for the layout contract.
-    std::span<const int64_t> valueShape(ValueId value) const;
-    bool valueIsInput(ValueId value) const;
-    bool valueIsOutput(ValueId value) const;
-    bool valueIsInout(ValueId value) const;
-    OperationId valueDef(ValueId value) const;
+    std::span<const int64_t> valueShape(ValueId value) const {
+        const GraphStore& data = *store_;
+        const auto shape = data.values_.shape_[data.liveValueRow(value)];
+        return shape ? data.topology_->shapes.shape(shape) : std::span<const int64_t>{};
+    }
+    bool valueIsInput(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.isInput_[data.liveValueRow(value)];
+    }
+    bool valueIsOutput(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.isOutput_[data.liveValueRow(value)];
+    }
+    bool valueIsInout(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.isInout_[data.liveValueRow(value)];
+    }
+    OperationId valueDef(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.values_.definingOp_[data.liveValueRow(value)];
+    }
     std::optional<SrcLoc> valueSrcLoc(ValueId value) const;
     std::span<const SemanticId> valueSemanticIds(ValueId value) const;
     void setValueSemanticIds(ValueId value, std::span<const SemanticId> ids);
     void addValueSemanticIds(ValueId value, std::span<const SemanticId> ids);
     void mergeValueSemanticIds(ValueId target, ValueId source);
-    OperationKind opKind(OperationId op) const;
-    std::span<const ValueId> opOperands(OperationId op) const;
-    std::span<const ValueId> opResults(OperationId op) const;
+    OperationKind opKind(OperationId op) const {
+        const GraphStore& data = *store_;
+        return data.operations_.kind_[data.liveOpRow(op)];
+    }
+    std::span<const ValueId> opOperands(OperationId op) const {
+        const GraphStore& data = *store_;
+        return data.operations_.operands_[data.liveOpRow(op)];
+    }
+    std::span<const ValueId> opResults(OperationId op) const {
+        const GraphStore& data = *store_;
+        return data.operations_.results_[data.liveOpRow(op)];
+    }
     std::span<const SemanticId> opSemanticIds(OperationId op) const;
     void setOpSemanticIds(OperationId op, std::span<const SemanticId> ids);
     // Update only named owners; additions win over removals. By default owners
@@ -1559,7 +1633,10 @@ public:
     Value getValue(ValueId id) const;
     // Borrowed current use-list; invalidated by graph mutation or freeze.
     // Enumeration order is unspecified. Copy it before mutating uses.
-    std::span<const ValueUser> valueUsers(ValueId value) const;
+    std::span<const ValueUser> valueUsers(ValueId value) const {
+        const GraphStore& data = *store_;
+        return data.valueUsers_[data.liveValueRow(value)];
+    }
     Operation getOperation(OperationId id) const;
 
     void bindInputPort(std::string_view name, ValueId value);
@@ -1624,17 +1701,22 @@ public:
     void copyOpSrcLoc(OperationId op, const Graph& source, OperationId sourceOp);
     void copyOpSrcLoc(OperationId op, const Graph& source, OperationId sourceOp,
                       SrcLocImportContext& context);
+    // Blocks commit synchronously, so a single scratch area can serve all definitions.
+    struct BlockScratch {
+        std::vector<std::size_t> rows;
+        std::vector<GraphPayload::RecordId> locations, shapes, shapeMap;
+    };
     // Internal block import used by hierarchy flattening. Symbols are reserved
     // in legacy traversal order before column writes; ports are omitted from
     // sourceValues and supplied through the caller's relocation table.
     void appendValueBlock(const Graph& source, std::span<const ValueId> sourceValues,
                           std::span<const SymbolId> symbols, std::span<ValueId> output,
                           SrcLocImportContext& context, std::size_t threads = 1,
-                          bool retainSourceColumns = false);
+                          bool retainSourceColumns = false, BlockScratch* scratch = nullptr);
     void appendOperationBlock(const Graph& source, std::span<const OperationId> sourceOps,
                               std::span<const SymbolId> symbols, std::span<OperationId> output,
                               SrcLocImportContext& context, std::size_t threads = 1,
-                              bool retainSourceColumns = false);
+                              bool retainSourceColumns = false, BlockScratch* scratch = nullptr);
     std::size_t remapValueBlockSemantics(const Graph& source,
                                          std::span<const ValueId> sourceValues,
                                          std::span<const ValueId> targetValues,
@@ -1693,6 +1775,9 @@ private:
     bool eraseOpUncheckedImpl(OperationId op, std::vector<OperationId>* pending);
 
     GraphStore& mutableStore(bool affectsLocalCycles = true);
+    void prepareSrcLocImport(const Graph& source, SrcLocImportContext& context);
+    GraphPayload::RecordId importPreparedSrcLoc(const Graph& source, GraphPayload::RecordId id,
+                                               SrcLocImportContext& context);
     GraphPayload::RecordId importSrcLoc(const Graph& source, GraphPayload::RecordId id,
                                        SrcLocImportContext& context);
     void copyValueSrcLoc(ValueId value, const Graph& source, ValueId sourceValue,

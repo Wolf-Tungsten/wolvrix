@@ -10,7 +10,7 @@
 
 #include <map>
 #include <set>
-#include <unordered_map>
+#include <numeric>
 #include <unordered_set>
 
 namespace wolvrix::lib::transform::simplify {
@@ -20,7 +20,32 @@ namespace grh = dialect::grh;
 namespace sim = dialect::grhsim;
 
 using ValueSet = std::unordered_set<ValueId, ValueIdHash>;
-using OpIndex = std::unordered_map<OperationId, std::size_t, OperationIdHash>;
+
+// Index live rows directly, but compare the complete ID (including owner and
+// generation) before accepting a reference. Deleted rows leave holes.
+template<class Id>
+class LiveRows {
+public:
+    explicit LiveRows(std::span<const Id> ids) : ids_(ids) {
+        std::size_t slots = 0;
+        for (const auto id : ids) slots = std::max(slots, std::size_t{id.index} + 1);
+        rows_.resize(slots, ids.size());
+        for (std::size_t i = 0; i < ids.size(); ++i) rows_[ids[i].index] = i;
+    }
+
+    bool contains(Id id) const {
+        return id.index < rows_.size() && rows_[id.index] < ids_.size() && ids_[rows_[id.index]] == id;
+    }
+
+    std::size_t at(Id id) const {
+        if (!contains(id)) throw std::out_of_range("references an absent producer");
+        return rows_[id.index];
+    }
+
+private:
+    std::span<const Id> ids_;
+    std::vector<std::size_t> rows_;
+};
 
 bool preImportOperation(OperationKind kind)
 {
@@ -70,17 +95,20 @@ std::string verifyFire(const Graph& graph, OperationId operation)
     return {};
 }
 
-void verifyRows(const Graph& graph, std::string_view key,
-                const std::unordered_set<std::string>& names, std::vector<std::string>& issues)
+void verifyRows(const Graph& graph, std::string_view key, std::vector<std::string>& issues)
 {
-    const auto metadata = graph.metadata(key);
+    const auto* metadata = graph.findMetadata(key);
     if (!metadata)
         return;
-    const auto* rows = std::get_if<std::vector<std::string>>(&*metadata);
+    const auto* rows = std::get_if<std::vector<std::string>>(metadata);
     if (!rows || rows->size() % 2 != 0) {
         issues.push_back("Invalid annotation rows in " + std::string(key));
         return;
     }
+    if (rows->empty()) return;
+    std::unordered_set<std::string> names;
+    names.reserve(graph.values().size());
+    for (const auto value : graph.values()) names.insert(graph.valueDisplayName(value));
     std::set<std::pair<std::string_view, std::string_view>> seen;
     for (std::size_t i = 0; i < rows->size(); i += 2) {
         const auto& value = (*rows)[i];
@@ -115,7 +143,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
 
     const auto operations = graph.operations();
     const auto values = graph.values();
-    const ValueSet valueSet(values.begin(), values.end());
+    const LiveRows<ValueId> valueSet(values);
     ValueSet inputs;
     for (const auto& port : graph.inputPorts()) {
         inputs.insert(port.value);
@@ -143,15 +171,11 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
                 if (const auto value = graph.findValue(name))
                     inputs.insert(value);
     }
-    OpIndex index;
-    for (std::size_t i = 0; i < operations.size(); ++i)
-        index.emplace(operations[i], i);
+    const LiveRows<OperationId> index(operations);
 
     std::vector<std::string> valueIssues(values.size());
-    std::vector<std::string> valueNames(values.size());
     parallelFor(values.size(), threads, [&](std::size_t i) {
         const auto value = values[i];
-        valueNames[i] = graph.valueDisplayName(value);
         try {
             graph.valueLogicalType(value).validate();
             if (!graph.valueSemanticIds(value).empty())
@@ -163,14 +187,19 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
                 (!graph.valueUsers(value).empty() || graph.valueIsOutput(value)))
                 throw std::runtime_error("has no producer or external source");
         } catch (const std::exception& error) {
-            valueIssues[i] = valueNames[i] + ": " + error.what();
+            valueIssues[i] = graph.valueDisplayName(value) + ": " + error.what();
         }
     });
-    const std::unordered_set<std::string> names(valueNames.begin(), valueNames.end());
-    verifyRows(graph, valueSourcesMetadata, names, issues);
+    verifyRows(graph, valueSourcesMetadata, issues);
 
     std::vector<std::string> operationIssues(operations.size());
-    std::vector<std::vector<std::size_t>> predecessors(operations.size());
+    // Each row needs at most one incoming edge per operand. Keep parallel
+    // writes disjoint and preserve the checked prefix even on malformed rows.
+    std::vector<std::size_t> starts(operations.size() + 1);
+    for (std::size_t i = 0; i < operations.size(); ++i)
+        starts[i + 1] = starts[i] + graph.opOperands(operations[i]).size();
+    std::vector<std::size_t> predecessors(starts.back());
+    std::vector<std::size_t> indegree(operations.size());
     parallelFor(operations.size(), threads, [&](std::size_t i) {
         const auto operation = operations[i];
         try {
@@ -183,7 +212,7 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
                 if (!valueSet.contains(operand))
                     throw std::runtime_error("operand is absent from the graph");
                 if (const auto producer = graph.valueDef(operand))
-                    predecessors[i].push_back(std::as_const(index).at(producer));
+                    predecessors[starts[i] + indegree[i]++] = index.at(producer);
             }
             for (const auto result : graph.opResults(operation)) {
                 if (!valueSet.contains(result) || graph.valueDef(result) != operation)
@@ -251,20 +280,29 @@ std::vector<std::string> verifyGraph(const Graph& graph, std::size_t threads)
         }
     }
 
-    std::vector<std::vector<std::size_t>> successors(operations.size());
+    std::vector<std::size_t> offsets(operations.size() + 1);
     std::vector<std::size_t> ready;
-    std::vector<std::size_t> indegree(operations.size());
-    for (std::size_t i = 0; i < predecessors.size(); ++i) {
-        indegree[i] = predecessors[i].size();
+    ready.reserve(operations.size());
+    for (std::size_t i = 0; i < operations.size(); ++i) {
         if (indegree[i] == 0)
             ready.push_back(i);
-        for (const auto dependency : predecessors[i])
-            successors[dependency].push_back(i);
+        for (std::size_t j = 0; j < indegree[i]; ++j)
+            ++offsets[predecessors[starts[i] + j] + 1];
     }
-    for (std::size_t cursor = 0; cursor < ready.size(); ++cursor)
-        for (const auto successor : successors[ready[cursor]])
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    std::vector<std::size_t> successors(offsets.back());
+    auto next = offsets;
+    for (std::size_t i = 0; i < operations.size(); ++i)
+        for (std::size_t j = 0; j < indegree[i]; ++j)
+            successors[next[predecessors[starts[i] + j]]++] = i;
+    for (std::size_t cursor = 0; cursor < ready.size(); ++cursor) {
+        const auto row = ready[cursor];
+        for (std::size_t j = offsets[row]; j < offsets[row + 1]; ++j) {
+            const auto successor = successors[j];
             if (--indegree[successor] == 0)
                 ready.push_back(successor);
+        }
+    }
     if (const auto cycle = std::ranges::find_if(indegree, [](auto degree) { return degree != 0; }); cycle != indegree.end()) {
         const auto operation = operations[static_cast<std::size_t>(cycle - indegree.begin())];
         issues.push_back(graph.operationDisplayName(operation) + ": outer graph contains a data dependency cycle");

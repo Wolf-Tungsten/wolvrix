@@ -126,7 +126,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
   | 寄存器写、系统任务或 DPI 调用有非空 `eventEdge`。项数小于操作数总数，尾部逐项对应无形状一位 Logic 触发值，符号性、域均不限，边沿为 `posedge`、`negedge` 或 `both` | 以 `(ValueId.index, ValueId.generation, edge)` 排序去重。每对在图内共享无符号二态一位 `edgeDetect(signal)`，单项直接作为 `fire`，多项按排序左折 `bitOr(累积脉冲,当前脉冲)`，以这两个脉冲的有序 `index` 为键复用已有前缀。每轮采样，`sampleScope="event-round"`、`historyUpdate="unconditional"`，对应 F54 §§2.1–2.3 |
   | `registerWritePort`、`registerWriteMaskPort`、`registerWriteArrayPort`、`registerWriteArrayMaskPort`、`registerFillPort` 须有事件、无结果。非空 `regSymbol` 解析到寄存器声明，`writerOrder` 非负且每状态唯一，`enable` 为一位无形状 Logic | 尾部事件值换成首位 `fire`，随后为 `enable, indices…, data[, mask]`，保留符号及写序。整写、填充写原事件尾部前恰为使能和数据，整值掩码写另有掩码。数据与声明同种类同域，掩码为同域 Logic。整写的数据及掩码取总位宽。索引写的数据及掩码取总宽逐轴除以所索引的轴长，索引为 1 至秩个 Logic 值并按 S-03 平面化。填充写要求数组，GRH 输入数据为叶宽，GRHSIM 校验另接受总宽 |
   | `latchWritePort` 的 `eventEdge` 缺省或为空，无结果。非空 `latchSymbol` 解析到无形状锁存器声明，`writerOrder` 非负且每状态唯一 | 保留三个操作数 `enable,data,mask` 及符号、写序，以一位无形状 Logic `enable` 为电平条件。数据与声明同种类、同宽、同域，掩码为同宽同域 Logic |
-  | `systemTask`、`dpicCall` 的首操作数是无形状 Logic 调用条件。提供的 `procKind` 须为非空字符串，`hasTiming` 须为布尔值。任务 `name` 非空、无结果，`grhsim.literalFormat` 只用于 `name="write"` 且 `firrtl.effectKind="printf"`。DPI 使用 S-03 的签名 | 去事件尾部，操作数改为 `fire, condition, arguments…`，保留 DPI 结果 ID。条件宽于一位时逐调用生成无符号、同域的 `reduceOr(condition)`，一位直接用。无事件（属性缺省或为空）时共享零操作数、二态一位的 `1'h1` 门。`eventDriven` 表示有无事件，缺省 `procKind` 分别为 `always`／`always_comb`，缺省 `hasTiming=eventDriven` |
+  | `systemTask`、`dpicCall` 的首操作数是无形状 Logic 调用条件。提供的 `procKind` 须为非空字符串，`hasTiming` 须为布尔值。任务 `name` 非空、无结果，`grhsim.literalFormat` 只用于 `name="write"` 且 `firrtl.effectKind="printf"`，提供的 `hierScope` 须为非空字符串。DPI 使用 S-03 的签名 | 去事件尾部，操作数改为 `fire, condition, arguments…`，保留 DPI 结果 ID。条件宽于一位时逐调用生成无符号、同域的 `reduceOr(condition)`，一位直接用。无事件（属性缺省或为空）时共享零操作数、二态一位的 `1'h1` 门。`eventDriven` 表示有无事件，缺省 `procKind` 分别为 `always`／`always_comb`，缺省 `hasTiming=eventDriven` |
 
   检测器的 `prevInit` 在换方言前求值，按触发值符号性编码成带宽度的一位十六进制字面量。
 
@@ -164,7 +164,7 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 ### S-04 显式标记系统函数的副作用
 
 - **做什么**　将 `grh.systemFunction` 转成 `grhsim.systemFunction`，保留操作数和结果，用固定分类记录副作用和采样身份。
-- **何时适用**　非空名称、恰一结果、无事件。已有 `hasSideEffects` 须为布尔值，已有 `sampleId`、`sampleScope` 须为字符串，非纯函数还须非空。与写口、任务一样，换方言时移除原触发注记。
+- **何时适用**　非空名称、恰一结果、无事件。已有 `hasSideEffects` 须为布尔值，已有 `sampleId`、`sampleScope` 须为字符串，非纯函数还须非空；提供的 `hierScope` 须为非空字符串。与写口、任务一样，换方言时移除原触发注记。
 - **变体**
 
   | 适用条件 | 结果 |
@@ -310,6 +310,8 @@ Staged 驱动在读入源码或清单后以 `-sym-protect=stateful` 展平，保
 纯操作 `grhsim.packedLogic` 的所有输入都为常量时，允许折叠共享输入，不要求有可删除的生产者。
 例如多个打包操作共用一位零掩码，`Pack(1, 0)` 可以直接折叠为 `2'b11`。
 折叠和生成代码使用相同的 `grhsim_packed::apply` 实现。
+
+发布版私有二态 FIRRTL 模型仅在首次折叠时传入 `-gen-ingest-incremental-local`，补偿模块内提前共享的字面量。此时可用不受保护且不含 X/Z 的直接 `constant` 满足下面的单次使用条件，其他输入仍须可求值。例如 `a:u8 = 8'h03` 有两个用户，首轮的 `bitNot(a)` 仍可变成 `8'hfc`。全图共享之后，若相同表达式刚被暴露且没有可回收的输入，常规折叠保留该表达式。扁平重构后和分区前也沿用常规条件。
 
 - **做什么**　按拓扑层求值，原地改成 `constant`，保留结果 ID、逻辑类型、`grhsim.simplify.source` 和 FIRRTL 来源。按结果宽度和符号性写 `constValue`，二态先将 X/Z 投影为零，已知值用十六进制，含未知位用二进制。死代码消除随后回收多余的输入常量。
 - **何时适用**　初次删死代码后的无环外图。候选为符号未声明、至少一个操作数的单结果 Pure 运算，排除 `fixedPoint`、`sliceStatic/Dynamic` 和 `caseEq/Ne`、`wildcardEq/Ne`。所有输入及结果均为无形状 Logic，宽度至多 4096 位。通常每个输入须是可解析的直接常量或前序折叠结果。至少一个输入恰有一次使用，值不受 S-13 所列保护，且定义运算的符号未声明。受保护的结果可以原地折叠。

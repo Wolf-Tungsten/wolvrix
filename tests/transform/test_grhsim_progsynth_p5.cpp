@@ -2761,6 +2761,11 @@ if ((grh_storage_0[1] != 0) | (grh_storage_0[2] != 0)) {
     const auto p10aOpt = progsynth::trySpecializeSharedMaskedLoop(nonRearmHelper, "", "", true, uncert);
     PS_CHECK(p10aOpt.has_value());
     PS_CHECK(p10aOpt->preamble.find("if (!((grh_storage_0[1] != 0) | (grh_storage_0[2] != 0))) return;") != std::string::npos);
+    // The raw string above starts with a newline. Strip the entire hoisted
+    // guard, keeping both assignments and no dangling opening brace.
+    PS_CHECK(p10aOpt->rowBody.find("if (") == std::string::npos);
+    PS_CHECK(p10aOpt->rowBody.find("+ 1ULL;") != std::string::npos);
+    PS_CHECK(p10aOpt->rowBody.find("= 0ULL;") != std::string::npos);
 
     // P10E-1b: Dynamic-inc histogram (`1346` class) with certified rearm -> MUST emit `!grh_ps_hrst && !grh_ps_hclr` + `grh_ps_hinc == 0ULL` fast path!
     const std::string hist1346 = R"(

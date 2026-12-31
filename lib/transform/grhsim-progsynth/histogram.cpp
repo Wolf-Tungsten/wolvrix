@@ -1292,6 +1292,9 @@ std::optional<MaskedLoopSpecialization> trySpecializeSharedMaskedLoop(
     const bool outerInvariant = allowUnswitch && isLoopInvariantSharedExpr(outerCond, helperCode);
 
     auto stripOuterIf = [&](std::string_view body) -> std::string {
+        // Match hasSingleTopLevelOuterIf, which ignores blank lines.
+        // The first physical line can be empty after removing declarations.
+        body = trim(body);
         const auto firstNl = body.find('\n');
         const auto lastBrace = body.rfind('}');
         if (firstNl == std::string_view::npos || lastBrace == std::string_view::npos || lastBrace <= firstNl)

@@ -2515,6 +2515,16 @@ template<class Destination, class Source>
                          detail::unwrapSpan(source), sourceWidth, sourceOffset, count);
 }
 
+// SV permits assigning a packed array to a scalar of the same total width.
+// Pack logical bits only: each host array element can carry padding.
+template<class Destination, std::size_t Width, std::size_t ElementWidth, class Source>
+Destination packState(const Source& source)
+{
+    Destination result{};
+    copyBits(result, Width, 0, source, ElementWidth, 0, Width);
+    return result;
+}
+
 template<class T, std::size_t Size>
 bool any(const std::array<T, Size>& cells)
 {

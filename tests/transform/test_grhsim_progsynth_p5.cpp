@@ -3913,6 +3913,45 @@ void testW16QualifiedBitAnd() {
         PS_CHECK((publish ? stats.w16GuardedMode1A : stats.w16GuardedMode1B) == 1);
         PS_CHECK(stats.w16GuardedOutputs == 12);
     }
+
+    // Regression: Mode 1B must NOT hoist an assignment to a mid-function empty-declared local
+    // (`std::uint32_t grh_l_mid{};` emitted AFTER an earlier root on the same gate) above its decl!
+    {
+        std::vector<emit::ModelStatement> stmts;
+        stmts.emplace_back("std::uint32_t grh_l_gate{};");
+        stmts.emplace_back("grh_l_gate = grh_storage_0[0];");
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("std::uint32_t grh_l_load_" + id + "{};");
+            stmts.emplace_back("std::uint32_t grh_l_" + id + "{};");
+            stmts.emplace_back("grh_l_load_" + id + " = grh_storage_1[" + std::to_string(i * 64) + "];");
+        }
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("grh_l_" + id + " = " + gate + "static_cast<std::uint32_t>(grh_l_load_" + id + ");");
+        }
+        // Mid-function empty decl placed AFTER the earlier roots on the same `grh_l_gate`!
+        stmts.emplace_back("std::uint32_t grh_l_mid{};");
+        stmts.emplace_back("std::uint32_t grh_l_mid_out{};");
+        stmts.emplace_back("grh_l_mid = grh_storage_1[1024];");
+        stmts.emplace_back("grh_l_mid_out = " + gate + "static_cast<std::uint32_t>(grh_l_mid);");
+
+        progsynth::ArrayLoopOptStats stats;
+        std::size_t uid = 0;
+        PS_CHECK(runW16GuardedConePasses(stmts, stats, uid));
+        // Find declaration and first assignment index of `grh_l_mid`; decl MUST strictly precede assignment!
+        std::size_t declPos = stmts.size();
+        std::size_t assignPos = stmts.size();
+        for (std::size_t i = 0; i < stmts.size(); ++i) {
+            if (declPos == stmts.size() && stmts[i].code.find("std::uint32_t grh_l_mid{};") != std::string::npos) {
+                declPos = i;
+            }
+            if (assignPos == stmts.size() && stmts[i].code.find("grh_l_mid = ") != std::string::npos) {
+                assignPos = i;
+            }
+        }
+        PS_CHECK(declPos < assignPos && assignPos < stmts.size());
+    }
 }
 
 void testAstraAdversarialSoundnessRegressions() {

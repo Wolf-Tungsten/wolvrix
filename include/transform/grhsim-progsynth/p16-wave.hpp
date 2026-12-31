@@ -1779,9 +1779,9 @@ inline bool runMultiOutputGuardedConePass(std::vector<emit::ModelStatement>& stm
     const auto depths = computeBraceDepths(stmts);
     const std::size_t N = stmts.size();
 
-    // 1. Analyze every depth-0 statement, collect top-level empty decls & strict SSA def map!
+    // 1. Analyze every depth-0 statement, collect empty decl positions & strict SSA def map!
     std::vector<StmtFootprint> fps(N);
-    std::unordered_set<std::string> declaredAtTop;
+    std::unordered_map<std::string, std::size_t> declaredAtStmt;
     std::unordered_map<std::string, std::size_t> defCount;
     std::unordered_map<std::string, std::size_t> ssaDefStmt;
     std::unordered_map<std::string, std::vector<std::size_t>> varUsers;
@@ -1791,12 +1791,12 @@ inline bool runMultiOutputGuardedConePass(std::vector<emit::ModelStatement>& stm
         if (fps[i].isEmptyDecl) {
             std::vector<std::string> dv;
             if (parseEmptyDeclStmt(stmts[i].code, dv)) {
-                for (auto& v : dv) declaredAtTop.insert(std::move(v));
+                for (auto& v : dv) declaredAtStmt.try_emplace(std::move(v), i);
             }
             continue;
         }
         for (const auto& mv : fps[i].mixedTopDecls) {
-            declaredAtTop.insert(mv);
+            declaredAtStmt.try_emplace(mv, i);
         }
         if (!fps[i].balanced) {
             // Unbalanced statement (inside an existing multi-stmt `if` / loop): record ALL local reads/writes
@@ -1969,8 +1969,14 @@ inline bool runMultiOutputGuardedConePass(std::vector<emit::ModelStatement>& stm
                 // 1. Every written var `w` of `s`:
                 //    - must have ZERO uses outside `mffcSet U outsideRootSet`
                 //    - must NEVER be used in `forbiddenVars` of any outside root
-                //    - if used directly by an outside root, MUST be pre-declared at top (`declaredAtTop`)!
+                //    - if declared via a separate empty decl (`declaredAtStmt`), that decl MUST precede `placeIdx`
+                //    - if used directly by an outside root, MUST be pre-declared before `placeIdx`!
                 for (const auto& w : fps[s].localWrites) {
+                    const auto itDecl = declaredAtStmt.find(w);
+                    if (itDecl != declaredAtStmt.end() && itDecl->second >= placeIdx) {
+                        keep = false;
+                        break;
+                    }
                     const auto itU = varUsers.find(w);
                     if (itU == varUsers.end()) continue;
                     bool usedByOutsideRoot = false;
@@ -1989,9 +1995,18 @@ inline bool runMultiOutputGuardedConePass(std::vector<emit::ModelStatement>& stm
                         }
                     }
                     if (!keep) break;
-                    if (usedByOutsideRoot && !declaredAtTop.contains(w)) {
+                    if (usedByOutsideRoot && (itDecl == declaredAtStmt.end() || itDecl->second >= placeIdx)) {
                         keep = false;
                         break;
+                    }
+                }
+                if (keep) {
+                    for (const auto& r : fps[s].localReads) {
+                        const auto itDecl = declaredAtStmt.find(r);
+                        if (itDecl != declaredAtStmt.end() && itDecl->second >= placeIdx) {
+                            keep = false;
+                            break;
+                        }
                     }
                 }
                 // 2. Movement safety to `placeIdx`!
@@ -2114,12 +2129,34 @@ inline bool runMultiOutputGuardedConePass(std::vector<emit::ModelStatement>& stm
                 if (!chosenPubSet.contains(s)) {
                     // Pure MFFC node: every written var must have ZERO uses outside `movingSet`!
                     for (const auto& w : fps[s].localWrites) {
+                        const auto itDecl = declaredAtStmt.find(w);
+                        if (itDecl != declaredAtStmt.end() && itDecl->second >= placeIdx) {
+                            keep = false;
+                            break;
+                        }
                         const auto itU = varUsers.find(w);
                         if (itU == varUsers.end()) continue;
                         for (const auto uIdx : itU->second) {
                             if (!movingSet.contains(uIdx)) { keep = false; break; }
                         }
                         if (!keep) break;
+                    }
+                } else {
+                    for (const auto& w : fps[s].localWrites) {
+                        const auto itDecl = declaredAtStmt.find(w);
+                        if (itDecl != declaredAtStmt.end() && itDecl->second >= placeIdx) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+                if (keep) {
+                    for (const auto& r : fps[s].localReads) {
+                        const auto itDecl = declaredAtStmt.find(r);
+                        if (itDecl != declaredAtStmt.end() && itDecl->second >= placeIdx) {
+                            keep = false;
+                            break;
+                        }
                     }
                 }
                 if (keep && !canStatementMoveTo(s, placeIdx, fps, movingSet, ssaDefStmt)) {

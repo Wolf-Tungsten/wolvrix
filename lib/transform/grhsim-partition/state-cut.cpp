@@ -2703,18 +2703,29 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         if (noCutBits > 0) {
             std::vector<std::pair<uint64_t, uint32_t>> giantDecls;
             std::vector<uint8_t> isGiantDecl(size, 0u);
+            std::vector<std::pair<uint64_t, uint32_t>> multiPort;
             for (auto op : graph.operations()) {
                 if (state[op.index] == none) continue;
                 const auto lt = dialect::grh::stateLogicalType(graph, op);
                 if (!lt.shape.empty() && static_cast<uint64_t>(lt.width) >= noCutBits) {
                     giantDecls.emplace_back(static_cast<uint64_t>(lt.width), op.index);
                     isGiantDecl[op.index] = 1u;
+                } else if (staticL1 && !lt.shape.empty() && staticModel->writerCount(op) >= 64 &&
+                           storageBytesOf(lt) >= 4096) {
+                    multiPort.emplace_back(lt.width, op.index);
                 }
             }
-            if (staticL1 && !giantDecls.empty()) {
+            if (staticL1) {
                 std::ranges::sort(giantDecls, std::greater{});
-                placement.admitGiants(schedule, p, statCost, inputs, vertex, outputs, giantDecls,
-                                      state, parent, protectedGiantDecl);
+                // A saturated array read has no KM1 edge. Try tying large,
+                // multi-port arrays to their readers after genuine giants,
+                // with a tighter load bound for these optional unions.
+                const auto giants = giantDecls.size();
+                std::ranges::sort(multiPort, std::greater{});
+                giantDecls.insert(giantDecls.end(), multiPort.begin(), multiPort.end());
+                if (!giantDecls.empty())
+                    placement.admitGiants(schedule, p, statCost, inputs, vertex, outputs, giantDecls,
+                                          state, parent, protectedGiantDecl, giants);
             } else if (!giantDecls.empty()) {
                 std::ranges::sort(giantDecls, std::greater{});
                 // Helper: evaluate Gamma = max_comp(W_comp) / (W_total / I) for a trial parent DSU.
@@ -2967,8 +2978,12 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
             unique(pins);
             if (pins.size() < 2) continue;
             const auto denom = std::max<std::size_t>(1, std::min<std::size_t>(p - 1, pins.size() - 1));
-            const uint64_t sw = info.p3Q + info.locQ + (info.p2Q + denom / 2) / denom;
-            weights[pins] += std::clamp<uint64_t>(sw, 1, UINT32_MAX / 16);
+            const uint64_t sw = (info.isArray && info.bytes >= 512 ? 2 : 1) * info.p3Q
+                              + info.locQ + (info.p2Q + denom / 2) / denom;
+            // A scalar transfer shares a cache line and a notification with
+            // adjacent states. Preserve a much higher price for copied arrays.
+            const uint64_t sharing = info.isArray ? 1 : 8;
+            weights[pins] += std::clamp<uint64_t>((sw + sharing / 2) / sharing, 1, UINT32_MAX / 16);
         }
     }
     std::vector<uint64_t> rawEdgeW;
@@ -3148,7 +3163,8 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     } else if (wantHier) {
         const auto start = staticL1 ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-        part = solveKm1Outer(h, rawNodeW, rawEdgeW, p, /*imbalance=*/0.03);
+        // Exact closure refinement can absorb some initial imbalance.
+        part = solveKm1Outer(h, rawNodeW, rawEdgeW, p, staticL1 ? 0.04 : 0.03);
         if (staticL1) placement.km1Ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
     } else {
@@ -3156,6 +3172,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     Closures closure(inputs, cost, roots, part, p);
     if (staticL1) {
+        placement.units = units;
         const auto stats = closure.refineStatic(part, h, placement, *staticModel, hierGeom->lanesPerIsland);
         if (core::generationFlag("mtask-debug"))
             logStaticPlacement(schedule, h, part, placement, *staticModel, *hierGeom, stats, useGuide);
@@ -4533,7 +4550,8 @@ static std::size_t selectAndPeelHierLocalNbaFromMTasks(const Graph& graph,
     return totalSelected;
 }
 
-static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule, const guide::Model* model) {
+static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule, const guide::Model* model,
+                                         std::size_t threads) {
     const bool enableP2B =
         w13LocalNbaMode() == W13LocalNbaMode::Quiescent &&
         w13LocalNbaBudget() > 0 && w13LocalNbaIslandCap() > 0;
@@ -4750,15 +4768,44 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
 
     std::vector<NodeId> newCompute;
     newCompute.reserve(schedule.compute.size());
+    // Island planning reads the shared graph and only writes local results.
+    // Limit concurrent solvers (each KM1 solve also has internal workers).
+    // Keep the original direct append path for non-static guides.
+    struct IslandPlan {
+        std::vector<MTask> tasks;
+        std::vector<NodeId> order;
+        std::string diagnostics;
+        uint64_t cp = 0;
+        std::size_t edges = 0;
+    };
+    const bool parallel = cut.staticPredef && threads > 1 && C > 1;
+    std::vector<IslandPlan> parts(C);
+    auto solveIsland = [&](uint32_t c) {
+        auto& local = parts[c];
+        planMTasksIsland(graph, schedule, islandNodes[c], c, cut.physicalCcdOfIsland(c), B, multiExportComp,
+                         hasExportWriter, isExportedState, model, parallel ? local.tasks : plan.tasks,
+                         parallel ? local.order : newCompute, &slices[c], &local.cp, &local.edges,
+                         nodeExportCommitCost, parallel ? &local.diagnostics : nullptr);
+    };
+    if (parallel) simplify::parallelFor(C, std::min<std::size_t>(8, threads), solveIsland);
     for (uint32_t c = 0; c < C; ++c) {
         cut.islandTaskBegin[c] = static_cast<uint32_t>(plan.tasks.size());
-        uint64_t islCP = 0;
-        std::size_t islEdges = 0;
-        planMTasksIsland(graph, schedule, islandNodes[c], c, cut.physicalCcdOfIsland(c), B, multiExportComp,
-                         hasExportWriter, isExportedState, model, plan.tasks, newCompute,
-                         &slices[c], &islCP, &islEdges, nodeExportCommitCost);
-        plan.criticalPathCost = std::max(plan.criticalPathCost, islCP);
-        plan.dagEdges += islEdges;
+        auto& local = parts[c];
+        if (parallel) {
+            // Waits use lane-local steps. Only task and slot indices need
+            // rebasing when appending in deterministic island order.
+            if (!local.diagnostics.empty()) std::fputs(local.diagnostics.c_str(), stderr);
+            for (auto& task : local.tasks) {
+                task.id += cut.islandTaskBegin[c];
+                task.slotBegin += newCompute.size();
+                plan.tasks.push_back(std::move(task));
+            }
+            newCompute.insert(newCompute.end(), local.order.begin(), local.order.end());
+        } else {
+            solveIsland(c);
+        }
+        plan.criticalPathCost = std::max(plan.criticalPathCost, local.cp);
+        plan.dagEdges += local.edges;
         cut.islandTaskEnd[c] = static_cast<uint32_t>(plan.tasks.size());
     }
     if (p2bPass == 0 && enableP2B) {
@@ -4870,10 +4917,10 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
     } // end p2bPass loop
 }
 
-void planStateWorkers(const Graph& graph, Schedule& schedule, const guide::Model* model) {
+void planStateWorkers(const Graph& graph, Schedule& schedule, const guide::Model* model, std::size_t threads) {
     auto& cut = *schedule.stateCut;
     if (cut.hierarchical) {
-        planHierarchicalStateWorkers(graph, schedule, model);
+        planHierarchicalStateWorkers(graph, schedule, model, threads);
         return;
     }
     auto& lanes = cut.lane;

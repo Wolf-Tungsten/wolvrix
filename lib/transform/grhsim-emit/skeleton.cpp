@@ -10,6 +10,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
+#include "../grhsim-partition/static-predef.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 
 #include <algorithm>
@@ -4280,6 +4281,9 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 : "nullptr";
             const std::uint32_t modeCode =
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
+            if (const char* path = core::generationOption("static-predef-dump");
+                path && *path && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())))
+                partition::dumpStaticTasks(path, graph, schedule, localIndex);
             if (const char* dagPath = core::generationOption("emit-warmstart-dag");
                 dagPath && dagPath[0] != '\0' && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty()))) {
                 std::ofstream df(dagPath, std::ios::trunc);

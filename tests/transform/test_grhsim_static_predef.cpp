@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -258,6 +259,35 @@ Result run(const Files& files, Source src, int warm, int flags, int threads, boo
     partitionGraph(g, s, threads, model);
     const auto& cut = *s.stateCut;
     check(s.mtasks.has_value() || !hier, "missing mtasks");
+    if (hier && src == Source::Null && !warm && !large) {
+        // Simulate a filtered first task in each island. The skeleton gives
+        // us the local index, not the original dense planner id.
+        Ids ids(s.mtasks->tasks.size(), UINT32_MAX);
+        std::vector<std::pair<uint32_t, uint32_t>> expected;
+        for (uint32_t c = 0; c < cut.islandCount; ++c) {
+            uint32_t next = 0;
+            for (auto i = cut.islandTaskBegin[c] + 1; i < cut.islandTaskEnd[c]; ++i) {
+                ids[i] = next++;
+                expected.emplace_back(c, ids[i]);
+            }
+        }
+        const auto path = files.dir / "tasks.tsv";
+        dumpStaticTasks(path.c_str(), g, s, ids);
+        std::ifstream in(path);
+        std::string line;
+        check(std::getline(in, line) && line.starts_with("island\ttask\tops\t"), "dump header");
+        check(!expected.empty(), "empty dump fixture");
+        for (auto [c, id] : expected) {
+            check(bool(std::getline(in, line)), "missing task");
+            std::istringstream fields(line);
+            std::vector<uint64_t> row;
+            for (uint64_t x; fields >> x;) row.push_back(x);
+            check(row.size() == 58 && row[0] == c && row[1] == id, "dump task id");
+            check(std::accumulate(row.begin() + 10, row.end(), uint64_t{}) == row[2], "histogram count");
+            check(row[6] <= row[4] && (flags == 3 || row[6] == row[4]), "dump live cost");
+        }
+        check(!std::getline(in, line), "extra dump row");
+    }
     Result out{cut.operation, cut.islandOfNode, cut.owner, cut.commitOwner, cut.islandTaskBegin,
                cut.islandTaskEnd, {}, cut.closure, cut.traffic, cut.exported, cut.exportHotBucket,
                cut.commitKind, cut.copies, cut.islandCount, s.compute, s.mtasks.value_or(MTaskSchedule{})};
@@ -286,6 +316,11 @@ void matrix() {
     for (int flags : {1, 2, 3})
         check(flat == run(files, Source::Null, 0, flags, 1, false), "flat schedule changed");
     const auto ref = run(files, Source::Placement, 0, 2, 1, true, true);
+    // Calibrated L1 reference. Enabling support for L2 must not change it.
+    check(ref.closure == std::vector<uint64_t>{19008, 18720, 18656, 18688} &&
+          ref.owner == Ids{0,1,0,1,2,2,3,2,0,3,3,2,0,2,3,3,2,0,1,1,2,0,1,1,
+                           0,0,2,0,3,0,3,2,1,2,3,0,2,1,3,3,1,3,1,1,1,0,3,2},
+          "L1 placement regression");
     check(ref.copies > 0, "fixture must exercise cloning");
     for (int threads : {1, 2, 4, 8})
         for (int rep = 0; rep < 3; ++rep)
@@ -305,6 +340,7 @@ void costs() {
     };
     const auto one = binary(grh::op::add, 1);
     const auto narrow = binary(grh::op::add, 64);
+    const auto medium = binary(grh::op::add, 128);
     const auto wide = binary(grh::op::add, 352);
     const auto mul = binary(grh::op::mul, 2048);
     const auto div = binary(grh::op::div, 4096);
@@ -328,21 +364,19 @@ void costs() {
     s.units.push_back(task);
     StaticPredefModel model;
     const auto features = buildStaticFeatures(f.g, s, task.index + 1, model);
-    check(model.bodyTicks(one) > 0 && model.bodyTicks(wide) > model.bodyTicks(narrow), "width cost");
-    check(features.wideQ[concat.index] == 3 * model.bodyQ[concat.index], "concat limb cap leaked");
+    check(model.bodyTicks(one) > 0 && model.bodyTicks(wide) > model.bodyTicks(medium) &&
+          model.bodyTicks(medium) > model.bodyTicks(narrow), "width cost");
+    check(features.wideQ[concat.index] <= model.bodyQ[concat.index], "wide cost cap");
     check(features.opCodeUnits[task.index] == 3 && features.opIndexed[write.index], "task or writer features");
-    for (auto op : {mul, div}) {
-        auto cost = guide::estimateZen4OpCost(f.g, op);
-        check(model.bodyTicks(op) == std::round(std::min(4096.0, cost.bodyTicks * 16 / cost.limbCount) * 256) / 256,
-              "quadratic softening");
-    }
+    check(model.bodyTicks(mul) == model.bodyTicks(div) && model.bodyTicks(mul) < 24,
+          "wide arithmetic should saturate");
     check(model.bodyTicks(small) == model.bodyTicks(big) && features.wideQ[big.index] == 0, "read depth bias");
     const auto a = priceStaticState(logic(32, 4), 1, 0.10);
     const auto b = priceStaticState(logic(32, 4096), 1, 0.10);
     const auto c = priceStaticState(logic(32, 4096), 128, 0.10);
     check(a.p2Q < b.p2Q && a.p3Q < b.p3Q && b.p2Q < c.p2Q && b.p3Q <= c.p3Q &&
           b.bytes == 16384 && b.leafBytes == 4 && b.noNewExport && !a.noNewExport, "state pricing");
-    check(priceStaticState(logic(1, 4), 128, 0).noNewExport, "multi-writer guard");
+    check(priceStaticState(logic(1, 4), 64, 0).noNewExport, "multi-writer guard");
     auto later = task;
     later.index += 10;
     check(model.bodyTicks(later) == 1 && model.liveTicks(later) == 1 && model.wakeProb(later) == 1 &&
@@ -438,8 +472,45 @@ void dispersion() {
               "mega collision was not reduced");
         check(b.exports == 0 && b.bytes == 0 && b.bits == 0 && b.active == a.active && b.work == a.work &&
               b.skew[0] <= a.peak[0], "hard cap violation");
-        if (guard) check(d.part[0] == d.part[1] && stats.array, "new private array copy");
+        if (guard) {
+            check(d.part[0] == d.part[1], "new private array copy");
+            // Coupled proposals can avoid illegal trials entirely. Exercise
+            // the guard explicitly against the final placement as well.
+            const StaticTrial split{{{0, (d.part[0] + 1) % 4}}};
+            check(d.run(4, std::span(&split, 1)).array == 1, "private array guard");
+        }
     }
+}
+
+// Each chain alone costs more than the old 250k visit ceiling to move.
+// The second chain is pinned, so only an atomic saturated-reader move works.
+void largeGuardedRoot() {
+    constexpr uint32_t length = 130000, readers = 160;
+    Dag d(2 * length + readers + 2);
+    d.part.assign(readers + 2, 0);
+    d.roots.resize(d.part.size());
+    d.data.vertices.resize(d.part.size());
+    d.data.vertices[1].pinned = true;
+    d.state(0, true);
+    d.data.readersSat[0] = true;
+    d.data.readState[0] = 0;
+    std::vector<OperationId> units(d.inputs.size());
+    for (uint32_t i = 0; i < units.size(); ++i) units[i].index = i;
+    d.data.units = units;
+    for (uint32_t v = 0; v < 2; ++v) {
+        for (uint32_t j = 1; j < length; ++j) d.inputs[v * length + j] = {v * length + j - 1};
+        d.roots[v] = {(v + 1) * length - 1};
+    }
+    for (uint32_t v = 2; v < d.part.size(); ++v) {
+        const auto i = 2 * length + v;
+        d.roots[v] = {i};
+        if (v == 2) d.part[v] = 1;
+        else d.inputs[i] = {0};
+    }
+    const auto stats = d.run(2);
+    check(stats.moves[0] && stats.maxMegaVisits > 250000 && stats.final.skew[0] < 1.01 &&
+          !stats.final.exports && !stats.abort && d.part[0] == 1 && d.part[1] == 0, "large guarded group");
+    for (uint32_t v = 3; v < d.part.size(); ++v) check(d.part[v] == 1, "split saturated reader");
 }
 
 void oracle() {
@@ -507,6 +578,7 @@ int main() {
     try {
         costs();
         dispersion();
+        largeGuardedRoot();
         oracle();
         matrix();
         return 0;

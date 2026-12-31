@@ -48,10 +48,13 @@ struct StaticCutFeatures {
     std::vector<uint32_t> wideQ, opCodeUnits;
     std::vector<uint8_t> opLimbHeavy, opIndexed;
     std::vector<uint64_t> depthQ, liveDepthQ;
+    std::size_t sanitized = 0;
     double featureMs = 0, activityMs = 0, activityResidual = 0;
     double wakeMean = 1, wakeP10 = 1, wakeP50 = 1, wakeP90 = 1;
 };
 
+void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule& schedule,
+                     std::span<const uint32_t> localIndex);
 uint64_t storageBytesOf(const core::LogicalType& type) noexcept;
 StaticStatePrice priceStaticState(const core::LogicalType& type, uint32_t writers,
                                   double toggleRate, bool provenImmutable = false) noexcept;
@@ -72,6 +75,7 @@ struct StaticPlacement {
     StaticCutFeatures features;
     std::vector<StaticVertex> vertices;
     std::vector<StaticStateInfo> states;
+    std::span<const core::OperationId> units;
     StaticIndices declToSid, readState, mega;
     std::vector<StaticIndices> readers;
     std::vector<uint8_t> readersSat;
@@ -85,7 +89,8 @@ struct StaticPlacement {
                      const std::vector<StaticIndices>& inputs, const StaticIndices& vertex,
                      const std::vector<std::pair<uint32_t, uint32_t>>& outputs,
                      const std::vector<std::pair<uint64_t, uint32_t>>& declarations,
-                     const StaticIndices& state, StaticIndices& parent, std::vector<uint8_t>& protect);
+                     const StaticIndices& state, StaticIndices& parent, std::vector<uint8_t>& protect,
+                     std::size_t primaryCount = SIZE_MAX);
 };
 
 // Closure reference counts and masks are shared with the subsequent clone pass.
@@ -120,15 +125,19 @@ struct StaticRefineStats {
     std::array<std::size_t, 5> moves{};
     std::size_t swaps = 0, trials = 0, visits = 0;
     std::size_t pin = 0, array = 0, ops = 0, exp = 0, bits = 0, bytes = 0, obj = 0, abort = 0;
+    // Active ops, body Q8, exports, remote bits and storage bytes.
+    std::array<uint64_t, 5> limits{}, maxExcess{};
+    std::array<std::size_t, 5> blocked{};
+    std::size_t skipped = 0, maxMegaVisits = 0;
     double refineMs = 0;
     std::vector<std::array<uint64_t, 4>> islandWork;
 };
 
-StaticRefineStats refineStatic(StaticClosureView view, const detail::HyperGraph& h,
+StaticRefineStats refineStatic(StaticClosureView view, const transform::detail::HyperGraph& h,
                                const StaticPlacement& data, const StaticPredefModel& model,
                                uint32_t lanes, std::span<const StaticTrial> oracle = {});
 
-void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, const StaticIndices& part,
+void logStaticPlacement(const Schedule& schedule, const transform::detail::HyperGraph& h, const StaticIndices& part,
                         const StaticPlacement& data, const StaticPredefModel& model, const HierGeometry& geometry,
                         const StaticRefineStats& stats, bool predefined);
 } // namespace wolvrix::lib::transform::partition

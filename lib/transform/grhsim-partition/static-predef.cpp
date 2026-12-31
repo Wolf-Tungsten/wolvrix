@@ -8,12 +8,14 @@
 
 #include <algorithm>
 #include <bit>
-#include <stdexcept>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cinttypes>
+#include <fstream>
 #include <numeric>
+#include <set>
+#include <stdexcept>
 
 namespace wolvrix::lib::transform::partition {
 using core::OperationId;
@@ -114,10 +116,131 @@ StaticStatePrice priceStaticState(const core::LogicalType& type, uint32_t writer
     price.p2Q = ticksQ(std::min(8192.0, commit));
     price.p3Q = ticksQ(std::min(8192.0, 1.5 + b / 1024 + rate * (12 + b / 16)));
     if (price.isArray) {
-        price.locQ = ticksQ(2 * std::log2(1.0 + (price.bytes + 63) / 64) + 0.25 * std::min(ports, 128.0));
-        price.noNewExport = writers >= 128 || price.bytes >= 8192;
+        price.locQ = ticksQ(std::min(8192.0, 16 * std::log2(1.0 + (price.bytes + 63) / 64)
+                                          + b / 512.0 + 0.5 * std::min(ports, 128.0)));
+        price.noNewExport = writers >= 64 || price.bytes >= 4096;
     }
     return price;
+}
+
+namespace {
+enum class Group { Logic, Add, Mul, Compare, Mux, Shift, Slice, Reduce, Read, Indexed,
+                   Write, ArrayWrite, Materialize, System, Dpi, Other, Count };
+
+// Relative Q8 weights from task compute time regressed on class counts
+// with a nonnegative intercept. Pool sparse widths, shrink to a 1/4-tick
+// floor and use a common +1/8 per width step. No array-depth multiplier.
+// Order matches Group. The intercept measures dispatch, not body work.
+struct ClassCost { const char* name; uint32_t baseQ; };
+constexpr ClassCost groups[] = {
+    {"logic", 128}, {"add", 96}, {"mul", 256}, {"compare", 256},
+    {"mux", 96}, {"shift", 128}, {"slice", 512}, {"reduce", 2560},
+    {"read", 128}, {"indexed", 64}, {"write", 64}, {"arrayWrite", 128},
+    {"materialize", 4096}, {"system", 128}, {"dpi", 12288}, {"other", 64}
+};
+static_assert(std::size(groups) == std::size_t(Group::Count));
+
+struct OpCost {
+    uint32_t width, bucket, bodyQ, wideQ;
+    Group group;
+};
+
+Group opGroup(const core::Graph& graph, OperationId op) {
+    using namespace grh::op;
+    switch (graph.opKind(op)) {
+    case bitAnd: case bitOr: case bitXor: case bitXnor: case bitNot:
+    case logicAnd: case logicOr: case logicNot: return Group::Logic;
+    case add: case sub: return Group::Add;
+    case mul: case div: case mod: return Group::Mul;
+    case eq: case ne: case lt: case le: case gt: case ge:
+    case caseEq: case caseNe: case wildcardEq: case wildcardNe: return Group::Compare;
+    case mux: case sim::op::oneHotMux: return Group::Mux;
+    case shl: case lShr: case aShr: return Group::Shift;
+    case sliceStatic: case sliceDynamic: case concat: case replicate: case sim::op::bitpack:
+        return Group::Slice;
+    case reduceAnd: case reduceNand: case reduceOr: case reduceNor: case reduceXor:
+    case reduceXnor: case sim::op::popcount: case sim::op::ctz: case sim::op::clz: return Group::Reduce;
+    case registerReadPort: case latchReadPort: return Group::Read;
+    case registerReadArrayPort: case sliceArray: return Group::Indexed;
+    case sim::op::registerWritePort: case sim::op::registerWriteMaskPort:
+    case sim::op::latchWritePort: return Group::Write;
+    case sim::op::registerWriteArrayPort: case sim::op::registerWriteArrayMaskPort:
+        return Group::ArrayWrite;
+    case arrayCreate: case combArrayUpdate: case sim::op::registerFillPort: return Group::Materialize;
+    case assign:
+        if (auto res = graph.opResults(op); !res.empty() && !graph.valueShape(res.front()).empty())
+            return Group::Materialize;
+        return Group::Other;
+    case systemTask: case sim::op::systemTask: return Group::System;
+    case dpicCall: case sim::op::dpicCall: return Group::Dpi;
+    default: return Group::Other;
+    }
+}
+
+OpCost classifyOp(const core::Graph& graph, OperationId op) {
+    const auto kind = graph.opKind(op);
+    const auto args = graph.opOperands(op);
+    uint32_t width = 1;
+    auto include = [&](core::ValueId v) {
+        if (graph.valueType(v) == core::ValueType::Logic)
+            width = std::max(width, uint32_t(graph.valueShape(v).empty() ? graph.valueWidth(v)
+                                                                        : graph.valueLogicalType(v).leafWidth()));
+    };
+    if (sim::isWriter(kind)) {
+        if (auto data = sim::writerDataOperandIndex(kind, args.size())) include(args[*data]);
+    } else {
+        for (auto v : graph.opResults(op)) include(v);
+        if (kind != grh::op::sliceArray && kind != grh::op::registerReadArrayPort)
+            for (auto v : args) include(v);
+    }
+    const auto group = opGroup(graph, op);
+    const auto base = groups[std::size_t(group)].baseQ;
+    const uint32_t bucket = (width > 64) + (width > 256);
+    const auto body = base + bucket * (base / 8);
+    return {width, bucket, body, bucket * body / 2, group};
+}
+} // namespace
+
+void dumpStaticTasks(const char* path, const core::Graph& graph, const Schedule& schedule,
+                     std::span<const uint32_t> localIndex) {
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error(std::string("Cannot open -gen-static-predef-dump: ") + path);
+    const auto& cut = *schedule.stateCut;
+    out << "island\ttask\tops\temission\tbodyQ\twideQ\tliveQ\twriters\treadStates\twrittenStates";
+    for (auto group : groups)
+        for (auto suffix : {"_64", "_256", "_wide"}) out << '\t' << group.name << suffix;
+    out << '\n';
+    for (uint32_t c = 0; c < cut.islandCount; ++c) {
+        for (auto id = cut.islandTaskBegin[c]; id < cut.islandTaskEnd[c]; ++id) {
+            if (localIndex[id] == UINT32_MAX) continue;
+            const auto& task = schedule.mtasks->tasks[id];
+            uint64_t ops = 0, emission = 0, body = 0, wide = 0, live = 0, writers = 0;
+            std::array<uint64_t, 3 * std::size(groups)> hist{};
+            std::set<uint32_t> reads, writes;
+            for (auto slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
+                for (auto op : schedule.nodes[schedule.compute[slot]].members) {
+                    const auto kind = graph.opKind(op);
+                    const auto cost = classifyOp(graph, op);
+                    ++hist[3 * std::size_t(cost.group) + cost.bucket];
+                    ++ops;
+                    emission += guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
+                    body += cost.bodyQ;
+                    wide += cost.wideQ;
+                    live += cut.staticPredef && op.index < cut.staticPredef->liveQ.size()
+                          ? cut.staticPredef->liveQ[op.index] : cost.bodyQ;
+                    if (isWrite(kind)) {
+                        ++writers;
+                        writes.insert(stateDeclaration(graph, op).index);
+                    } else if (isRead(kind)) reads.insert(stateDeclaration(graph, op).index);
+                }
+            }
+            out << c << '\t' << localIndex[id] << '\t' << ops << '\t' << emission << '\t' << body
+                << '\t' << wide << '\t' << live << '\t' << writers << '\t' << reads.size() << '\t' << writes.size();
+            for (auto count : hist) out << '\t' << count;
+            out << '\n';
+        }
+    }
+    if (!out.flush()) throw std::runtime_error(std::string("Cannot write -gen-static-predef-dump: ") + path);
 }
 
 StaticCutFeatures buildStaticFeatures(const core::Graph& graph, const Schedule& schedule,
@@ -136,56 +259,25 @@ StaticCutFeatures buildStaticFeatures(const core::Graph& graph, const Schedule& 
     model.enableQ.assign(size, 65535);
     model.stateToggleQ.assign(size, 6554);
     model.stateWriters.assign(size, 0);
-    auto leaf = [&](core::ValueId value) -> uint32_t {
-        if (graph.valueType(value) != core::ValueType::Logic) return 1;
-        return graph.valueShape(value).empty() ? graph.valueWidth(value) : graph.valueLogicalType(value).leafWidth();
-    };
     for (auto op : schedule.units) {
         const auto i = op.index;
         const auto kind = graph.opKind(op);
         const auto args = graph.opOperands(op);
-        const auto res = graph.opResults(op);
-        const auto cost = guide::estimateZen4OpCost(graph, op);
-        double t = std::isfinite(cost.bodyTicks) && cost.bodyTicks > 0 ? cost.bodyTicks : 1;
-        if ((kind == grh::op::mul || kind == grh::op::div || kind == grh::op::mod) && cost.limbCount > 16)
-            t *= 16.0 / cost.limbCount;
-
-        uint64_t bytes = 0;
         if (isWrite(kind)) {
             const auto decl = stateDeclaration(graph, op);
             const auto count = ++model.stateWriters[decl.index];
             if (count > 1)
                 model.stateToggleQ[decl.index] = static_cast<uint16_t>(
                     std::llround(65535 * std::min(0.35, 0.10 + 0.025 * std::log2(double(count)))));
-            if (kind == sim::op::registerFillPort) {
-                bytes = storageBytesOf(grh::stateLogicalType(graph, decl));
-                t = std::max(t, std::min(2048.0, 4 + bytes / 32.0));
-            }
-        } else if (!res.empty() && (kind == grh::op::arrayCreate ||
-                   ((kind == grh::op::assign || kind == grh::op::combArrayUpdate) &&
-                    !graph.valueShape(res.front()).empty()))) {
-            bytes = storageBytesOf(graph.valueLogicalType(res.front()));
-            const auto floor = kind == grh::op::combArrayUpdate ? 2 + bytes / 64.0 : bytes / 32.0;
-            t = std::max(t, std::min(1024.0, floor));
         }
-
-        const bool read = kind == grh::op::sliceArray || kind == grh::op::registerReadArrayPort;
-        const bool write = kind == sim::op::registerWriteArrayPort || kind == sim::op::registerWriteArrayMaskPort;
-        uint32_t width = 1;
-        if (write) {
-            if (auto pos = sim::writerDataOperandIndex(kind, args.size()))
-                width = std::max(1, graph.valueWidth(args[*pos]));
-        } else {
-            for (auto v : res) width = std::max(width, leaf(v));
-            if (!read) for (auto v : args) width = std::max(width, leaf(v));
-        }
-        const auto n = std::min(64u, (width + 63) / 64);
-        const auto body = ticksQ(std::clamp(t, 0.0625, 4096.0));
-        model.bodyQ[i] = body;
-        f.wideQ[i] = (body * std::min(12u, n - 1) + 2) / 4 + 256 * std::min<uint64_t>(256, bytes / 64);
+        const auto cost = classifyOp(graph, op);
+        const auto n = std::min(64u, (cost.width + 63) / 64);
+        model.bodyQ[i] = cost.bodyQ;
+        f.wideQ[i] = cost.wideQ;
         f.opLimbHeavy[i] = n > 1;
-        f.opIndexed[i] = read || write || kind == grh::op::combArrayUpdate;
-        const bool task = kind == sim::op::systemTask || kind == grh::op::systemTask;
+        f.opIndexed[i] = cost.group == Group::Indexed || cost.group == Group::ArrayWrite ||
+                         kind == grh::op::combArrayUpdate;
+        const bool task = cost.group == Group::System;
         f.opCodeUnits[i] = 1 + std::min<std::size_t>(args.size(), task ? 2 : 32)
                          + 2 * std::min(16u, n - 1) + 4 * f.opIndexed[i];
     }
@@ -232,8 +324,8 @@ void StaticPlacement::detectMega(uint32_t p, bool activity) {
 
     std::vector<double> scores;
     for (auto& v : vertices) {
-        v.score = 0.30 * v.body / rc + 0.20 * v.privateQ / rp + 0.20 * v.depth / rd +
-                  0.15 * v.wide / ru + 0.15 * v.pressure / rz;
+        v.score = 0.425 * v.body / rc + 0.20 * v.privateQ / rp + 0.20 * v.depth / rd +
+                  0.025 * v.wide / ru + 0.15 * v.pressure / rz;
         if (activity) v.score = 0.70 * v.score + 0.30 * v.live / ra;
         if (v.score > 0) scores.push_back(v.score);
     }
@@ -277,8 +369,10 @@ void StaticPlacement::admitGiants(const Schedule& schedule, uint32_t p, const St
                                   const std::vector<StaticIndices>& inputs, const StaticIndices& vertex,
                                   const std::vector<std::pair<uint32_t, uint32_t>>& outputs,
                                   const std::vector<std::pair<uint64_t, uint32_t>>& declarations,
-                                  const StaticIndices& state, StaticIndices& parent, std::vector<uint8_t>& protect) {
-    giants = declarations.size();
+                                  const StaticIndices& state, StaticIndices& parent, std::vector<uint8_t>& protect,
+                                  std::size_t primaryCount) {
+    giants = std::min(primaryCount, declarations.size());
+    std::size_t index = 0;
     const auto n = static_cast<uint32_t>(parent.size());
     StaticIndices demand(body.size(), none), arcs(body.size());
     std::vector<std::pair<uint32_t, uint32_t>> joins;
@@ -354,6 +448,7 @@ void StaticPlacement::admitGiants(const Schedule& schedule, uint32_t p, const St
     StaticIndices cached(joins.size(), none), stack, fresh;
     std::vector<std::pair<uint32_t, uint32_t>> undo;
     for (auto [bits, decl] : declarations) {
+        const bool optional = index++ >= giants;
         const auto owner = state[decl];
         stack.assign(1, giantRoots[owner]);
         fresh.clear();
@@ -376,7 +471,7 @@ void StaticPlacement::admitGiants(const Schedule& schedule, uint32_t p, const St
             }
             const auto a = find(owner), b = find(v);
             if (a == b) continue;
-            if (scale * (pre[a] + pre[b]) > limit) {
+            if (scale * (pre[a] + pre[b]) > (optional ? 0.45 : limit)) {
                 ok = false;
                 break;
             }
@@ -384,7 +479,7 @@ void StaticPlacement::admitGiants(const Schedule& schedule, uint32_t p, const St
             undo.emplace_back(unite(a, b), oldMin);
         }
         if (ok) {
-            ++admitted;
+            if (!optional) ++admitted;
             protect[decl] = 1;
             gamma = std::max(gamma, scale * pre[find(owner)]);
         } else {
@@ -438,8 +533,17 @@ struct Budget {
     std::size_t trials, visits;
     uint32_t cap;
 };
-constexpr Budget budgets[] = {{768, 4000000, 250000}, {512, 1500000, 32768}, {4096, 2000000, 32768},
-                              {512, 1000000, 32768}, {1024, 1500000, 32768}};
+// Keep the small-graph budgets as floors. Scale traversal and candidate
+// limits independently: sharing can make a small root set very expensive.
+Budget budget(std::size_t phase, std::size_t units, std::size_t vertices) {
+    const Budget limits[] = {
+        {768, std::max<std::size_t>(4000000, 2 * units), 2000000},
+        {std::max<std::size_t>(512, vertices / 64), std::max<std::size_t>(1500000, units), 65536},
+        {std::max<std::size_t>(4096, vertices / 4), std::max<std::size_t>(2000000, 4 * units), 65536},
+        {std::max<std::size_t>(512, vertices / 64), std::max<std::size_t>(1000000, units), 32768},
+        {std::max<std::size_t>(1024, vertices / 16), std::max<std::size_t>(1500000, 2 * units), 32768}};
+    return limits[phase];
+}
 
 class StaticRefiner {
     StaticClosureView view;
@@ -465,6 +569,10 @@ class StaticRefiner {
     uint32_t epoch = 0;
     std::size_t phase = 0;
     Budget remaining{};
+    std::size_t units = 0;
+    Ids visitEstimate, localGroup;
+    std::vector<Ids> coupled;
+    std::vector<uint8_t> locked, aborted;
 
     uint64_t remote(uint32_t s) const { return readerMask[s] & ~bit(owner[s]); }
 
@@ -533,8 +641,10 @@ class StaticRefiner {
         m.bytes = traffic.bytes;
         m.p2 = traffic.p2;
         m.p3 = traffic.p3;
+        // Width has little independent predictive value after calibration.
+        // Keep it as a small stress term, outside source selection.
         const std::array<double, 4> pi = activity ? std::array{0.25, 0.45, 0.15, 0.15}
-                                                  : std::array{0.60, 0.0, 0.20, 0.20};
+                                                  : std::array{0.85, 0.0, 0.025, 0.125};
         double variance = 0;
         for (uint32_t c = 0; c < p; ++c) {
             const auto& a = islands[c];
@@ -576,19 +686,32 @@ class StaticRefiner {
         const double j3 = 0.45 * norm(m.p3, base.p3) + 0.50 * norm(m.peak3, base.peak3)
                         + 0.05 * norm(m.readBytes, base.readBytes, 64);
         const double rep = 0.5 * (norm(m.active, base.active) + norm(m.work, base.work));
-        m.objective = 0.60 * weighted + 0.50 * tail + 0.15 * variance / p + 0.06 * m.collision
-                    + 0.06 * j2 + 0.14 * j3 + 0.10 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
+        // Different islands can peak on body and live work. Reward reducing
+        // either overload even when the other still sets the maximum.
+        m.objective = 0.60 * weighted + 0.50 * tail + 0.15 * variance / p + 0.005 * m.collision
+                    + 0.06 * j2 + 0.14 * j3 + 1.50 * rep + 0.04 * norm(m.bytes, base.bytes, 4096);
         return m;
     }
 
     bool improves(const StaticMetrics& m) {
         const auto& b = stats.initial;
-        if (m.active > b.active + b.active * 35 / 1000 || m.work > b.work + b.work / 25 ||
-            m.skew[0] > std::max(1.12, b.peak[0]) || (activity && m.skew[1] > std::max(1.10, b.peak[1])))
-            ++stats.ops;
-        else if (m.exports > b.exports + b.exports * 6 / 100) ++stats.exp;
-        else if (m.bits > b.bits + b.bits / 100 * 12 + b.bits % 100 * 12 / 100) ++stats.bits;
-        else if (m.bytes > b.bytes + b.bytes / 10) ++stats.bytes;
+        const std::array values{m.active, m.work, m.exports, m.bits, m.bytes};
+        bool blocked = false;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (values[i] <= stats.limits[i]) continue;
+            blocked = true;
+            if (m.objective < stats.final.objective - 1e-7) {
+                ++stats.blocked[i];
+                stats.maxExcess[i] = std::max(stats.maxExcess[i], values[i] - stats.limits[i]);
+            }
+        }
+        if (blocked) {
+            if (m.active > stats.limits[0] || m.work > stats.limits[1]) ++stats.ops;
+            else if (m.exports > stats.limits[2]) ++stats.exp;
+            else if (m.bits > stats.limits[3]) ++stats.bits;
+            else ++stats.bytes;
+        } else if (m.skew[0] > std::max(1.12, b.peak[0]) ||
+                   (activity && m.skew[1] > std::max(1.10, b.peak[1]))) ++stats.ops;
         else if (m.objective >= stats.final.objective - 1e-7) ++stats.obj;
         else return true;
         return false;
@@ -597,10 +720,13 @@ class StaticRefiner {
     // Log every immediate reference, including those that do not flip membership.
     // A flip also determines the inverse reader update, so no second op log is needed.
     bool update(uint32_t v, uint32_t c, bool add, uint32_t cap) {
-        if (view.roots[v].size() > cap - opUndo.size()) return false;
+        // Charge only journaled references. Bound pending work separately.
+        constexpr std::size_t stackLimit = 1u << 22;
+        if (view.roots[v].size() > stackLimit) return false;
         stack = view.roots[v];
         auto& refs = view.refs[c];
         while (!stack.empty()) {
+            if (opUndo.size() >= cap) return false;
             const auto i = stack.back();
             stack.pop_back();
             const bool flip = add ? refs[i]++ == 0 : --refs[i] == 0;
@@ -615,7 +741,7 @@ class StaticRefiner {
                 reader(s, c, add);
             }
             const auto& in = view.inputs[i];
-            if (stack.size() + in.size() > cap - opUndo.size()) return false;
+            if (in.size() > stackLimit - stack.size()) return false;
             stack.insert(stack.end(), in.begin(), in.end());
         }
         return true;
@@ -624,6 +750,12 @@ class StaticRefiner {
     bool tryTransaction(std::span<const StaticMove> moves, uint32_t cap) {
         ++stats.trials;
         if (moves.empty()) return false;
+        if (moves.size() > 16) {
+            Ids vertices;
+            for (auto m : moves) vertices.push_back(m.vertex);
+            std::sort(vertices.begin(), vertices.end());
+            if (std::adjacent_find(vertices.begin(), vertices.end()) != vertices.end()) return false;
+        }
         std::array<int, 64> delta{};
         for (std::size_t j = 0; j < moves.size(); ++j) {
             const auto [v, to] = moves[j];
@@ -631,7 +763,9 @@ class StaticRefiner {
                 ++stats.pin;
                 return false;
             }
-            for (std::size_t i = 0; i < j; ++i) if (moves[i].vertex == v) return false;
+            if (moves.size() <= 16) {
+                for (std::size_t i = 0; i < j; ++i) if (moves[i].vertex == v) return false;
+            }
             --delta[view.part[v]];
             ++delta[to];
         }
@@ -729,10 +863,34 @@ class StaticRefiner {
     bool available() const { return remaining.trials && remaining.visits; }
     bool attempt(std::span<const StaticMove> moves) {
         if (!available()) return false;
+        // A previous single-root walk estimates shared fan-in more accurately
+        // than apportioned mass. This is a search filter, never a legality test.
+        const auto cap = std::min<std::size_t>(remaining.cap, remaining.visits);
+        std::size_t estimate = 0;
+        for (auto move : moves) {
+            const auto v = move.vertex;
+            if (aborted[v]) {
+                ++stats.skipped;
+                return false;
+            }
+            estimate += std::max<std::size_t>(2 * view.roots[v].size(), visitEstimate[v]);
+        }
+        if (estimate > cap) {
+            ++stats.skipped;
+            return false;
+        }
         --remaining.trials;
         const auto before = stats.visits;
-        const bool ok = tryTransaction(moves, std::min<std::size_t>(remaining.cap, remaining.visits));
-        remaining.visits -= stats.visits - before;
+        const auto aborts = stats.abort;
+        const bool ok = tryTransaction(moves, cap);
+        const auto visits = stats.visits - before;
+        if (phase == 0) stats.maxMegaVisits = std::max(stats.maxMegaVisits, visits);
+        if (stats.abort != aborts) {
+            for (auto move : moves) aborted[move.vertex] = true;
+        } else if (moves.size() == 1 && visits) {
+            visitEstimate[moves.front().vertex] = visits;
+        }
+        remaining.visits -= visits;
         return ok;
     }
     bool single(uint32_t v, uint32_t dst) {
@@ -769,9 +927,60 @@ class StaticRefiner {
         double peak = 0, mass = 0;
         for (auto& a : islands) mass += a.mass;
         for (uint32_t k = 0; k < 4; ++k)
-            if (activity || k != 1) peak = std::max(peak, effective(c, k));
+            if (k != 2 && (activity || k != 1)) peak = std::max(peak, effective(c, k));
         return 0.5 * peak + 0.3 * islands[c].mass / std::max(1.0, mass / p)
              + 0.2 * bins[c][0].depth(maxDepth[0]) / maxDepth[0];
+    }
+
+    // Local guarded arrays must move with every reader. Coalesce overlapping
+    // sets for candidate generation only; the journal still checks every state.
+    void localArrays() {
+        const auto n = view.part.size();
+        localGroup.resize(n);
+        coupled.resize(n);
+        locked.resize(n);
+        std::iota(localGroup.begin(), localGroup.end(), 0u);
+        auto find = [&](uint32_t v) {
+            while (v != localGroup[v]) v = localGroup[v] = localGroup[localGroup[v]];
+            return v;
+        };
+        bool saturated = false;
+        for (uint32_t s = 0; s < data.states.size(); ++s) {
+            if (!data.states[s].noNewExport) continue;
+            if (data.readersSat[s]) {
+                saturated |= !remote(s);
+                continue;
+            }
+            const auto v = find(data.states[s].ownerVertex);
+            for (auto u : data.readers[s]) if (view.part[u] == owner[s]) localGroup[find(u)] = v;
+        }
+        // A saturated read has no explicit pin list. Propagate its owner
+        // through the topological DAG, merging on reconvergence. A single
+        // token suffices because local guarded readers cannot split.
+        if (saturated) coupleSaturated(find);
+        for (uint32_t v = 0; v < n; ++v) {
+            const auto g = find(v);
+            if (v != g) coupled[g].push_back(v);
+            if (data.vertices[v].pinned) locked[g] = true;
+        }
+    }
+
+    void coupleSaturated(auto find) {
+        Ids token(view.cost.size(), none);
+        for (auto op : data.units) {
+            auto& v = token[op.index];
+            if (auto s = data.readState[op.index]; s != none && data.readersSat[s] &&
+                data.states[s].noNewExport && !remote(s)) v = data.states[s].ownerVertex;
+            for (auto i : view.inputs[op.index]) {
+                const auto u = token[i];
+                if (u == none) continue;
+                if (v == none) v = u;
+                else localGroup[find(u)] = find(v);
+            }
+        }
+        for (uint32_t v = 0; v < view.part.size(); ++v)
+            for (auto i : view.roots[v])
+                if (token[i] != none) localGroup[find(v)] = find(token[i]);
     }
 
     void relocateMega() {
@@ -791,13 +1000,31 @@ class StaticRefiner {
                 if (!available()) return;
                 if (data.vertices[v].pinned) continue;
                 const auto src = view.part[v];
+                const auto g = localGroup[v];
+                if (locked[g]) continue;
+                if (!coupled[g].empty()) {
+                    locked[g] = true;
+                    std::vector<StaticMove> group{{g, 0}};
+                    for (auto u : coupled[g]) group.push_back({u, 0});
+                    Ids dsts(p);
+                    std::iota(dsts.begin(), dsts.end(), 0u);
+                    std::stable_sort(dsts.begin(), dsts.end(), [&](auto a, auto b) { return priority(a) < priority(b); });
+                    for (auto dst : dsts) {
+                        if (src == dst || !available()) continue;
+                        for (auto& m : group) m.dst = dst;
+                        if (attempt(group)) break;
+                    }
+                    continue;
+                }
                 const auto w = data.vertices[v].body;
                 const std::array dest{lightest(src, activity ? 1 : 0), lightest(src, 4), neighbor(std::span(&v, 1))};
                 uint64_t tried = 0;
                 for (auto dst : dest) {
                     if (dst == none || (tried & bit(dst)) || !available()) continue;
                     tried |= bit(dst);
+                    const auto rejects = stats.array + stats.ops;
                     if (single(v, dst)) break;
+                    if (stats.array + stats.ops != rejects) continue;
                     if (w <= 0.12 * mean[0]) {
                         Ids edges;
                         for (auto e : incident[v])
@@ -900,37 +1127,50 @@ class StaticRefiner {
     }
 
     void balance() {
-        for (int pass = 0; pass < 2 && available(); ++pass) {
+        while (available()) {
             const auto before = stats.moves[phase];
             std::vector<std::vector<std::pair<double, uint32_t>>> order(p);
             Ids channel(p), sources(p);
             std::iota(sources.begin(), sources.end(), 0u);
-            std::stable_sort(sources.begin(), sources.end(), [&](auto a, auto b) { return priority(a) > priority(b); });
+            std::stable_sort(sources.begin(), sources.end(), [&](auto a, auto b) {
+                return effective(a, activity ? 1 : 0) > effective(b, activity ? 1 : 0);
+            });
             for (auto c : sources)
                 for (uint32_t k = 1; k < 4; ++k)
-                    if ((k != 1 || activity) && effective(c, k) > effective(c, channel[c])) channel[c] = k;
+                    if (k != 2 && (k != 1 || activity) && effective(c, k) > effective(c, channel[c])) channel[c] = k;
             for (uint32_t v = 0; v < view.part.size(); ++v) {
                 const auto c = view.part[v];
                 const auto& info = data.vertices[v];
-                if (info.pinned || effective(c, channel[c]) <= 1.0) continue;
-                uint64_t cut = 0;
-                for (auto e : incident[v])
-                    if (pins[std::size_t(e) * p + c] < graph.edges[e].nodes.size()) cut += graph.edges[e].weight;
+                if (info.pinned || info.mega || localGroup[v] != v || locked[v] ||
+                    effective(c, channel[c]) <= 1.0) continue;
                 const auto k = channel[c];
-                const auto primary = k == 1 ? info.live : info.body;
-                const double score = primary + info.privateQ + (k == 3 ? 2 : 1) * info.depth
-                                   + (k == 2 ? 2 : 1) * info.wide + cut;
+                const double primary = k == 1 ? info.live : info.body;
+                const double fraction = double(info.privateQ) / std::max<uint64_t>(1, info.body);
+                double score = (primary + (k == 2 ? info.wide : 0)) * (0.1 + fraction);
+                for (auto u : coupled[v]) score += data.vertices[u].privateQ;
                 order[c].emplace_back(-score, v);
             }
             for (auto c : sources) {
                 auto& list = order[c];
-                const auto n = std::min<std::size_t>(256, list.size());
+                const auto n = std::min(remaining.trials / 3 + 1, list.size());
                 std::partial_sort(list.begin(), list.begin() + n, list.end());
                 for (std::size_t i = 0; i < n && available(); ++i) {
                     const auto v = list[i].second;
                     const auto dst = lightest(c, channel[c]);
-                    if (single(v, dst)) continue;
+                    if (!coupled[v].empty()) {
+                        std::vector<StaticMove> group{{v, dst}};
+                        for (auto u : coupled[v]) if (view.part[u] == c) group.push_back({u, dst});
+                        if (!attempt(group)) {
+                            auto adj = neighbor(coupled[v]);
+                            if (adj != none && adj != c && adj != dst) {
+                                for (auto& m : group) m.dst = adj;
+                                attempt(group);
+                            }
+                        }
+                        continue;
+                    }
                     const auto adj = neighbor(std::span(&v, 1));
+                    if (single(v, dst)) continue;
                     if (adj != none && adj != dst) single(v, adj);
                 }
             }
@@ -946,12 +1186,13 @@ class StaticRefiner {
             const auto& st = data.states[s];
             order.emplace_back(-(st.p2Q + count * (st.p3Q + st.bytes / 4.0)), s);
         }
-        const auto n = std::min<std::size_t>(1024, order.size());
+        const auto n = std::min(remaining.trials, order.size());
         std::partial_sort(order.begin(), order.begin() + n, order.end());
         for (std::size_t j = 0; j < n && available(); ++j) {
             const auto s = order[j].second;
             if (!remote(s)) continue;
             const auto v = data.states[s].ownerVertex;
+            if (visitEstimate[v] > remaining.cap || locked[localGroup[v]]) continue;
             const auto home = owner[s];
             auto dst = none;
             for (auto mask = remote(s); mask; mask &= mask - 1) {
@@ -1036,6 +1277,7 @@ public:
         const auto& depths = data.features.depthQ;
         const double maxD = depths.empty() ? 1 : std::max<uint64_t>(1, *std::max_element(depths.begin(), depths.end()));
         for (uint32_t i = 0; i < view.members.size(); ++i) {
+            units += view.members[i] != 0;
             const double r = depths[i] / maxD;
             depthWeight[i] = std::llround(model.bodyQ[i] * (1 + 2 * r * r));
             for (auto mask = view.members[i]; mask; mask &= mask - 1) {
@@ -1055,6 +1297,9 @@ public:
             mean[k] = std::max(1.0, mean[k] / p);
         }
         stats.initial = measure();
+        const auto& b = stats.initial;
+        stats.limits = {b.active + b.active / 100, b.work + b.work / 25, b.exports + b.exports * 6 / 100,
+                        b.bits + b.bits / 100 * 12 + b.bits % 100 * 12 / 100, b.bytes + b.bytes / 10};
         stats.final = stats.initial = measure(); // freeze traffic and replication references
     }
 
@@ -1066,8 +1311,11 @@ public:
                 verifyConsistency();
             }
         } else if (p > 1 && !view.part.empty()) {
+            localArrays();
+            visitEstimate.resize(view.part.size());
             for (phase = 0; phase < stats.moves.size(); ++phase) {
-                remaining = budgets[phase];
+                aborted.assign(view.part.size(), false);
+                remaining = budget(phase, units, view.part.size());
                 switch (phase) {
                 case 0: relocateMega(); break;
                 case 1: groups(true); break;
@@ -1112,11 +1360,11 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
     const auto rep = [&](const auto& m) { return double(m.active) / std::max<std::size_t>(1, schedule.units.size()); };
     std::fprintf(stderr, "[mtask-dbg-static-predef] path=%s l1=1 l2=%d I=%u B=%u units=%zu states=%zu "
                  "bodyTicks=%.0f liveTicks=%.0f wakeMean=%.3f wakeP10=%.3f wakeP50=%.3f wakeP90=%.3f "
-                 "satOps=%zu satMassPct=%.2f iter=%u residual=%.4g featureMs=%.1f activityMs=%.1f\n",
+                 "satOps=%zu satMassPct=%.2f iter=%u residual=%.4g featureMs=%.1f activityMs=%.1f sanitized=%zu\n",
                  predefined ? "predefined" : "empty", int(model.activityEnabled), p, geometry.lanesPerIsland,
                  schedule.units.size(), data.states.size(), body / 256.0, live / 256.0, f.wakeMean, f.wakeP10,
                  f.wakeP50, f.wakeP90, data.satOps, 100.0 * data.satMass / std::max<uint64_t>(1, body),
-                 model.activityEnabled ? 4u : 0u, f.activityResidual, f.featureMs, f.activityMs);
+                 model.activityEnabled ? 4u : 0u, f.activityResidual, f.featureMs, f.activityMs, f.sanitized);
     std::fprintf(stderr, "[mtask-dbg-static-cut] nv=%zu ne=%zu pins=%zu km1Calls=%d km1Ms=%.1f "
                  "protected=%zu gamma=%.3f megaCones=%zu giantArrays=%zu exports=%" PRIu64
                  " remoteBits=%" PRIu64 " remoteBytes=%" PRIu64 " opRep=%.3fx\n",
@@ -1134,6 +1382,12 @@ void logStaticPlacement(const Schedule& schedule, const detail::HyperGraph& h, c
                  stats.moves[0], stats.swaps, stats.moves[1], stats.moves[2], stats.moves[3], stats.moves[4],
                  stats.trials, stats.visits, stats.pin, stats.array, stats.ops, stats.exp, stats.bits, stats.bytes,
                  stats.obj, stats.abort);
+    std::fprintf(stderr, "[mtask-dbg-static-caps] skipped=%zu maxMegaVisits=%zu", stats.skipped, stats.maxMegaVisits);
+    constexpr const char* names[] = {"active", "bodyQ", "exports", "remoteBits", "remoteBytes"};
+    for (std::size_t i = 0; i < stats.limits.size(); ++i)
+        std::fprintf(stderr, " %s(limit=%" PRIu64 " blocked=%zu maxOver=%" PRIu64 ")",
+                     names[i], stats.limits[i], stats.blocked[i], stats.maxExcess[i]);
+    std::fprintf(stderr, "\n");
     std::vector<StaticVertex> sums(p);
     for (uint32_t v = 0; v < part.size(); ++v) {
         auto& sum = sums[part[v]];

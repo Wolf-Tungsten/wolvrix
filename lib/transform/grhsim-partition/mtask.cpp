@@ -64,6 +64,20 @@ static bool validateKm1Inputs(
     return true;
 }
 
+// Buffer parallel island diagnostics and flush them in task order.
+template<class... Args>
+static void mtaskLog(std::string* buffer, const char* format, Args... args) {
+    if (!buffer) {
+        std::fprintf(stderr, format, args...);
+        return;
+    }
+    const int n = std::snprintf(nullptr, 0, format, args...);
+    if (n <= 0) return;
+    const auto offset = buffer->size();
+    buffer->resize(offset + n);
+    std::snprintf(buffer->data() + offset, n + 1, format, args...);
+}
+
 std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
     std::size_t numVertices,
     std::span<const std::size_t> hyperedgeOffsets,
@@ -74,7 +88,8 @@ std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
     double imbalance,
     std::size_t seed,
     std::size_t solverThreads,
-    std::string& error) {
+    std::string& error,
+    std::string* diagnostics) {
     error.clear();
     if (numVertices == 0)
         return std::vector<std::uint32_t>{};
@@ -90,7 +105,7 @@ std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
             numBlocks, imbalance, seed, solverThreads, error);
     }
     if (core::generationFlag("mtask-debug")) {
-        std::fprintf(stderr, "[mtask-dbg-km1] backend=native nv=%zu ne=%zu pins=%zu k=%zu eps=%.4f seed=%zu\n",
+        mtaskLog(diagnostics, "[mtask-dbg-km1] backend=native nv=%zu ne=%zu pins=%zu k=%zu eps=%.4f seed=%zu\n",
                      numVertices, edgeWeights.size(), pins.size(), numBlocks, imbalance, seed);
     }
     return nativePartitionHypergraphKm1(
@@ -4710,7 +4725,8 @@ void planMTasksIsland(
     const IslandGraphSlice* prebuiltSlice,
     std::uint64_t* outIslandLiveCP,
     std::size_t* outIslandDagEdges,
-    std::span<const std::uint64_t> nodeExportCommitCost) {
+    std::span<const std::uint64_t> nodeExportCommitCost,
+    std::string* diagnostics) {
     if (islandNodes.empty())
         return;
     const std::size_t B = std::max<std::size_t>(1, lanesPerIsland);
@@ -5070,7 +5086,7 @@ void planMTasksIsland(
                 std::string km1Err;
                 if (auto partOpt = partitionHypergraphKm1(
                         numAtoms, offs, pins, ews, aVW, B, /*imbalance=*/0.05,
-                        /*seed=*/islandId, /*solverThreads=*/4, km1Err)) {
+                        /*seed=*/islandId, /*solverThreads=*/4, km1Err, diagnostics)) {
                     for (uint32_t i = 0; i < K; ++i)
                         nodes[i].part = (*partOpt)[nodeAtom[i]];
                     placedKm1 = true;
@@ -5596,7 +5612,7 @@ void planMTasksIsland(
             if (order.size() != prevOrderSize + splits)
                 throw std::logic_error("Early-release split violated cluster acyclicity invariant");
             if (core::generationFlag("mtask-debug")) {
-                std::fprintf(stderr,
+                mtaskLog(diagnostics,
                              "  [isl %u early-release] er=%zu tasks=%zu->%zu estSaved=%.0f\n",
                              islandId, splits, prevOrderSize, order.size(), estSaved);
             }
@@ -5614,7 +5630,7 @@ void planMTasksIsland(
     if (core::generationFlag("mtask-debug")) {
         const double avgCore = B ? double(totalLive) / double(B) : 1.0;
         const std::size_t finMaxD = order.empty() ? 0 : (nodes[order.back()].level + 1);
-        std::fprintf(stderr, "  [isl %u pccd=%u] supernodes=%zu -> tasks=%zu edges=%zu maxD=%zu liveCP/avgCore=%.2fx "
+        mtaskLog(diagnostics, "  [isl %u pccd=%u] supernodes=%zu -> tasks=%zu edges=%zu maxD=%zu liveCP/avgCore=%.2fx "
                              "splitGroup=%d measuredHot=%d bottleneck=%d\n",
                      islandId, physicalCcd, K, order.size(), finDagEdges, finMaxD,
                      avgCore > 0 ? double(finLiveCP) / avgCore : 0.0, hasSplitGroup, measuredHotIsland, bottleneck);
@@ -6384,7 +6400,7 @@ void planMTasksIsland(
                     outTasks[baseTaskId + newIdx] = std::move(nt);
                 }
                 if (core::generationFlag("mtask-debug")) {
-                    std::fprintf(stderr,
+                    mtaskLog(diagnostics,
                                  "  [isl %u stoch-sched] K=%zu moves=%zu early=%zu blocks=%zu swaps=%zu pairs=%zu evals=%zu J=%.1f->%.1f (%.2f%%)\n",
                                  islandId, nScen, acceptedMoves, earlyMoves, blockMoves, exchanges, pairMoves, evalCount, initObj, curObj,
                                  initObj > 1e-6 ? 100.0 * (curObj - initObj) / initObj : 0.0);
@@ -6438,18 +6454,18 @@ void planMTasksIsland(
             for (auto& wait : task.waits)
                 wait.earlyTicket = tasks[byStep[wait.thread % B][wait.step - 1]].earlyTicket;
         if (core::generationFlag("mtask-debug"))
-            std::fprintf(stderr, "  [isl %u early-tickets] selected=%zu\n", islandId, candidates.size());
+            mtaskLog(diagnostics, "  [isl %u early-tickets] selected=%zu\n", islandId, candidates.size());
     }
 
     if (totalCommitCost > 0 && core::generationFlag("mtask-debug")) {
         const uint64_t maxC = *std::ranges::max_element(laneCommitWork);
         const double meanC = double(totalCommitCost) / double(std::max<uint32_t>(1, B));
-        std::fprintf(stderr, "  [isl %u p2-commit] skew=%.2fx (max=%llu mean=%.0f) lanes=[",
+        mtaskLog(diagnostics, "  [isl %u p2-commit] skew=%.2fx (max=%llu mean=%.0f) lanes=[",
                      islandId, meanC > 0 ? double(maxC) / meanC : 1.0,
                      static_cast<unsigned long long>(maxC), meanC);
         for (uint32_t l = 0; l < B; ++l)
-            std::fprintf(stderr, "%s%llu", l ? "," : "", static_cast<unsigned long long>(laneCommitWork[l]));
-        std::fprintf(stderr, "]\n");
+            mtaskLog(diagnostics, "%s%llu", l ? "," : "", static_cast<unsigned long long>(laneCommitWork[l]));
+        mtaskLog(diagnostics, "%s", "]\n");
     }
 }
 

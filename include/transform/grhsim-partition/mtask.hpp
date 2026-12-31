@@ -153,7 +153,8 @@ std::optional<std::vector<std::uint32_t>> partitionHypergraphKm1(
     double imbalance,
     std::size_t seed,
     std::size_t solverThreads,
-    std::string& error);
+    std::string& error,
+    std::string* diagnostics = nullptr);
 
 std::optional<std::vector<std::uint32_t>> improvePartitionHypergraphKm1(
     std::size_t numVertices,
@@ -193,7 +194,8 @@ void planMTasksIsland(
     const IslandGraphSlice* prebuiltSlice = nullptr,
     std::uint64_t* outIslandLiveCP = nullptr,
     std::size_t* outIslandDagEdges = nullptr,
-    std::span<const std::uint64_t> nodeExportCommitCost = {});
+    std::span<const std::uint64_t> nodeExportCommitCost = {},
+    std::string* diagnostics = nullptr);
 
 } // namespace wolvrix::lib::transform::partition
 

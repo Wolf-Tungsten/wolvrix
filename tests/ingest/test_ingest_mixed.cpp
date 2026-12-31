@@ -1287,6 +1287,87 @@ circuit top :
         ::wolvrix::lib::core::SessionStore session; pass(*parsed.design, session, "hier-flatten");
         generate(*parsed.design, output / kind, driver);
     }
+    const auto probeFir = output / "probe.fir";
+    std::ofstream(probeFir) << R"FIR(FIRRTL version 6.0.0
+circuit top :
+  extmodule Probe :
+    output count : UInt<64>
+    output en : UInt<1>
+    output clear : UInt<1>
+    output dump : UInt<1>
+    defname = Observer
+  module Middle :
+    output timeOut : UInt<64>
+    output flags : UInt<3>
+    inst p of Probe
+    connect timeOut, p.count
+    connect flags, cat(p.en, cat(p.clear, p.dump))
+  public module top :
+    input clk : Clock
+    input data : UInt<64>
+    input mode : UInt<3>
+    output now : UInt<64>
+    output seen : UInt<3>
+    reg tick : UInt<64>, clk
+    connect tick, data
+    wire enabled : UInt<1>
+    connect enabled, bits(mode, 2, 2)
+    wire ctrl : { clear : UInt<1>, dump : UInt<1> }
+    connect ctrl.clear, bits(mode, 1, 1)
+    connect ctrl.dump, bits(mode, 0, 0)
+    inst first of Middle
+    inst second of Middle
+    connect now, first.timeOut
+    connect seen, second.flags
+)FIR";
+    const auto probeAnno = output / "probe.json";
+    std::ofstream(probeAnno) << R"JSON([{"class":"firrtl.transforms.BlackBoxInlineAnno","target":"~top|Probe","name":"Observer.sv",
+"text":"`ifndef ROOT\n`define ROOT top\n`endif\nmodule Observer(output [63:0] count, output en, clear, dump);\nassign count = `ROOT.tick; assign en = `ROOT.enabled; assign clear = `ROOT.ctrl_clear; assign dump = `ROOT.ctrl_dump; endmodule"}])JSON";
+    ingest::IngestRequest probe;
+    probe.sources = {{ingest::SourceLanguage::Firrtl, probeFir, "fir"}};
+    probe.firrtl.annotationFiles = {probeAnno.string()};
+    for (const auto threads : {1, 4}) {
+        probe.firrtl.lowerThreads = threads;
+        probe.firrtl.nodeAnnotations = threads == 1;
+        auto parsed = ingest::readSources(probe);
+        require(parsed.success(), diagnostics(parsed));
+        auto& design = *parsed.design;
+        require(design.findGraph("top")->inputPorts().size() == 3, "probe changed top ABI");
+        require(design.findGraph("Middle")->inputPorts().size() == 4, "missing routed inputs");
+        ::wolvrix::lib::core::SessionStore session;
+        pass(design, session, "hier-flatten");
+        if (threads == 4) generate(design, output / "probe", R"CPP(#include "model/grhsim_top.hpp"
+#include <cassert>
+#include <cstdint>
+int main() {
+    GrhSIM_top model; model.init();
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint64_t data = 0x8765432100000000ULL + i;
+        model.clk = 0; model.mode = i; model.data = data; model.eval();
+        model.clk = 1; model.eval();
+        model.clk = 0; model.data = ~data; model.eval();
+        assert(model.now == data && model.seen == i);
+    }
+}
+)CPP");
+    }
+    probe.slangArgs = {"-DROOT=MissingTop"};
+    require(!ingest::readSources(probe).success(), "missing enclosing module accepted");
+    probe.slangArgs.clear();
+    probe.firrtl.annotationFiles.clear();
+    const auto observer = output / "observer.sv";
+    probe.sources.push_back({ingest::SourceLanguage::SystemVerilog, observer, "sv"});
+    const std::string observerHeader = "module Observer(output [63:0] count, output en, clear, dump); "
+        "assign count = top.tick; assign en = top.enabled; assign clear = top.ctrl_clear; ";
+    std::ofstream(observer) << observerHeader << "assign dump = top.missing; endmodule";
+    require(!ingest::readSources(probe).success(), "missing FIRRTL signal accepted");
+    std::ofstream(observer) << observerHeader << "assign dump = 0; assign top.ctrl_dump = 1; endmodule";
+    require(!ingest::readSources(probe).success(), "write into FIRRTL top accepted");
+    std::ofstream(observer) << observerHeader << "assign dump = top.ctrl_dump; Local top(); endmodule\n"
+        "module Local; wire [63:0] tick = 42; wire enabled = 1, ctrl_clear = 0, ctrl_dump = 1; endmodule";
+    auto shadow = ingest::readSources(probe);
+    require(shadow.success(), diagnostics(shadow));
+    require(shadow.design->findGraph("Middle")->inputPorts().empty(), "shadowed local instance routed to FIRRTL");
     const auto macroFir = output / "macro.fir";
     std::ofstream(macroFir) << R"FIR(FIRRTL version 6.0.0
 circuit top :
@@ -1358,7 +1439,7 @@ extern "C" void ingest_capture(std::uint8_t a,std::uint8_t* y){++calls;*y=(a+3)^
 int main(){GrhSIM_top m;m.init();for(unsigned a=0;a<100;++a){m.clk=0;m.a=a;m.eval();const auto before=calls;m.clk=1;m.eval();assert(calls==before+1);assert(m.y==(((a+3)&255)^85));m.eval();assert(calls==before+1);}}
 )CPP");
     choiceBlackboxes(output);
-    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice\nrun: hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice\nhierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline path resource macro dpi choice:\n\t$(MAKE) -C $@ -f run.mk run\n";
+    std::ofstream(output / "run.mk") << ".PHONY: run hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline probe path resource macro dpi choice\nrun: hierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline probe path resource macro dpi choice\nhierarchy cross-source top svtop top-capacity4 svtop-capacity4 parameters abi scalarized-abi inline probe path resource macro dpi choice:\n\t$(MAKE) -C $@ -f run.mk run\n";
 }
 }
 int main(int argc, char** argv) {

@@ -359,7 +359,13 @@ private:
     std::string ensureImplementation(const ModuleSpecialization& specialization);
     std::string ensureFirrtl(const std::string& name);
     std::string ensureSv(const ModuleSpecialization& specialization);
-    std::string importSv(IngestRequest request, const std::string& top);
+    std::string importSv(IngestRequest request, const std::string& top, const std::string& implementation = {});
+    std::string firrtlTop_;
+    std::map<std::string, core::ValueId> topSignals_;
+    std::map<std::string, std::set<std::string>> scopedGraphs_;
+    ModuleSignature lowerSerial(const FirrtlEntry& entry, const firrtl::ModuleBody& body, core::Graph& graph);
+    std::string scopeText(const std::string& wrapper, const std::vector<std::string>& names);
+    void routeTopReads();
     std::string adapter(const ModuleSignature& source, const std::string& target,
                         const std::vector<PortBinding>& bindings);
     void bindDeclarations(core::Graph& graph);
@@ -1121,6 +1127,15 @@ std::string Transaction::adapter(const ModuleSignature& source, const std::strin
     return name;
 }
 
+ModuleSignature Transaction::lowerSerial(const FirrtlEntry& entry, const firrtl::ModuleBody& body, core::Graph& graph) {
+    firrtl::detail::Semantics semantics(*entry.source, body, request_.firrtl, &interfaces_);
+    semantics.analyze();
+    const auto& annotations = annotations_.at(entry.source.get());
+    auto signature = firrtl::detail::lowerModule(semantics, graph, request_.firrtl, annotations);
+    firrtl::detail::applyAnnotations(*entry.source, entry.source->modules()[entry.index], annotations, graph);
+    return signature;
+}
+
 std::string Transaction::ensureFirrtl(const std::string& name) {
     auto found = firrtl_.find(name);
     if (found == firrtl_.end()) throw std::invalid_argument("unresolved FIRRTL module: " + name);
@@ -1158,6 +1173,8 @@ std::string Transaction::ensureFirrtl(const std::string& name) {
             std::map<std::string, std::string> targets;
             for (const auto& target : bodySummary.dependencies) targets.emplace(target, ensureFirrtl(target));
             const auto covers = bodySummary.covers;
+            // An SV dependency may have requested the serial top's signal types.
+            if (parsed && name == firrtlTop_) prelowered = prelowered_.find(name);
             if (prelowered == prelowered_.end() && request_.firrtl.lowerThreads > 1) {
                 // SV can expose FIRRTL declarations beyond the initial walk.
                 // Link their dependencies first, as in the serial endpoint,
@@ -1174,13 +1191,7 @@ std::string Transaction::ensureFirrtl(const std::string& name) {
                 entry.signature = std::move(prelowered->second.signature);
                 prelowered_.erase(prelowered);
             } else {
-                firrtl::detail::Semantics semantics(*entry.source, *parsed, request_.firrtl, &interfaces_);
-                semantics.analyze();
-                auto& graph = design_.createGraph(name);
-                entry.signature = firrtl::detail::lowerModule(semantics, graph, request_.firrtl,
-                    annotations_.at(entry.source.get()));
-                firrtl::detail::applyAnnotations(*entry.source, entry.source->modules()[entry.index],
-                    annotations_.at(entry.source.get()), graph);
+                entry.signature = lowerSerial(entry, *parsed, design_.createGraph(name));
             }
             interfaces_[name] = entry.signature; entry.graph = name;
             auto& graph = *design_.findGraph(name);
@@ -1226,15 +1237,61 @@ void Transaction::bindDeclarations(core::Graph& graph) {
         graph.eraseAttr(op, "ingest.link.kind");
     }
 }
-std::string Transaction::importSv(IngestRequest request, const std::string& top) {
+std::string Transaction::scopeText(const std::string& wrapper, const std::vector<std::string>& names) {
+    // Parallel lowering already owns an unpublished top. In serial mode
+    // materialize just that graph on demand and publish it once after linking.
+    if (!prelowered_.contains(firrtlTop_)) {
+        const auto& entry = firrtl_.at(firrtlTop_);
+        if (entry.state != 1) return {};
+        const auto body = parseFirrtlModule(entry, firrtlTop_);
+        auto& pending = prelowered_[firrtlTop_];
+        pending.graph = design_.createUnpublishedGraph(firrtlTop_);
+        pending.signature = lowerSerial(entry, *body, *pending.graph);
+    }
+    const auto found = prelowered_.find(firrtlTop_);
+    if (found->second.failure || !found->second.graph) return {};
+    const auto& graph = *found->second.graph;
+    // FIRRTL ports and wires retain their symbols. Register symbols belong
+    // to declarations, so export their current read result, never next data.
+    std::string text = "module " + identifier(firrtlTop_) + ";\n";
+    bool any = false;
+    std::map<std::string, core::ValueId> matches;
+    for (const auto value : graph.values()) {
+        const auto symbol = graph.valueSymbol(value);
+        std::string spelling;
+        if (symbol.valid()) spelling = graph.symbolText(symbol);
+        else {
+            const auto def = graph.valueDef(value);
+            if (!def || graph.opKind(def) != dialect::grh::op::registerReadPort) continue;
+            spelling = attribute(graph, def, "regSymbol");
+        }
+        for (auto pos = spelling.find("__DOT__"); pos != spelling.npos; pos = spelling.find("__DOT__", pos + 1))
+            spelling.replace(pos, 7, "_");
+        if (!std::binary_search(names.begin(), names.end(), spelling)) continue;
+        if (!matches.emplace(spelling, value).second)
+            throw std::invalid_argument("ambiguous FIRRTL top signal: " + spelling);
+    }
+    for (const auto& [name, target] : matches) {
+        const auto type = graph.valueLogicalType(target);
+        if (type.kind != core::ValueType::Logic || !type.shape.empty()) continue;
+        topSignals_.emplace(firrtlTop_ + "." + name, target);
+        text += type.isSigned ? "wire signed " : "wire ";
+        text += "[" + std::to_string(type.width - 1) + ":0] " + identifier(name) + ";\n";
+        any = true;
+    }
+    return any ? text + wrapper + " specialization();\nendmodule\n" : std::string{};
+}
+
+std::string Transaction::importSv(IngestRequest request, const std::string& top, const std::string& implementation) {
     request.tops = {top};
-    auto parsed = readSystemVerilog(request, declarations_, [&](const auto& required) {
+    detail::FirrtlScope scope{firrtlTop_, implementation, [&](const auto& names) { return scopeText(top, names); }};
+    auto parsed = detail::elaborateSv(request, declarations_, [&](const auto& required) {
         for (const auto& name : required)
             if (std::any_of(interfaces_.at(name).ports.begin(), interfaces_.at(name).ports.end(),
                             [](const auto& port) { return port.requiresTypeResolution; })) ensureFirrtl(name);
         const auto declarationText = prototypes(required);
         return declarationText.empty() ? std::filesystem::path{} : write(declarationText, ".sv");
-    });
+    }, firrtlTop_.empty() || implementation.empty() ? nullptr : &scope);
     result_.sourceOwners.insert(result_.sourceOwners.end(), parsed.sourceOwners.begin(), parsed.sourceOwners.end());
     result_.diagnostics.insert(result_.diagnostics.end(), parsed.diagnostics.begin(), parsed.diagnostics.end());
     result_.dependencies.insert(result_.dependencies.end(), parsed.dependencies.begin(), parsed.dependencies.end());
@@ -1243,9 +1300,13 @@ std::string Transaction::importSv(IngestRequest request, const std::string& top)
     std::vector<std::string> added;
     for (const auto& name : parsed.design->graphOrder()) {
         const auto& graph = *parsed.design->findGraph(name);
-        const auto key = metadata(graph, "ingest.sourceModule") + "/" + metadata(graph, "ingest.parameterSignature");
+        const auto module = metadata(graph, "ingest.sourceModule");
+        if (scope.used && module == firrtlTop_) continue;
+        const auto key = module + "/" + metadata(graph, "ingest.parameterSignature");
         const auto [found, inserted] = svGraphs_.emplace(key, "__sv_" + identity(key));
         names.emplace(name, found->second);
+        if (scope.used && module == implementation && !scope.resolved.empty())
+            scopedGraphs_[found->second] = scope.resolved;
         if (inserted) {
             if (design_.findGraph(found->second)) throw std::runtime_error("SV specialization identity collision");
             design_.importGraph(graph, found->second); added.push_back(found->second);
@@ -1270,13 +1331,14 @@ std::string Transaction::importSv(IngestRequest request, const std::string& top)
     }
     for (const auto& name : added) bindDeclarations(*design_.findGraph(name));
     for (auto& signature : parsed.modules) {
-        if (signature.implementationName.starts_with("__wolvrix_specialize_")) continue;
+        if (signature.implementationName.starts_with("__wolvrix_specialize_") ||
+            (scope.used && signature.implementationName == firrtlTop_)) continue;
         signature.name = names.at(signature.name);
         if (std::none_of(result_.modules.begin(), result_.modules.end(), [&](const auto& existing) { return existing.name == signature.name; }))
             result_.modules.push_back(std::move(signature));
     }
     if (parsed.design->topGraphs().size() != 1) throw std::invalid_argument("specialization requires exactly one SV top");
-    return names.at(parsed.design->topGraphs().front());
+    return names.at(scope.used ? top : parsed.design->topGraphs().front());
 }
 std::string Transaction::ensureSv(const ModuleSpecialization& specialization) {
     if (specialization.implementationName.empty()) throw std::invalid_argument("missing implementation module name");
@@ -1301,7 +1363,7 @@ std::string Transaction::ensureSv(const ModuleSpecialization& specialization) {
     }
     wrapperText += " implementation();\nendmodule\n";
     request.sources.push_back({SourceLanguage::SystemVerilog, write(wrapperText, ".sv"), "internal.specialization"});
-    const auto wrapperGraph = importSv(std::move(request), wrapper);
+    const auto wrapperGraph = importSv(std::move(request), wrapper, specialization.implementationName);
     std::string target;
     const auto& graph = *design_.findGraph(wrapperGraph);
     for (const auto op : graph.operations()) if (graph.opKind(op) == ::wolvrix::lib::dialect::grh::op::instance) {
@@ -1320,6 +1382,64 @@ std::string Transaction::ensureSv(const ModuleSpecialization& specialization) {
     result_.dependencies.push_back("specialization:" + key); specializations_.emplace(key, target);
     return target;
 }
+// Run after ABI adapters have checked the original user ports. Thread one
+// private input per distinct read through every instance on the way up.
+void Transaction::routeTopReads() {
+    auto& top = *design_.findGraph(firrtlTop_);
+    struct Input { std::string name; core::ValueId value; };
+    using Inputs = std::map<std::string, Input>;
+    std::map<std::string, Inputs> routed;
+    const auto visit = [&](auto&& self, const std::string& module) -> const Inputs& {
+        auto [it, inserted] = routed.try_emplace(module);
+        auto& inputs = it->second;
+        if (!inserted) return inputs;
+        auto& graph = *design_.findGraph(module);
+        const auto scoped = scopedGraphs_.find(module);
+        const auto signal = [&](const std::string& path) {
+            const auto source = topSignals_.at(path);
+            if (&graph == &top) return source;
+            auto [entry, fresh] = inputs.try_emplace(path);
+            if (fresh) {
+                auto& input = entry->second;
+                input.name = "__firrtl_xmr_" + identity(path);
+                while (graph.findValue(input.name) || graph.findOperation(input.name) ||
+                       graph.inputPortValue(input.name) || graph.outputPortValue(input.name))
+                    input.name += "_";
+                input.value = graph.createValue(graph.internSymbol(input.name), top.valueLogicalType(source));
+                graph.bindInputPort(input.name, input.value);
+            }
+            return entry->second.value;
+        };
+        for (const auto op : graph.operations()) {
+            const auto kind = graph.opKind(op);
+            if (kind == dialect::grh::op::instance) {
+                const auto& child = self(self, attribute(graph, op, "moduleName"));
+                if (child.empty()) continue;
+                auto names = core::readAttribute<std::vector<std::string>>(graph, op, "inputPortName").value();
+                for (const auto& [path, input] : child) {
+                    graph.addOperand(op, signal(path));
+                    names.push_back(input.name);
+                }
+                graph.setAttr(op, "inputPortName", std::move(names));
+            } else if (scoped != scopedGraphs_.end() &&
+                       (kind == dialect::grh::op::xmrRead || kind == dialect::grh::op::xmrWrite)) {
+                const auto path = attribute(graph, op, "xmrPath");
+                if (!scoped->second.contains(path)) continue;
+                if (kind != dialect::grh::op::xmrRead)
+                    throw std::invalid_argument("cannot write enclosing FIRRTL signal: " + path);
+                const auto value = signal(path);
+                if (graph.valueLogicalType(graph.opResults(op).front()) != graph.valueLogicalType(value))
+                    throw std::invalid_argument("incompatible FIRRTL top read: " + path);
+                graph.setOpKind(op, dialect::grh::op::assign);
+                graph.eraseAttr(op, "xmrPath");
+                graph.addOperand(op, value);
+            }
+        }
+        return inputs;
+    };
+    visit(visit, firrtlTop_);
+}
+
 void Transaction::checkHierarchy() {
     std::map<std::string, unsigned> colors;
     std::function<void(const std::string&)> visit = [&](const std::string& name) {
@@ -1473,6 +1593,7 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
         if (tops.empty() && !specialization) for (const auto& owner : result_.sourceOwners)
             if (const auto source = std::dynamic_pointer_cast<const firrtl::Source>(owner)) tops.emplace_back(source->circuit());
         if (!specialization) {
+            if (tops.size() == 1 && declarations_.contains(tops.front())) firrtlTop_ = tops.front();
             planFirrtlFullReset(tops);
             resolveFirrtlInterfaces(tops);
             prepareFirrtlLowering(tops);
@@ -1491,6 +1612,7 @@ IngestResult Transaction::run(const ModuleSpecialization* specialization) {
             design_.markAsTop(graph);
         }
         checkHierarchy();
+        if (!scopedGraphs_.empty()) routeTopReads();
         {
             StageTimer verifyTimer("firrtl_linked_verify_total");
             if (!verifyLinkedDesign(design_, result_.diagnostics, request_.firrtl.lowerThreads)) return std::move(result_);

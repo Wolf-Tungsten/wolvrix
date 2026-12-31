@@ -221,6 +221,31 @@ compilation guards and slang produces identical token kinds and spellings
 under the current defines and preceding sources. Otherwise the collision
 fails; changing a define can expose a real conflict.
 
+### Reading an enclosing FIRRTL top from SystemVerilog
+
+With one FIRRTL top, an SV implementation of an extmodule can read a named
+packed logic leaf directly as `Top.signal`. Slang expands macros and resolves
+the reference in the implementation. For example, given a FIRRTL register
+`reg timer : UInt<64>, clock` and a port `input ctrl : { dump : UInt<1> }`
+in module `Root`, an inline implementation can use
+
+```systemverilog
+module Monitor(output [63:0] timeNow, output dump);
+  assign timeNow = Root.timer;
+  assign dump = Root.ctrl_dump;
+endmodule
+```
+
+The linker exposes the current register read and the flattened bundle leaf
+to Slang at their actual widths. It replaces each bound read with an assign
+from a private input and connects that input through each parent instance.
+The external top ports stay unchanged. A local SV instance named `Root`
+still resolves in SV. Missing signals, ambiguous flattened names and writes
+into the FIRRTL scope are errors. This path covers direct reads in the
+specialized implementation, not arbitrary walks through FIRRTL instances.
+
+### SV functions
+
 The SV expression lowerer can inline straight-line automatic functions with
 integral input arguments, local blocking assignments and an integral result.
 Each call has independent local values. Assign the function name or use a

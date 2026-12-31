@@ -270,9 +270,24 @@ std::optional<int32_t> getPackedArrayElementWidth(const slang::ast::Type* type) 
 }
 
 struct InterfaceReferences : slang::syntax::SyntaxVisitor<InterfaceReferences> {
-    std::set<std::string> definitions, instances;
+    std::set<std::string> definitions, instances, reads;
+    const detail::FirrtlScope* scope = nullptr;
+    bool implementation = false;
     void handle(const slang::syntax::ModuleDeclarationSyntax& module) {
-        definitions.emplace(module.header->name.valueText()); visitDefault(module);
+        const auto name = module.header->name.valueText();
+        definitions.emplace(name);
+        const bool previous = implementation;
+        implementation = scope && scope->implementation == name;
+        visitDefault(module);
+        implementation = previous;
+    }
+    void handle(const slang::syntax::ScopedNameSyntax& name) {
+        using namespace slang::syntax;
+        if (implementation && name.separator.kind == slang::parsing::TokenKind::Dot &&
+            name.left->kind == SyntaxKind::IdentifierName && name.right->kind == SyntaxKind::IdentifierName &&
+            name.left->getFirstToken().valueText() == scope->top)
+            reads.emplace(name.right->getFirstToken().valueText());
+        visitDefault(name);
     }
     void handle(const slang::syntax::HierarchyInstantiationSyntax& instance) {
         instances.emplace(instance.type.valueText()); visitDefault(instance);
@@ -382,6 +397,13 @@ IngestResult readSystemVerilog(const IngestRequest& request) {
 IngestResult readSystemVerilog(const IngestRequest& request,
                              const std::unordered_set<std::string>& declarations,
                              const std::function<std::filesystem::path(const std::vector<std::string>&)>& resolveInterfaces) {
+    return detail::elaborateSv(request, declarations, resolveInterfaces, nullptr);
+}
+
+IngestResult detail::elaborateSv(const IngestRequest& request,
+                                 const std::unordered_set<std::string>& declarations,
+                                 const std::function<std::filesystem::path(const std::vector<std::string>&)>& resolveInterfaces,
+                                 FirrtlScope* scope) {
     IngestResult result;
     auto owner = std::make_shared<SvSourceOwner>();
     owner->driver = std::make_shared<slang::driver::Driver>();
@@ -441,6 +463,7 @@ IngestResult readSystemVerilog(const IngestRequest& request,
     }
     if (resolveInterfaces) {
         InterfaceReferences references;
+        references.scope = scope;
         for (const auto& tree : driver.syntaxTrees) tree->root().visit(references);
         std::vector<std::string> required;
         for (const auto& name : references.definitions) if (declarations.contains(name)) {
@@ -448,6 +471,14 @@ IngestResult readSystemVerilog(const IngestRequest& request,
         }
         for (const auto& name : references.instances)
             if (declarations.contains(name)) required.push_back(name);
+        if (scope && !references.reads.empty() && !references.instances.contains(scope->top)) {
+            const auto text = scope->declarations({references.reads.begin(), references.reads.end()});
+            if (!text.empty()) {
+                driver.syntaxTrees.push_back(slang::syntax::SyntaxTree::fromText(text, driver.sourceManager));
+                driver.options.topModules = {scope->top};
+                scope->used = true;
+            }
+        }
         const auto path = resolveInterfaces(required);
         if (!path.empty()) {
             auto tree = slang::syntax::SyntaxTree::fromFile(path.string(), driver.sourceManager);
@@ -493,6 +524,24 @@ IngestResult readSystemVerilog(const IngestRequest& request,
     options.enableLogging = request.logLevel != core::LogLevel::Off;
     options.logLevel = request.logLevel;
     options.linkDeclarations = declarations;
+    if (scope && scope->used) {
+        options.linkDeclarations.erase(scope->top);
+        // Slang may resolve the same spelling to a local instance instead.
+        // Only route references bound to our synthetic enclosing scope.
+        struct BoundReferences : slang::ast::ASTVisitor<BoundReferences, true, true> {
+            const slang::ast::Scope* enclosing;
+            FirrtlScope* scope;
+            void handle(const slang::ast::HierarchicalValueExpression& expr) {
+                if (expr.symbol.getParentScope() == enclosing)
+                    scope->resolved.insert(scope->top + "." + std::string(expr.symbol.name));
+            }
+        };
+        const auto& root = compilation.getRoot();
+        BoundReferences bound;
+        bound.enclosing = &root.topInstances.front()->body;
+        bound.scope = scope;
+        root.visit(bound);
+    }
     if (specialization) options.threadCount = 2;
     ConvertDriver converter(options);
     converter.logger().setSink(request.logSink);

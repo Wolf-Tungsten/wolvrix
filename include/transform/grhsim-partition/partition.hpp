@@ -309,9 +309,12 @@ struct HierGeometry {
 // (preserving 8T 1x8 golden path when -gen-hier-islands is unset).
 std::optional<HierGeometry> resolveHierGeometry(std::size_t simThreads, std::size_t physicalCcds);
 
+struct StaticPredefModel;
+
 // Ownership is indexed by operation, then by box and declaration after packing.
 // A slice has exclusive write access to its state even when it migrates.
 struct StateCut {
+    std::shared_ptr<const StaticPredefModel> staticPredef;
     std::vector<uint32_t> operation, lane, owner;
     std::vector<uint64_t> closure, traffic;
     std::size_t sliceCount() const { return closure.size(); }
@@ -332,6 +335,7 @@ struct StateCut {
     uint32_t lanesPerIsland = 0; // == geometry.lanesPerIsland (B)
     HierGeometry geometry;
     std::vector<uint32_t> islandOfNode;
+    std::vector<double> islandBlendP1; // Measured warm-start P1 by logical island, empty without a profile.
     std::vector<uint32_t> commitOwner;
     std::vector<CommitKind> commitKind;
     std::vector<uint8_t> exportHotBucket; // 0=hottest..4=coldest exported state bucket for dense CL packing

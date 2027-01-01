@@ -13,13 +13,14 @@
 #include "dialect/grhsim/ops.hpp"
 #include "slang/numeric/SVInt.h"
 
-#include <cstdlib>
+#include <algorithm>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -959,22 +960,31 @@ void rewriteState(Graph& graph, const State& state, const LogicalType& type, std
 }
 } // namespace
 
-bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared)
+bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, bool planes)
 {
     StateIndex index;
-    return packNarrowStates(graph, threads, keepDeclared, index);
+    return packNarrowStates(graph, threads, keepDeclared, index, planes);
 }
 
-bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, StateIndex& index)
+bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, StateIndex& index, bool planes)
 {
+    if (planes && (graph.metadata("grhsim.bitplane.order") || core::generationOption("bindings") != nullptr))
+        return false;
+    std::vector<std::string> order;
+    int64_t planeCount = 0, planeFields = 0;
+    std::vector<ValueId> dead;
     const auto& states = index.collectStates(graph, threads);
     struct Field {
         const State* state;
         int32_t width;
         uint64_t initial;
+        int64_t lane;
+        ValueId lhs, rhs;
     };
-    std::map<std::pair<uint32_t, uint32_t>, std::vector<Field>> groups;
+    using Key = std::tuple<uint32_t, uint32_t, OperationKind, uint32_t, uint32_t>;
+    std::map<Key, std::vector<Field>> groups;
     for (const auto& state : states) {
+        if (planes) order.push_back(graph.operationDisplayName(state.declaration));
         if (state.writers.size() != 1 || state.readers.empty() ||
             graph.opKind(state.writers.front()) != sim::op::registerWritePort ||
             graph.opKind(state.declaration) != grh::op::registerDecl ||
@@ -994,18 +1004,63 @@ bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, Stat
         if (init.size() != 1 || init.front().kind != grh::InitKind::Constant ||
             init.front().random || init.front().seed || init.front().start.value_or(0) != 0) continue;
         const auto bits = literalBits(init.front().value, type.width, false, type.domain);
-        groups[{args[0].index, args[1].index}].push_back({&state, static_cast<int32_t>(type.width), bits.as<uint64_t>().value()});
+        Field field{&state, static_cast<int32_t>(type.width), bits.as<uint64_t>().value(), -1, {}, {}};
+        OperationKind kind{};
+        if (planes) {
+            if (type.width != 1 || init.front().count.value_or(1) != 1) continue;
+            const auto root = graph.valueDef(args[2]);
+            if (!root) continue;
+            kind = graph.opKind(root);
+            const auto operands = graph.opOperands(root);
+            auto slice = [&](ValueId bit, ValueId& src) -> int64_t {
+                const auto op = graph.valueDef(bit);
+                if (!op || graph.opKind(op) != grh::op::sliceStatic || graph.opOperands(op).size() != 1 ||
+                    graph.valueLogicalType(bit) != type) return -1;
+                src = graph.opOperands(op).front();
+                const auto word = graph.valueLogicalType(src);
+                const auto lane = readAttribute<int64_t>(graph, op, "sliceStart").value_or(-1);
+                if (word.kind != ValueType::Logic || word.domain != LogicDomain::TwoState ||
+                    word.isSigned || !word.shape.empty() || word.width < 8 ||
+                    lane < 0 || lane >= word.width ||
+                    readAttribute<int64_t>(graph, op, "sliceEnd").value_or(-1) != lane) return -1;
+                return lane;
+            };
+            if (kind == grh::op::sliceStatic) {
+                field.lane = slice(args[2], field.lhs);
+                if (field.lane < 0) continue;
+            } else if (kind == grh::op::bitNot && operands.size() == 1) {
+                field.lane = slice(operands[0], field.lhs);
+                if (field.lane < 0) continue;
+            } else {
+                if ((kind != grh::op::bitAnd && kind != grh::op::bitOr && kind != grh::op::bitXor) ||
+                    operands.size() != 2) continue;
+                field.lane = slice(operands[0], field.lhs);
+                if (field.lane < 0 || slice(operands[1], field.rhs) != field.lane ||
+                    !graph.sameValueType(field.lhs, field.rhs)) continue;
+                if (field.lhs.index > field.rhs.index) std::swap(field.lhs, field.rhs);
+            }
+        }
+        groups[{args[0].index, args[1].index, kind, field.lhs.index, field.rhs.index}].push_back(field);
     }
     bool changed = false;
-    for (const auto& [key, fields] : groups) {
+    for (auto& [key, fields] : groups) {
+        if (planes) {
+            // For binary expressions require a complete mapping. A mismatched pair
+            // must not silently leave a partially transposed binary bank.
+            if (fields.front().rhs && fields.size() != std::size_t(graph.valueWidth(fields.front().lhs)))
+                continue;
+            std::ranges::sort(fields, {}, &Field::lane);
+            if (std::ranges::adjacent_find(fields, {}, &Field::lane) != fields.end()) continue;
+        }
         for (std::size_t first = 0, end; first < fields.size(); first = end) {
             int32_t width = 0;
             uint64_t initial = 0;
             for (end = first; end < fields.size() && width + fields[end].width <= 64; ++end) {
+                if (planes && fields[end].lane != fields[first].lane + width) break;
                 initial |= fields[end].initial << width;
                 width += fields[end].width;
             }
-            if (end - first < 4) continue;
+            if (end - first < (planes ? 8u : 4u)) continue;
             const auto& base = *fields[first].state;
             const auto name = scalarStateNames(graph, base.declaration, 1).front();
             const LogicalType type{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
@@ -1016,14 +1071,43 @@ bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, Stat
             copyOperationMetadata(graph, decl, base.declaration);
             const auto read = createRead(graph, name, type, base.readers.front(),
                                          graph.opResults(base.readers.front()).front());
-            const auto data = graph.createTemporaryValue(type);
-            const auto concat = graph.createTemporaryOperation(grh::op::concat);
-            for (auto i = end; i-- > first;)
-                graph.addOperand(concat, graph.opOperands(fields[i].state->writers.front())[2]);
-            graph.addResult(concat, data);
-            const auto writer = graph.createTemporaryOperation(sim::op::registerWritePort);
             const auto original = base.writers.front();
-            copyOperationMetadata(graph, concat, original);
+            const auto makeWord = [&](OperationKind kind, ValueId lhs = {}, ValueId rhs = {}) {
+                const auto op = graph.createTemporaryOperation(kind);
+                if (lhs) graph.addOperand(op, lhs);
+                if (rhs) graph.addOperand(op, rhs);
+                const auto result = graph.createTemporaryValue(type);
+                graph.addResult(op, result);
+                copyOperationMetadata(graph, op, original);
+                return result;
+            };
+            ValueId data;
+            if (planes) {
+                // A plane must use the same contiguous range of both sources.
+                const auto project = [&](ValueId src) {
+                    if (!src || graph.valueWidth(src) == width) return src;
+                    const auto slice = makeWord(grh::op::sliceStatic, src);
+                    graph.setAttr(graph.valueDef(slice), "sliceStart", fields[first].lane);
+                    graph.setAttr(graph.valueDef(slice), "sliceEnd", fields[end - 1].lane);
+                    return slice;
+                };
+                const auto lhs = project(fields[first].lhs);
+                const auto kind = std::get<2>(key);
+                data = kind == grh::op::sliceStatic ? lhs : makeWord(kind, lhs, project(fields[first].rhs));
+                std::vector<std::string> names;
+                for (auto i = first; i < end; ++i) {
+                    names.push_back(graph.operationDisplayName(fields[i].state->declaration));
+                    dead.push_back(graph.opOperands(fields[i].state->writers.front())[2]);
+                }
+                ++planeCount;
+                planeFields += width;
+                graph.setAttr(decl, "grhsim.bitplane.names", std::move(names));
+            } else {
+                data = makeWord(grh::op::concat);
+                for (auto i = end; i-- > first;)
+                    graph.addOperand(graph.valueDef(data), graph.opOperands(fields[i].state->writers.front())[2]);
+            }
+            const auto writer = graph.createTemporaryOperation(sim::op::registerWritePort);
             graph.addOperand(writer, graph.opOperands(original)[0]);
             graph.addOperand(writer, graph.opOperands(original)[1]);
             graph.addOperand(writer, data);
@@ -1046,6 +1130,13 @@ bool packNarrowStates(Graph& graph, std::size_t threads, bool keepDeclared, Stat
             }
             changed = true;
         }
+    }
+    if (planes && changed) {
+        graph.setMetadata("grhsim.bitplane.order", std::move(order));
+        graph.setMetadata("grhsim.bitplane.count", planeCount);
+        graph.setMetadata("grhsim.bitplane.fields", planeFields);
+        reclaimStateOperands(graph, std::move(dead), keepDeclared);
+        refreshReadAccesses(graph);
     }
     return changed;
 }

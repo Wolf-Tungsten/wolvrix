@@ -1239,7 +1239,7 @@ void partitionGraph(const Graph& graph, Schedule& schedule, std::size_t threads,
         const auto* guidePtr = model.sampleCount() ? &model : nullptr;
         partitionEventNodes(graph, schedule, threads, model.forStructuralPacking(), semanticOwnership, guidePtr);
         if (schedule.stateCut) {
-            planStateWorkers(graph, schedule, guidePtr);
+            planStateWorkers(graph, schedule, guidePtr, threads);
         } else {
             applySelectiveNba(graph, schedule, threads, guidePtr);
             planMTasks(graph, schedule, guidePtr);

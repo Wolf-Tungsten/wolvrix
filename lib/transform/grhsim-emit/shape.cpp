@@ -2526,11 +2526,13 @@ std::string Lowering::reactivate(OperationId op) const {
 }
 
 static std::string coldTask(const std::string& body) {
-    // C++20 needs the attribute on the call operator.
+    // C++20 needs the attribute on the call operator. Never attach custom
+    // GRHSIM_LAMBDA_* sections here: explicit section attributes override
+    // [[gnu::cold]] (.text.unlikely) and pollute the cluster's hot L1I/L2.
     return "#if __cplusplus > 202002L\n"
-           "([&] [[gnu::noinline, gnu::cold]] GRHSIM_LAMBDA_FRONT () {\n"
+           "([&] [[gnu::noinline, gnu::cold]] () {\n"
            "#else\n"
-           "([&]() __attribute__((noinline, cold)) GRHSIM_LAMBDA_TEXT {\n"
+           "([&]() __attribute__((noinline, cold)) {\n"
            "#endif\n" + body + "})();\n";
 }
 
@@ -3219,7 +3221,7 @@ void planInitialX(Shape& shape, const Graph& graph, const States& states, Operat
 }
 
 void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
-              std::size_t pool, std::size_t slot, std::string& previousName,
+              std::size_t pool,
               std::vector<std::vector<OperationId>>& zeroedInitializers) {
     const auto name = graph.operationDisplayName(op);
     requireTwoState(state.type, name);
@@ -3338,14 +3340,21 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
         }
         if (!code.empty()) shape.initialize.push_back({op, std::move(code)});
     }
-    // One escaped literal per declaration keeps provenance and eliminates
+}
+
+void addStateDump(Shape& shape, const Graph& graph, OperationId op, const StateShape& state,
+                  std::size_t pool, std::size_t slot, std::string& previousName,
+                  const std::string& name, unsigned plane) {
+    const auto leaf = leafType(state.type);
+    const bool scalar = state.type.shape.empty();
+    // One escaped literal per logical field keeps provenance and eliminates
     // the pointer relocation and repeated path prefix of each descriptor.
     if (pool > UINT32_MAX || slot > UINT32_MAX)
         throw std::invalid_argument("GRHSIM state descriptor index exceeds uint32_t");
     if (shape.dumpState.empty())
         shape.dumpState.push_back({{}, "static constexpr char descriptors[] =\n"});
     std::string row;
-    const auto encode = [&](std::size_t value) {
+    const auto encode = [&](std::uint64_t value) {
         while (value >= 128) {
             row += static_cast<char>((value & 127) | 128);
             value >>= 7;
@@ -3361,7 +3370,7 @@ void addState(Shape& shape, const Graph& graph, OperationId op, const StateShape
     const auto width = leaf.kind == ValueType::Logic ? leaf.width : 0;
     const bool hidden = shape.waveform && !traceVisible(state.type, name,
         !scalar && graph.opAttrRange(op).find("firrtl.memory").has_value());
-    encode(4ULL * width + 2 * hidden + leaf.isSigned);
+    encode(plane ? ((std::uint64_t{plane} << 34) | 4ULL) : 4ULL * width + 2 * hidden + leaf.isSigned);
     shape.dumpState.push_back({op, "    " + quoteCpp(row) + "\n"});
     previousName = name;
 }

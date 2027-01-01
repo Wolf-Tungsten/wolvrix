@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -14,6 +15,10 @@
 
 namespace wolvrix::lib::transform::guide {
 Model buildPredefinedModel(const core::Graph& graph);
+Model buildBoolDiffModel(const core::Graph& graph, const BoolDiffOptions& options)
+{
+    return Model::buildBoolDiff(graph, options);
+}
 
 namespace {
 
@@ -28,12 +33,47 @@ bool parseSize(std::string_view text, std::size_t& out)
     return ec == std::errc{} && ptr == end;
 }
 
+bool parseDoubleStrict(std::string_view text, double& out)
+{
+    if (text.empty())
+        return false;
+    const auto end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, out);
+    return ec == std::errc{} && ptr == end && std::isfinite(out);
+}
+
+bool parseWeightedTrace(std::string_view spec, WeightedTraceSpec& out)
+{
+    if (spec.empty())
+        return false;
+    double weight = 1.0;
+    std::string_view pathSv = spec;
+    const auto colon = spec.rfind(':');
+    if (colon != std::string_view::npos && colon > 0 && colon + 1 < spec.size()) {
+        double parsed = 0.0;
+        if (parseDoubleStrict(spec.substr(colon + 1), parsed)) {
+            if (parsed <= 0.0)
+                return false;
+            weight = parsed;
+            pathSv = spec.substr(0, colon);
+        }
+    }
+    if (pathSv.empty())
+        return false;
+    out.path = std::filesystem::path(pathSv);
+    out.weight = weight;
+    return true;
+}
+
+enum class GuidePassSource { None, Predefined, BoolDiff };
+
 class GuideModelPass final : public core::Pass {
 public:
-    GuideModelPass(std::string top, bool predefined, std::optional<GuideUse> explicitGuideUse,
-                   TargetTopology targetTopology)
+    GuideModelPass(std::string top, GuidePassSource source, BoolDiffOptions boolDiff,
+                   std::optional<GuideUse> explicitGuideUse, TargetTopology targetTopology)
         : Pass(std::string(passName), std::string(passName)), top_(std::move(top)),
-          predefined_(predefined), explicitGuideUse_(explicitGuideUse), targetTopology_(targetTopology)
+          source_(source), boolDiff_(std::move(boolDiff)),
+          explicitGuideUse_(explicitGuideUse), targetTopology_(targetTopology)
     {
     }
 
@@ -57,9 +97,19 @@ public:
         }
         try {
             Model model;
-            if (predefined_) {
+            if (source_ == GuidePassSource::Predefined) {
                 model = buildPredefinedModel(*graph);
                 model.setTargetTopology(targetTopology_);
+            } else if (source_ == GuidePassSource::BoolDiff) {
+                BoolDiffOptions opts = boolDiff_;
+                opts.targetTopology = targetTopology_;
+                if (explicitGuideUse_)
+                    opts.guideUse = *explicitGuideUse_;
+                model = buildBoolDiffModel(*graph, opts);
+                info("Loaded GrhSrc bool-diff guide: traces=" + std::to_string(opts.traces.size()) +
+                     " samples=" + std::to_string(model.sampleCount()) +
+                     " portableScenarios=" + std::to_string(model.scenarioCount()) +
+                     " coldFloor=" + std::to_string(opts.coldFloor));
             }
             if (explicitGuideUse_)
                 model.setGuideUse(*explicitGuideUse_);
@@ -198,7 +248,8 @@ public:
 
 private:
     std::string top_;
-    bool predefined_;
+    GuidePassSource source_;
+    BoolDiffOptions boolDiff_;
     std::optional<GuideUse> explicitGuideUse_;
     TargetTopology targetTopology_{};
 };
@@ -209,12 +260,23 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
                                                std::string& error)
 {
     constexpr std::string_view topPrefix = "-top=";
+    constexpr std::string_view sourcePrefix = "-source=";
+    constexpr std::string_view stateTracePrefix = "-state-trace=";
+    constexpr std::string_view sketchPhasesPrefix = "-sketch-phases=";
+    constexpr std::string_view portableScenariosPrefix = "-portable-scenarios=";
+    constexpr std::string_view coldFloorPrefix = "-cold-floor=";
+    constexpr std::string_view threadsPrefix = "-threads=";
     constexpr std::string_view guideUsePrefix = "-guide-use=";
     constexpr std::string_view targetThreadsPrefix = "-target-threads=";
     constexpr std::string_view ccdCountPrefix = "-ccd-count=";
 
     std::string top;
-    bool predefined = false;
+    std::optional<GuidePassSource> explicitSource;
+    BoolDiffOptions boolDiff{};
+    bool seenSketchPhases = false;
+    bool seenPortableScenarios = false;
+    bool seenColdFloor = false;
+    bool seenThreads = false;
     std::optional<GuideUse> explicitGuideUse;
     TargetTopology targetTopology{};
     bool seenTargetThreads = false;
@@ -223,8 +285,55 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     for (const auto argument : arguments) {
         if (argument.starts_with(topPrefix) && argument.size() > topPrefix.size() && top.empty()) {
             top = argument.substr(topPrefix.size());
-        } else if (argument == "-source=predefined" && !predefined) {
-            predefined = true;
+        } else if (argument.starts_with(sourcePrefix) && !explicitSource) {
+            const auto src = argument.substr(sourcePrefix.size());
+            if (src == "predefined") {
+                explicitSource = GuidePassSource::Predefined;
+            } else if (src == "bool-diff") {
+                explicitSource = GuidePassSource::BoolDiff;
+            } else {
+                error = std::string(passName) + " requires -source=predefined|bool-diff";
+                return nullptr;
+            }
+        } else if (argument.starts_with(stateTracePrefix)) {
+            WeightedTraceSpec spec;
+            if (!parseWeightedTrace(argument.substr(stateTracePrefix.size()), spec)) {
+                error = std::string(passName) + " invalid -state-trace=PATH[:WEIGHT]";
+                return nullptr;
+            }
+            boolDiff.traces.push_back(std::move(spec));
+        } else if (argument.starts_with(sketchPhasesPrefix) && !seenSketchPhases) {
+            std::size_t n = 0;
+            if (!parseSize(argument.substr(sketchPhasesPrefix.size()), n) || n == 0 || n > 65536) {
+                error = std::string(passName) + " requires -sketch-phases in 1..65536";
+                return nullptr;
+            }
+            boolDiff.sketchPhases = n;
+            seenSketchPhases = true;
+        } else if (argument.starts_with(portableScenariosPrefix) && !seenPortableScenarios) {
+            std::size_t n = 0;
+            if (!parseSize(argument.substr(portableScenariosPrefix.size()), n) || n > 256) {
+                error = std::string(passName) + " requires -portable-scenarios to be an integer in 0..256";
+                return nullptr;
+            }
+            boolDiff.portableScenarios = n;
+            seenPortableScenarios = true;
+        } else if (argument.starts_with(coldFloorPrefix) && !seenColdFloor) {
+            double f = 0.0;
+            if (!parseDoubleStrict(argument.substr(coldFloorPrefix.size()), f) || f < 0.0 || f > 1.0) {
+                error = std::string(passName) + " requires -cold-floor in [0, 1]";
+                return nullptr;
+            }
+            boolDiff.coldFloor = f;
+            seenColdFloor = true;
+        } else if (argument.starts_with(threadsPrefix) && !seenThreads) {
+            std::size_t t = 0;
+            if (!parseSize(argument.substr(threadsPrefix.size()), t) || t == 0 || t > 256) {
+                error = std::string(passName) + " requires -threads in 1..256";
+                return nullptr;
+            }
+            boolDiff.threads = t;
+            seenThreads = true;
         } else if (argument.starts_with(guideUsePrefix) && !explicitGuideUse) {
             const auto mode = argument.substr(guideUsePrefix.size());
             if (mode == "placement-only") {
@@ -253,10 +362,30 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
             seenCcdCount = true;
         } else {
             error = std::string(passName) +
-                    " accepts -top=NAME, -source=predefined, -target-threads=N, -ccd-count=C "
+                    " accepts -top=NAME, -source=predefined|bool-diff, -state-trace=PATH[:WEIGHT], "
+                    "-sketch-phases=N, -portable-scenarios=N, -cold-floor=F, -threads=N, -target-threads=N, -ccd-count=C "
                     "and -guide-use=placement-only|full";
             return nullptr;
         }
+    }
+
+    GuidePassSource source = GuidePassSource::None;
+    if (explicitSource) {
+        source = *explicitSource;
+    } else if (!boolDiff.traces.empty()) {
+        source = GuidePassSource::BoolDiff;
+    }
+
+    if (source != GuidePassSource::BoolDiff &&
+        (!boolDiff.traces.empty() || seenSketchPhases || seenPortableScenarios || seenColdFloor || seenThreads)) {
+        error = std::string(passName) +
+                " accepts -state-trace, -sketch-phases, -portable-scenarios, -cold-floor and -threads only with -source=bool-diff";
+        return nullptr;
+    }
+    if (source == GuidePassSource::BoolDiff && boolDiff.traces.empty()) {
+        error = std::string(passName) +
+                " with -source=bool-diff requires at least one -state-trace=PATH[:WEIGHT]";
+        return nullptr;
     }
 
     if ((seenCcdCount && !seenTargetThreads) || targetTopology.simThreads % targetTopology.ccdCount) {
@@ -265,7 +394,8 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     }
     if (seenTargetThreads)
         targetTopology.coresPerCcd = targetTopology.simThreads / targetTopology.ccdCount;
-    return std::make_unique<GuideModelPass>(std::move(top), predefined, explicitGuideUse, targetTopology);
+    return std::make_unique<GuideModelPass>(std::move(top), source, std::move(boolDiff),
+                                            explicitGuideUse, targetTopology);
 }
 
 } // namespace wolvrix::lib::transform::guide

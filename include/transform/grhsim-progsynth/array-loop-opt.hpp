@@ -94,6 +94,36 @@ struct ArrayLoopOptStats {
     std::size_t p13CamModeBLanes = 0;
     std::size_t p13FrameDotOrTrees = 0;
     std::size_t p13FrameDotOrTerms = 0;
+    // Phase-15 Wave 15B (`P15E-1` PLA/Multi-Slice Word Decode, `P15E-2` Array-Mux Proj / Balanced Prio /
+    // Piecewise BitPack / Hoisted Small-Port CAM, `P15E-3` Same-Depth SubBlock & Record Bit-Plane SLP,
+    // `P15E-4` Tiled Wide-Byte Masked Copy)
+    std::size_t p15PlaDecodeRuns = 0;
+    std::size_t p15PlaDecodeLanes = 0;
+    std::size_t p15ArrayMuxChains = 0;
+    std::size_t p15ArrayMuxArraysElim = 0;
+    std::size_t p15ScalarPrioTrees = 0;
+    std::size_t p15ScalarPrioStages = 0;
+    std::size_t p15PiecewisePackRuns = 0;
+    std::size_t p15PiecewisePackWords = 0;
+    std::size_t p15GuardedSubBlocks = 0;
+    std::size_t p15RecordSlpBatches = 0;
+    std::size_t p15RecordSlpInstances = 0;
+    std::size_t p15TiledByteCopyRuns = 0;
+    std::size_t p15TiledByteCopyElems = 0;
+    // Wave 16 Tier 1B-M2 (`-gen-progsynth-w16-guarded-cone`, default ON):
+    // Multi-Output & Aggregate Guarded Cone Specialization, High-Fanout Publish Guard,
+    // and Same-Predicate `grh_sh_out_` / `if` Block Fusion.
+    std::size_t w16GuardedCones = 0;
+    std::size_t w16GuardedMode1A = 0;
+    std::size_t w16GuardedMode1B = 0;
+    std::size_t w16GuardedOutputs = 0;
+    std::size_t w16GuardedMffcStmts = 0;
+    std::size_t w16FanoutGuards = 0;
+    std::size_t w16FanoutOrBytes = 0;
+    std::size_t w16ShannonFusions = 0;
+    std::size_t w16ShannonBlocksFused = 0;
+    std::size_t w16IfFusions = 0;
+    std::size_t w16IfBlocksFused = 0;
 };
 
 // Optimize unrolled contiguous row-OR and masked/guarded state-array update loops

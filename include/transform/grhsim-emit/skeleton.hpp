@@ -101,6 +101,7 @@ struct Skeleton {
     bool waveform = false;
     std::vector<SampleObject> sampleObjects;
     std::optional<BackdoorPlan> backdoor;
+    std::optional<StateTracePlan> stateTrace;
     const core::Graph* provenanceGraph = nullptr;
     std::vector<core::detail::FirrtlProvenance> nodeProvenance;
     std::vector<partition::NodeId> computeProvenanceSlots;

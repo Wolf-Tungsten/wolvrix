@@ -11,9 +11,11 @@
 #include "transform/pass_factory.hpp"
 
 #include "grhsim_partition_interpreter.hpp"
+#include "grhsim_state_fixture.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <ranges>
@@ -87,6 +89,13 @@ void checkSimplifyOptions()
     require(!parse("grhsim-simplify-two-state-map", {"-all-graphs", "-simplify-leaves", "-logic-domain=4state"}),
             "accepted four-state leaf processing");
     require(!parse("grhsim-simplify-cheapen", {"-compact-sparse", "-compact-sparse"}), "accepted duplicate compaction");
+    require(parse("grhsim-simplify-state", {"-bitplanes=1"}) != nullptr, "valid bitplanes option rejected");
+    require(parse("grhsim-simplify-state", {"-bitplanes=1", "-groups=1"}) != nullptr,
+            "bitplanes with write-group annotation rejected");
+    require(!parse("grhsim-simplify-state", {"-bitplanes=1", "-coalesce=1"}),
+            "accepted conflicting state rewrite with -bitplanes=1");
+    require(!parse("grhsim-simplify-state", {"-bitplanes=1", "-unread-pairs=1"}),
+            "accepted conflicting -unread-pairs=1 with -bitplanes=1");
 }
 
 void checkParallelDemands()
@@ -619,66 +628,346 @@ void checkOptimizations()
     }
 }
 
-struct StateFixture {
-    inline static const LogicalType bit{ValueType::Logic, 1, false, LogicDomain::TwoState, {}};
-    inline static const LogicalType byte{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+using grhsim_test::StateFixture;
 
-    explicit StateFixture(Design& design) : graph(design.createGraph("dut"))
+void checkBitplanes()
+{
+    for (const int width : {8, 17, 64}) {
+        for (const bool reject : {false, true}) {
+            Design design;
+            StateFixture f(design);
+            auto& g = f.graph;
+            const LogicalType word{ValueType::Logic, width, false, LogicDomain::TwoState, {}};
+            const auto a = f.input("a", word), b = f.input("b", word);
+            const auto clk = f.input("clk"), en = f.input("en");
+            std::vector<std::string> expected;
+            for (int j = width - 1; j >= 0; --j) {
+                const auto name = "q" + std::to_string(j);
+                expected.push_back(name);
+                f.reg(name, j == width - 1 ? "1'b1" : "1'b0", f.bit);
+                const auto q = g.createTemporaryValue(f.bit);
+                g.setAttr(f.op(grh::op::registerReadPort, "r" + name, {}, q), "regSymbol", name);
+                g.bindOutputPort(name, q);
+                const auto slice = [&](ValueId src, std::string tag, int64_t bit) {
+                    const auto value = g.createTemporaryValue(f.bit);
+                    const auto op = f.op(grh::op::sliceStatic, tag + name, {src}, value);
+                    g.setAttr(op, "sliceStart", bit);
+                    g.setAttr(op, "sliceEnd", bit);
+                    return value;
+                };
+                const auto x = slice(a, "x", j);
+                const auto y = slice(b, "y", reject && !j ? 1 : j);
+                const auto d = g.createTemporaryValue(f.bit);
+                f.op(grh::op::bitXor, "d" + name, {x, y}, d);
+                f.write("w" + name, name, 0, {en, d, clk});
+                if (j == 3) {
+                    expected.push_back("gap");
+                    f.reg("gap");
+                    f.read("gap");
+                    f.write("wg", "gap", 0, {en, f.input("extra", f.byte), clk});
+                }
+            }
+            run(design, "grhsim-simplify-import");
+            run(design, "grhsim-simplify-normalize");
+            const auto apply = [&] {
+                return run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+                    "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+                    "-unread=0", "-groups=0"}, 1, false);
+            };
+            apply();
+            run(design, "grhsim-simplify-verify");
+            const auto order = g.metadata("grhsim.bitplane.order");
+            require(order.has_value() == !reject, "lane match");
+            if (reject) continue;
+            require(std::get<std::vector<std::string>>(*order) == expected, "logical order");
+            unsigned planes = 0;
+            for (auto op : g.operations()) {
+                auto v = readAttribute<std::vector<std::string>>(g, op, "grhsim.bitplane.names");
+                if (!v) continue;
+                ++planes;
+                require(v->size() == std::size_t(width), "plane width");
+                for (int j = 0; j < width; ++j)
+                    require((*v)[j] == "q" + std::to_string(j), "lane order");
+                require(grh::stateInitSpec(g, op).front().value ==
+                    std::to_string(width) + "'d" + std::to_string(uint64_t{1} << (width - 1)), "plane init");
+            }
+            require(planes == 1 && !apply(), "bitplane pass idempotence");
+        }
+    }
+}
+
+void checkBitplanesExtended()
+{
+    // 1. Multi-writer (3 ordered ports: one-hot eq decoder + masked clear + sync reset),
+    //    uniform-select mux, nested binary concat tree, and inverted-leaf reductions.
     {
-        design.markAsTop("dut");
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        constexpr int W = 16;
+        const LogicalType word16{ValueType::Logic, W, false, LogicDomain::TwoState, {}};
+        const LogicalType addr5{ValueType::Logic, 5, false, LogicDomain::TwoState, {}};
+        const auto clk = f.input("clk");
+        const auto we = f.input("we");
+        const auto clr = f.input("clr");
+        const auto rst = f.input("rst");
+        const auto mode = f.input("mode");
+        const auto waddr = f.input("waddr", addr5);
+        const auto din = f.input("din", word16);
+        const auto clrMask = f.input("clr_mask", word16);
+        const auto zero = f.literal("z1", f.bit, "1'b0");
+
+        std::vector<ValueId> qVals(W);
+        std::vector<ValueId> nqVals(W);
+        for (int k = 0; k < W; ++k) {
+            const auto name = "mod0$entries_" + std::to_string(k) + "_v";
+            f.reg(name, (k & 1) ? "1'b1" : "1'b0", f.bit);
+            const auto q = g.createTemporaryValue(f.bit);
+            g.setAttr(f.op(grh::op::registerReadPort, "rq_" + std::to_string(k), {}, q), "regSymbol", name);
+            qVals[k] = q;
+
+            const auto nq = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitNot, "nq_" + std::to_string(k), {q}, nq);
+            nqVals[k] = nq;
+
+            // One-hot enable: we & (waddr == k)
+            const auto ck = f.literal("ck_" + std::to_string(k), addr5, "5'd" + std::to_string(k));
+            const auto eqk = g.createTemporaryValue(f.bit);
+            f.op(grh::op::eq, "eq_" + std::to_string(k), {waddr, ck}, eqk);
+            const auto en0 = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitAnd, "en0_" + std::to_string(k), {we, eqk}, en0);
+
+            // Data: mux(mode, din[k], ~q_k)
+            const auto db = g.createTemporaryValue(f.bit);
+            const auto sOp = f.op(grh::op::sliceStatic, "sd_" + std::to_string(k), {din}, db);
+            g.setAttr(sOp, "sliceStart", int64_t{k});
+            g.setAttr(sOp, "sliceEnd", int64_t{k});
+            const auto d0 = g.createTemporaryValue(f.bit);
+            f.op(grh::op::mux, "dm_" + std::to_string(k), {mode, db, nq}, d0);
+
+            // Masked clear enable: clr & clrMask[k]
+            const auto cb = g.createTemporaryValue(f.bit);
+            const auto scOp = f.op(grh::op::sliceStatic, "sc_" + std::to_string(k), {clrMask}, cb);
+            g.setAttr(scOp, "sliceStart", int64_t{k});
+            g.setAttr(scOp, "sliceEnd", int64_t{k});
+            const auto en1 = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitAnd, "en1_" + std::to_string(k), {clr, cb}, en1);
+
+            f.write("w0_" + std::to_string(k), name, 0, {en0, d0, clk});
+            f.write("w1_" + std::to_string(k), name, 1, {en1, zero, clk});
+            f.write("w2_" + std::to_string(k), name, 2, {rst, zero, clk});
+        }
+
+        // Nested binary concat tree (MSB-first) assembling q15..q0
+        std::vector<ValueId> level = qVals;
+        int catIdx = 0;
+        while (level.size() > 1) {
+            std::vector<ValueId> next;
+            for (std::size_t i = 0; i < level.size(); i += 2) {
+                const int32_t nw = g.valueWidth(level[i]) + g.valueWidth(level[i + 1]);
+                const LogicalType ty{ValueType::Logic, nw, false, LogicDomain::TwoState, {}};
+                const auto v = g.createTemporaryValue(ty);
+                f.op(grh::op::concat, "cat_" + std::to_string(catIdx++), {level[i + 1], level[i]}, v);
+                next.push_back(v);
+            }
+            level = std::move(next);
+        }
+        g.bindOutputPort("packed_out", level.front());
+
+        // Forward reduction trees: any_hi = OR(q8..q15), all_empty = AND(~q0..~q15)
+        ValueId anyHi = qVals[8];
+        for (int k = 9; k < W; ++k) {
+            const auto v = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitOr, "or_" + std::to_string(k), {anyHi, qVals[k]}, v);
+            anyHi = v;
+        }
+        g.bindOutputPort("any_hi", anyHi);
+
+        ValueId allEmpty = nqVals[0];
+        for (int k = 1; k < W; ++k) {
+            const auto v = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitAnd, "and_" + std::to_string(k), {allEmpty, nqVals[k]}, v);
+            allEmpty = v;
+        }
+        g.bindOutputPort("all_empty", allEmpty);
+
+        run(design, "grhsim-simplify-import");
+        run(design, "grhsim-simplify-normalize");
+        const auto apply = [&] {
+            return run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+                "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+                "-unread=0", "-groups=0"}, 1, false);
+        };
+        require(apply(), "Expected multi-writer bitplane transpose to trigger");
+        run(design, "grhsim-simplify-fold", {"-require-dead-operation"});
+        run(design, "grhsim-simplify-verify");
+
+        unsigned decls = 0, unmaskedW = 0, maskedW = 0, shls = 0, eqs = 0, concats = 0, redOrs = 0;
+        std::vector<int64_t> orders;
+        for (const auto op : g.operations()) {
+            const auto k = g.opKind(op);
+            if (k == grh::op::registerDecl) ++decls;
+            else if (k == sim::op::registerWritePort) {
+                ++unmaskedW;
+                orders.push_back(readAttribute<int64_t>(g, op, "writerOrder").value_or(-1));
+            } else if (k == sim::op::registerWriteMaskPort) {
+                ++maskedW;
+                orders.push_back(readAttribute<int64_t>(g, op, "writerOrder").value_or(-1));
+            } else if (k == grh::op::shl) ++shls;
+            else if (k == grh::op::eq) ++eqs;
+            else if (k == grh::op::concat) ++concats;
+            else if (k == grh::op::reduceOr) ++redOrs;
+        }
+        std::ranges::sort(orders);
+        require(decls == 1, "Expected 16 multi-writer bits packed into 1 registerDecl");
+        require(unmaskedW == 1 && maskedW == 2, "Expected 1 unmasked (reset) + 2 masked writers");
+        require(orders == std::vector<int64_t>({0, 1, 2}), "writerOrder 0,1,2 must be preserved");
+        require(shls >= 1 && eqs == 0, "Expected one-hot eq(waddr, k) collapsed to shl");
+        require(concats == 0, "Expected nested binary concat tree collapsed directly to packed read");
+        require(redOrs >= 3, "Expected reduceOr for 2 masked enables + forward reductions");
+        require(!apply(), "Multi-writer bitplane pass must be strictly idempotent");
     }
 
-    OperationId op(OperationKind kind, std::string_view name, std::initializer_list<ValueId> inputs,
-                   ValueId result = {})
+    // 2. Scope isolation: identical cohorts in `modA` and `modB` MUST NOT merge across scopes.
     {
-        const auto id = graph.createOperation(kind, graph.internSymbol(name));
-        for (const auto input : inputs) graph.addOperand(id, input);
-        if (result) graph.addResult(id, result);
-        return id;
+        Design design;
+        StateFixture f(design);
+        auto& g = f.graph;
+        const LogicalType word8{ValueType::Logic, 8, false, LogicDomain::TwoState, {}};
+        const auto clk = f.input("clk"), en = f.input("en");
+        const auto a = f.input("a", word8), b = f.input("b", word8);
+        for (const char* scope : {"modA", "modB"}) {
+            for (int k = 0; k < 8; ++k) {
+                const auto name = std::string(scope) + "$r_" + std::to_string(k);
+                f.reg(name, "1'b0", f.bit);
+                const auto q = g.createTemporaryValue(f.bit);
+                g.setAttr(f.op(grh::op::registerReadPort, "rd_" + name, {}, q), "regSymbol", name);
+                g.bindOutputPort(std::string(scope) + "_o" + std::to_string(k), q);
+                const auto sa = g.createTemporaryValue(f.bit);
+                const auto opA = f.op(grh::op::sliceStatic, "sa_" + name, {a}, sa);
+                g.setAttr(opA, "sliceStart", int64_t{k});
+                g.setAttr(opA, "sliceEnd", int64_t{k});
+                const auto sb = g.createTemporaryValue(f.bit);
+                const auto opB = f.op(grh::op::sliceStatic, "sb_" + name, {b}, sb);
+                g.setAttr(opB, "sliceStart", int64_t{k});
+                g.setAttr(opB, "sliceEnd", int64_t{k});
+                const auto d = g.createTemporaryValue(f.bit);
+                f.op(grh::op::bitXor, "dx_" + name, {sa, sb}, d);
+                f.write("wr_" + name, name, 0, {en, d, clk});
+            }
+        }
+        run(design, "grhsim-simplify-import");
+        run(design, "grhsim-simplify-normalize");
+        run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+            "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+            "-unread=0", "-groups=0"}, 1, false);
+        run(design, "grhsim-simplify-verify");
+        unsigned planes = 0;
+        for (const auto op : g.operations()) {
+            const auto names = readAttribute<std::vector<std::string>>(g, op, "grhsim.bitplane.names");
+            if (!names) continue;
+            ++planes;
+            require(names->size() == 8, "Each scope must form its own 8-bit plane, never merged across scopes");
+        }
+        require(planes == 2, "Expected 2 isolated 8-bit planes for modA and modB");
     }
+}
 
-    ValueId input(std::string_view name, const LogicalType& type = bit)
-    {
-        const auto id = graph.createValue(graph.internSymbol(name), type);
-        graph.bindInputPort(name, id);
-        return id;
+void checkBitplaneMixedSortAndRepeatStateFreeze()
+{
+    // Regression for Astra P0-03 (strict weak ordering when mixing indexed and unindexed
+    // 1-bit registers in the same scope) and P1-04 (second grhsim-simplify-state invocation
+    // must not remove/orphan logical states recorded in grhsim.bitplane.order).
+    Design design;
+    StateFixture f(design);
+    auto& g = f.graph;
+    const auto clk = f.input("clk"), en = f.input("en");
+    const auto zero = f.literal("zero", f.bit, "1'b0");
+    // Mix indexed (r_0..r_9) and unindexed (alpha, beta, gamma) registers, plus an unused
+    // register that a second simplify-state pass would try to delete if unguarded.
+    const std::vector<std::string> names = {
+        "r_0", "alpha", "r_1", "beta", "r_2", "gamma", "r_3", "r_4",
+        "r_5", "delta", "r_6", "r_7", "r_8", "r_9", "eps", "zeta"
+    };
+    for (std::size_t idx = 0; idx < names.size(); ++idx) {
+        const auto& name = names[idx];
+        f.reg(name, "1'b0", f.bit);
+        const auto q = g.createTemporaryValue(f.bit);
+        g.setAttr(f.op(grh::op::registerReadPort, "rd_" + name, {}, q), "regSymbol", name);
+        const auto d = g.createTemporaryValue(f.bit);
+        f.op(grh::op::bitNot, "inv_" + name, {q}, d);
+        f.write("wr_" + name, name, 0, {en, d, clk});
+        if (idx % 2 == 0) g.bindOutputPort("o_" + name, q);
     }
+    // Add an extra constant-driven 1-bit state that would be folded on a second pass if not frozen.
+    f.reg("const_orphan", "1'b0", f.bit);
+    const auto cq = g.createTemporaryValue(f.bit);
+    g.setAttr(f.op(grh::op::registerReadPort, "rd_const_orphan", {}, cq), "regSymbol", "const_orphan");
+    f.write("wr_const_orphan", "const_orphan", 0, {en, zero, clk});
+    g.bindOutputPort("o_const_orphan", cq);
 
-    ValueId literal(std::string_view name, const LogicalType& type, std::string bits)
-    {
-        const auto id = graph.createTemporaryValue(type);
-        graph.setAttr(op(grh::op::constant, name, {}, id), "constValue", std::move(bits));
-        return id;
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+        "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+        "-unread=0", "-groups=0"}, 1, false);
+    require(g.metadata("grhsim.bitplane.order").has_value(), "Expected grhsim.bitplane.order metadata");
+    // Re-running grhsim-simplify-state with all state rewrites enabled must keep grhsim.bitplane.order valid.
+    run(design, "grhsim-simplify-state", {"-bitplanes=1"}, 1, false);
+    run(design, "grhsim-simplify-verify");
+}
+
+void checkLocalBitplaneRecovery()
+{
+    // Static reader-boundary isolation (internal vs output-cone vs event-clock gate)
+    // and strict 16-lane masked width bound without external warm-start profiles.
+    Design design;
+    StateFixture f(design);
+    auto& g = f.graph;
+    const LogicalType word{ValueType::Logic, 32, false, LogicDomain::TwoState, {}};
+    const auto clk = f.input("clk"), reset = f.input("reset"), mask = f.input("mask", word);
+    const auto zero = f.literal("zero", f.bit, "1'b0");
+    for (int bank = 0; bank < 3; ++bank) {
+        for (int k = 0; k < 32; ++k) {
+            const auto name = "q_" + std::to_string(bank * 32 + k);
+            f.reg(name, "1'b0", f.bit);
+            const auto q = g.createTemporaryValue(f.bit), en = g.createTemporaryValue(f.bit);
+            g.setAttr(f.op(grh::op::registerReadPort, "r" + name, {}, q), "regSymbol", name);
+            const auto slice = f.op(grh::op::sliceStatic, "s" + name, {mask}, en);
+            g.setAttr(slice, "sliceStart", int64_t{k});
+            g.setAttr(slice, "sliceEnd", int64_t{k});
+            const auto next = g.createTemporaryValue(f.bit);
+            f.op(grh::op::bitNot, "n" + name, {q}, next);
+            f.write("w" + name, name, 0, {en, next, clk});
+            f.write("z" + name, name, 1, {reset, zero, clk});
+            if (bank == 1) g.bindOutputPort("out" + name, q);
+            if (bank == 2) {
+                const auto sink = "sink" + name;
+                f.reg(sink, "1'b0", f.bit);
+                f.write("w" + sink, sink, 0, {reset, zero, q});
+            }
+        }
     }
-
-    OperationId reg(std::string_view name, std::string initial = "8'h00", const LogicalType& type = byte)
-    {
-        const auto id = op(grh::op::registerDecl, name, {});
-        grh::setStateLogicalType(graph, id, type);
-        grh::setStateInitSpec(graph, id, {{grh::InitKind::Constant, std::move(initial)}});
-        return id;
+    run(design, "grhsim-simplify-import");
+    run(design, "grhsim-simplify-normalize");
+    setenv("GRHSIM_WARMSTART_ISLAND_ASSIGN", "missing-profile", 1);
+    run(design, "grhsim-simplify-state", {"-bitplanes=1", "-coalesce=0",
+        "-self-hold=0", "-identity=0", "-invariant=0", "-duplicate=0", "-split-arrays=0",
+        "-unread=0", "-groups=0"}, 1, false);
+    unsetenv("GRHSIM_WARMSTART_ISLAND_ASSIGN");
+    run(design, "grhsim-simplify-verify");
+    std::array<unsigned, 3> fields{};
+    for (auto op : g.operations()) {
+        const auto names = readAttribute<std::vector<std::string>>(g, op, "grhsim.bitplane.names");
+        if (!names) continue;
+        const auto bank = std::stoul(names->front().substr(2)) / 32;
+        for (const auto& name : *names)
+            require(std::stoul(name.substr(2)) / 32 == bank, "mixed reader masks");
+        require(names->size() == 16, "unsafe masked width");
+        fields.at(bank) += names->size();
     }
-
-    ValueId read(std::string_view name, std::initializer_list<ValueId> indices = {}, bool output = true)
-    {
-        const auto id = graph.createTemporaryValue(byte);
-        const auto kind = indices.size() ? grh::op::registerReadArrayPort : grh::op::registerReadPort;
-        graph.setAttr(op(kind, std::string(name) + "_read", indices, id), "regSymbol", std::string(name));
-        if (output) graph.bindOutputPort(name, id);
-        return id;
-    }
-
-    void write(std::string_view name, std::string_view state, int64_t order,
-               std::initializer_list<ValueId> operands, OperationKind kind = grh::op::registerWritePort)
-    {
-        const auto id = op(kind, name, operands);
-        graph.setAttr(id, "regSymbol", std::string(state));
-        graph.setAttr(id, "writerOrder", order);
-        graph.setAttr(id, "eventEdge", std::vector<std::string>{"posedge"});
-    }
-
-    Graph& graph;
-};
+    require(fields == std::array<unsigned, 3>{32, 32, 32}, "lost masked bank");
+}
 
 void checkPackedRegisters()
 {
@@ -2679,6 +2968,10 @@ int main()
         checkHierarchicalSimplification();
         checkElimination();
         checkPackedRegisters();
+        checkBitplanes();
+        checkBitplanesExtended();
+        checkBitplaneMixedSortAndRepeatStateFreeze();
+        checkLocalBitplaneRecovery();
         checkBooleanMux();
         checkDecoderReductions();
         checkPackedMaskedWords();

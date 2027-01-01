@@ -38,6 +38,6 @@ bool optimizeStateDeclarations(core::Graph&, std::size_t, const StateOptions&, b
 bool optimizeStateWrites(core::Graph&, std::size_t, const StateOptions&, bool, StateStats&,
                          std::span<const core::OperationId> writers);
 bool foldClockGates(core::Graph&, const StateOptions&, StateStats&, std::span<const core::OperationId> operations);
-bool packNarrowStates(core::Graph&, std::size_t, bool, StateIndex&);
+bool packNarrowStates(core::Graph&, std::size_t, bool, StateIndex&, bool planes = false);
 } // namespace wolvrix::lib::transform::simplify
 #endif

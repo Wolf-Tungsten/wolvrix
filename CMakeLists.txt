@@ -147,6 +147,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/two-state-map.cpp
     lib/transform/grhsim-simplify/shape-rules.cpp
     lib/transform/grhsim-simplify/state-declarations.cpp
+    lib/transform/grhsim-simplify/bitplane-transpose.cpp
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-simplify/assembly-rewrite.cpp
     lib/transform/grhsim-simplify/canonical.cpp
@@ -161,6 +162,8 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-partition/cones.cpp
     lib/transform/grhsim-partition/demand.cpp
     lib/transform/grhsim-partition/state-cut.cpp
+    lib/transform/grhsim-partition/static-predef.cpp
+    lib/transform/grhsim-partition/static-activity.cpp
     lib/transform/grhsim-partition/events.cpp
     lib/transform/grhsim-partition/verify-events.cpp
     lib/transform/grhsim-partition/verify-events-order.cpp
@@ -679,6 +682,21 @@ target_link_libraries(grhsim-mtask-schedule-test PRIVATE wolvrix-lib)
 target_compile_definitions(grhsim-mtask-schedule-test PRIVATE
     WOLVRIX_GRHSIM_MTASK_ARTIFACT_DIR="${CMAKE_BINARY_DIR}/artifacts/grhsim-mtask")
 register_test_exe(grhsim-mtask-schedule-test)
+
+add_executable(grhsim-static-predef-test tests/transform/test_grhsim_static_predef.cpp)
+target_link_libraries(grhsim-static-predef-test PRIVATE wolvrix-lib)
+register_test_exe(grhsim-static-predef-test)
+
+add_executable(grhsim-native-km1-test tests/transform/test_grhsim_native_km1.cpp)
+target_link_libraries(grhsim-native-km1-test PRIVATE wolvrix-lib)
+target_include_directories(grhsim-native-km1-test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/lib/transform/grhsim-partition)
+register_test_exe(grhsim-native-km1-test)
+
+add_executable(grhsim-bitplane-exec tests/emit/test_grhsim_bitplane_exec.cpp)
+target_link_libraries(grhsim-bitplane-exec PRIVATE wolvrix-lib)
+target_compile_definitions(grhsim-bitplane-exec PRIVATE WOLVRIX_BITPLANE_ARTIFACTS="${CMAKE_BINARY_DIR}/artifacts")
+register_test_exe(grhsim-bitplane-exec)
 
 add_executable(grhsim-guard-exec tests/emit/test_grhsim_guard_exec.cpp)
 target_link_libraries(grhsim-guard-exec PRIVATE wolvrix-lib)

@@ -2,6 +2,11 @@
 #include "transform/grhsim-progsynth/array-loop-opt.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "transform/grhsim-progsynth/idiom-emit.hpp"
+#include "transform/grhsim-progsynth/p11-wave.hpp"
+#include "transform/grhsim-progsynth/p12-wave.hpp"
+#include "transform/grhsim-progsynth/p13-wave.hpp"
+#include "transform/grhsim-progsynth/p15-wave.hpp"
+#include "transform/grhsim-progsynth/p16-wave.hpp"
 #include "transform/grhsim-progsynth/segment-tile.hpp"
 
 #include <cassert>
@@ -440,6 +445,7 @@ void testArrayLoopOptEndToEnd() {
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 #include <unistd.h>
 )";
@@ -940,6 +946,7 @@ void testP6EM6BTransformsEndToEnd() {
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 )";
     callerSrc += std::string(progsynth::kProgsynthRuntimeHeader) + "\n";
@@ -1209,6 +1216,7 @@ grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 static inline std::uint64_t scalarActivityMask(std::uint64_t b) { return b; }
 )";
@@ -1604,6 +1612,7 @@ grh_state_4[static_cast<std::size_t>(p.f2) + 2U] = grh_c2;
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 static inline std::uint64_t scalarActivityMask(std::uint64_t b) { return b; }
 struct Sync {
@@ -2079,6 +2088,7 @@ void testP8Wave2TransformsEndToEnd() {
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 struct SharedParams { std::uint32_t f0; std::uint32_t f1; };
 struct Frame { std::uint8_t grh_locals_5[256]{}; };
@@ -2573,6 +2583,7 @@ void testP9WaveTransformsEndToEnd() {
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 namespace grh_runtime {
 template <std::size_t N, typename T>
@@ -3288,6 +3299,7 @@ if ((grh_shadow_0[1] != 0) | (grh_shadow_0[2] != 0)) {
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 namespace grh_runtime {
 inline std::uint64_t loadBitIntLimb(std::uint64_t w, std::size_t byteOffset) noexcept { return byteOffset == 0U ? w : 0ULL; }
@@ -3534,7 +3546,8 @@ void testP12WaveTransformsEndToEnd() {
 
     const std::string origP12 = joinFn(fnP12);
     std::vector<emit::ModelFunction> fns{fnP12};
-    const auto stats = progsynth::optimizeNodeFunctions(fns, {"grh_shadow_0"});
+    const auto stats = progsynth::optimizeNodeFunctions(
+        fns, {"grh_shadow_0", "grh_storage_10", "grh_storage_11", "grh_storage_12", "grh_storage_13", "grh_storage_14"});
 
     // Expect: 5 P12E-1 bulkFuse runs (35+32+40+19+16 = 142 elems; case 5 falls back to FillOnly preserving memcmp/memcpy!),
     //         2 P12E-2 biBytePub runs (40+36 = 76 elems)!
@@ -3564,6 +3577,7 @@ void testP12WaveTransformsEndToEnd() {
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <type_traits>
 #include <sys/mman.h>
 namespace grh_runtime {
 template <typename T>
@@ -3764,9 +3778,301 @@ int main() {
     PS_CHECK(std::system(command.c_str()) == 0);
 }
 
+void testWideSoundnessDefenseInDepth() {
+    // 1. P11 wide-publish scalar condition >8-bit (`0x0100U` must treat cond != 0 as true, NOT truncate to 0!)
+    emit::ModelFunction p11Fn;
+    p11Fn.name = "compute_node_60002";
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        const auto idx = std::to_string(lane);
+        p11Fn.statements.emplace_back(
+            "{\nauto next = static_cast<std::uint16_t>((__builtin_unpredictable((grh_wide_cond != 0)) ? "
+            "grh_storage_10[" + idx + "] : grh_storage_11[" + idx + "]));\n"
+            "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_16[" + idx + "]);\n"
+            "grh_storage_16[" + idx + "] = next;\n}");
+    }
+    progsynth::ArrayLoopOptStats p11Stats;
+    std::size_t uid = 0;
+    PS_CHECK(progsynth::p11_detail::runWideVectorPublishPass(p11Fn.statements, p11Stats, uid, false));
+    PS_CHECK(p11Stats.p11WideVecPubRuns == 1);
+
+    // 2. P13 CAM Mode B wide-tag (`uint16_t` `0x79de` vs `0x29de`) `if constexpr (sizeof == 1U)` fallback!
+    emit::ModelFunction camFn;
+    camFn.name = "compute_node_60003";
+    std::string decls;
+    for (unsigned lane = 0; lane < 8; ++lane)
+        decls += "std::uint8_t grh_eq_" + std::to_string(lane) + "{};\n";
+    camFn.statements.emplace_back(std::move(decls));
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        const auto idx = std::to_string(lane);
+        camFn.statements.emplace_back(
+            "grh_eq_" + idx + " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_storage_20[" + idx +
+            "]) == static_cast<std::uint32_t>(grh_req)));");
+        camFn.statements.emplace_back(
+            "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_eq_" + idx +
+            ") & static_cast<std::uint32_t>(grh_storage_21[" + idx + "])));\n"
+            "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_22[" + idx + "]);\n"
+            "grh_storage_22[" + idx + "] = next;\n}");
+    }
+    progsynth::ArrayLoopOptStats camStats;
+    PS_CHECK(progsynth::p13_detail::runCamModeBPass(camFn.statements, camStats, uid));
+    PS_CHECK(camStats.p13CamModeBRuns == 1);
+
+    // 3. W16 same-predicate plain-if fusion smoke check (`-gen-progsynth-w16-guarded-cone` default ON)
+    emit::ModelFunction w16Fn;
+    w16Fn.name = "compute_node_60004";
+    w16Fn.statements.emplace_back("if ((grh_gate != 0U)) {\n    grh_out0 = 1U;\n}");
+    w16Fn.statements.emplace_back("if ((grh_gate != 0U)) {\n    grh_out1 = 2U;\n}");
+    progsynth::ArrayLoopOptStats w16Stats;
+    PS_CHECK(progsynth::w16_detail::runW16GuardedConePasses(w16Fn.statements, w16Stats, uid));
+    PS_CHECK(w16Stats.w16IfFusions == 1 && w16Stats.w16IfBlocksFused == 2);
+
+    std::string src = R"(#include <cstdint>
+#include <cstring>
+#include <type_traits>
+unsigned run_p11(std::uint16_t grh_wide_cond) {
+    std::uint16_t grh_storage_10[8] = {10,11,12,13,14,15,16,17};
+    std::uint16_t grh_storage_11[8] = {20,21,22,23,24,25,26,27};
+    std::uint16_t grh_storage_16[8]{};
+    std::uint8_t grh_chg = 0;
+)";
+    for (const auto& st : p11Fn.statements) src += st.code + "\n";
+    src += R"(    return grh_chg ? grh_storage_16[0] : 0U;
+}
+unsigned run_cam(std::uint16_t grh_req) {
+    const std::uint16_t grh_storage_20[8] = {0x29de, 0x79de, 0x00de, 0x79df, 0x1111, 0x2222, 0x3333, 0x4444};
+    const std::uint8_t grh_storage_21[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    std::uint8_t grh_storage_22[8]{};
+    std::uint8_t grh_chg = 0;
+)";
+    for (const auto& st : camFn.statements) src += st.code + "\n";
+    src += R"(    unsigned mask = 0;
+    for (unsigned k = 0; k < 8; ++k) mask |= static_cast<unsigned>(grh_storage_22[k]) << k;
+    return grh_chg ? mask : 0U;
+}
+int main() {
+    if (run_p11(0x0100U) != 10U) return 1;
+    if (run_p11(0x0000U) != 20U) return 2;
+    if (run_cam(0x79deU) != 0x02U) return 3;
+    return 0;
+}
+)";
+    const auto cppPath = tmpDir / "wide_defense.cpp";
+    const auto binPath = tmpDir / "wide_defense";
+    writeText(cppPath, src);
+    const auto cmd = cxx + " -std=c++20 -O3 " + cppPath.string() + " -o " + binPath.string() + " && " + binPath.string();
+    PS_CHECK(std::system(cmd.c_str()) == 0);
+}
+
+void testW16QualifiedBitAnd() {
+    using namespace progsynth::w16_detail;
+    const auto rootsFor = [](const std::string& code) {
+        emit::ModelStatement stmt(code);
+        std::vector<GatedRoot> roots;
+        extractGatedRoots(0, stmt, analyzeStatement(stmt, 0), roots);
+        return roots;
+    };
+    for (const std::string width : {"8", "16", "32", "64"}) {
+        const auto cast = "static_cast<std::uint" + width + "_t>";
+        const auto expr = cast + "(grh_l_3589876) & " + cast + "(grh_load_3589924_18)";
+        const auto candidates = parseTopBitAnd(expr);
+        PS_CHECK(candidates.size() == 2);
+        PS_CHECK(candidates[0].predAtom == "grh_l_3589876");
+        PS_CHECK(candidates[1].predAtom == "grh_load_3589924_18");
+        const auto publish = rootsFor("{\nauto next = " + cast + "((" + expr + "));\n"
+                                      "grh_storage_1[0] = next;\n}");
+        PS_CHECK(publish.size() == 2 && publish.front().kind == GatedRootKind::PublishZero);
+        PS_CHECK(publish.front().guardedVars.contains("grh_load_3589924_18"));
+        const auto local = rootsFor("grh_l_42 = " + expr + ";");
+        PS_CHECK(local.size() == 2 && local.front().kind == GatedRootKind::LocalBitAnd);
+        PS_CHECK(local.back().guardedVars.contains("grh_l_3589876"));
+    }
+    const std::string gate = "static_cast<std::uint32_t>(grh_l_gate) & ";
+    for (const auto tail : {"grh_x ? grh_y : grh_z", "grh_x : grh_y", "grh_x | grh_y",
+                            "grh_x ^ grh_y", "grh_x , grh_y", "grh_x && grh_y", "grh_x || grh_y"})
+        PS_CHECK(parseTopBitAnd(gate + tail).empty());
+    for (const auto cone : {"1U / grh_x", "1U % grh_x", "1U << grh_x", "grh_x[grh_y]"})
+        PS_CHECK(rootsFor("grh_l_42 = " + gate + "static_cast<std::uint32_t>(" + cone + ");").empty());
+
+    // Give the pass enough independent loads to make a shared guard profitable.
+    for (const bool publish : {true, false}) {
+        std::vector<emit::ModelStatement> stmts;
+        stmts.emplace_back("std::uint32_t grh_l_gate{};");
+        stmts.emplace_back("grh_l_gate = grh_storage_0[0];");
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("std::uint32_t grh_l_load_" + id + "{};");
+            if (!publish) stmts.emplace_back("std::uint32_t grh_l_" + id + "{};");
+            stmts.emplace_back("grh_l_load_" + id + " = grh_storage_1[" + std::to_string(i * 64) + "];");
+        }
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            const auto expr = gate + "static_cast<std::uint32_t>(grh_l_load_" + id + ")";
+            if (publish)
+                stmts.emplace_back("{\nauto next = " + expr + ";\ngrh_storage_2[" + id + "] = next;\n}");
+            else
+                stmts.emplace_back("grh_l_" + id + " = " + expr + ";");
+        }
+        progsynth::ArrayLoopOptStats stats;
+        std::size_t uid = 0;
+        PS_CHECK(runW16GuardedConePasses(stmts, stats, uid));
+        PS_CHECK((publish ? stats.w16GuardedMode1A : stats.w16GuardedMode1B) == 1);
+        PS_CHECK(stats.w16GuardedOutputs == 12);
+    }
+
+    // Regression: Mode 1B must NOT hoist an assignment to a mid-function empty-declared local
+    // (`std::uint32_t grh_l_mid{};` emitted AFTER an earlier root on the same gate) above its decl!
+    {
+        std::vector<emit::ModelStatement> stmts;
+        stmts.emplace_back("std::uint32_t grh_l_gate{};");
+        stmts.emplace_back("grh_l_gate = grh_storage_0[0];");
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("std::uint32_t grh_l_load_" + id + "{};");
+            stmts.emplace_back("std::uint32_t grh_l_" + id + "{};");
+            stmts.emplace_back("grh_l_load_" + id + " = grh_storage_1[" + std::to_string(i * 64) + "];");
+        }
+        for (unsigned i = 0; i < 12; ++i) {
+            const auto id = std::to_string(i);
+            stmts.emplace_back("grh_l_" + id + " = " + gate + "static_cast<std::uint32_t>(grh_l_load_" + id + ");");
+        }
+        // Mid-function empty decl placed AFTER the earlier roots on the same `grh_l_gate`!
+        stmts.emplace_back("std::uint32_t grh_l_mid{};");
+        stmts.emplace_back("std::uint32_t grh_l_mid_out{};");
+        stmts.emplace_back("grh_l_mid = grh_storage_1[1024];");
+        stmts.emplace_back("grh_l_mid_out = " + gate + "static_cast<std::uint32_t>(grh_l_mid);");
+
+        progsynth::ArrayLoopOptStats stats;
+        std::size_t uid = 0;
+        PS_CHECK(runW16GuardedConePasses(stmts, stats, uid));
+        // Find declaration and first assignment index of `grh_l_mid`; decl MUST strictly precede assignment!
+        std::size_t declPos = stmts.size();
+        std::size_t assignPos = stmts.size();
+        for (std::size_t i = 0; i < stmts.size(); ++i) {
+            if (declPos == stmts.size() && stmts[i].code.find("std::uint32_t grh_l_mid{};") != std::string::npos) {
+                declPos = i;
+            }
+            if (assignPos == stmts.size() && stmts[i].code.find("grh_l_mid = ") != std::string::npos) {
+                assignPos = i;
+            }
+        }
+        PS_CHECK(declPos < assignPos && assignPos < stmts.size());
+    }
+}
+
+void testAstraAdversarialSoundnessRegressions() {
+    std::size_t uid = 0;
+
+    // P0-04: Explicit narrowing `static_cast<std::uint8_t>(wide_cond) != 0` must NOT be stripped in P9/P11/P12!
+    {
+        emit::ModelFunction p11Nar;
+        p11Nar.name = "compute_node_60101";
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            const auto idx = std::to_string(lane);
+            p11Nar.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint16_t>((__builtin_unpredictable((static_cast<std::uint8_t>(grh_wide_cond) != 0)) ? "
+                "grh_storage_10[" + idx + "] : grh_storage_11[" + idx + "]));\n"
+                "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_16[" + idx + "]);\n"
+                "grh_storage_16[" + idx + "] = next;\n}");
+        }
+        progsynth::ArrayLoopOptStats st;
+        PS_CHECK(!progsynth::p11_detail::runWideVectorPublishPass(p11Nar.statements, st, uid, false));
+    }
+
+    // P0-05: P12 must NOT absorb `std::memcpy(&dst16[0], grh_bulk_values, 8)` into uncertified non-byte destination!
+    {
+        emit::ModelFunction p12WideDst;
+        p12WideDst.name = "compute_node_60102";
+        p12WideDst.statements.emplace_back("std::uint8_t grh_bulk_values[8]{};");
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            p12WideDst.statements.emplace_back(
+                "grh_bulk_values[" + std::to_string(lane) + "] = static_cast<std::uint8_t>(grh_storage_10[" +
+                std::to_string(lane) + "]);");
+        }
+        p12WideDst.statements.emplace_back(
+            "grh_chg |= static_cast<std::uint8_t>(std::memcmp(&grh_storage_99[0], grh_bulk_values, sizeof(grh_bulk_values)) != 0);");
+        p12WideDst.statements.emplace_back(
+            "std::memcpy(&grh_storage_99[0], grh_bulk_values, sizeof(grh_bulk_values));");
+        progsynth::ArrayLoopOptStats st;
+        std::unordered_set<std::string> bytePools{"grh_storage_10"}; // grh_storage_99 is NOT a byte pool!
+        PS_CHECK(!progsynth::p12_detail::runBulkFusePass(p12WideDst.statements, st, uid, false, bytePools));
+    }
+
+    // P0-06: P13 CAM Mode B must reject signed cast `static_cast<std::int8_t>(tag)`!
+    {
+        emit::ModelFunction camSigned;
+        camSigned.name = "compute_node_60103";
+        std::string decls;
+        for (unsigned lane = 0; lane < 8; ++lane)
+            decls += "std::uint8_t grh_eq_" + std::to_string(lane) + "{};\n";
+        camSigned.statements.emplace_back(std::move(decls));
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            const auto idx = std::to_string(lane);
+            camSigned.statements.emplace_back(
+                "grh_eq_" + idx + " = static_cast<std::uint8_t>((static_cast<std::uint32_t>(static_cast<std::int8_t>(grh_storage_20[" +
+                idx + "])) == static_cast<std::uint32_t>(grh_req)));");
+            camSigned.statements.emplace_back(
+                "{\nauto next = static_cast<std::uint8_t>((static_cast<std::uint32_t>(grh_eq_" + idx +
+                ") & static_cast<std::uint32_t>(grh_storage_21[" + idx + "])));\n"
+                "grh_chg |= static_cast<std::uint8_t>(next != grh_storage_22[" + idx + "]);\n"
+                "grh_storage_22[" + idx + "] = next;\n}");
+        }
+        progsynth::ArrayLoopOptStats st;
+        PS_CHECK(!progsynth::p13_detail::runCamModeBPass(camSigned.statements, st, uid));
+    }
+
+    // P0-07: P15 scalar priority mux must NOT hoist potentially trapping division arms!
+    {
+        emit::ModelFunction pmuxDiv;
+        pmuxDiv.name = "compute_node_60104";
+        pmuxDiv.statements.emplace_back("std::uint32_t v1{};\nstd::uint32_t v2{};\nstd::uint32_t v3{};\nstd::uint32_t v4{};");
+        pmuxDiv.statements.emplace_back("v1 = static_cast<std::uint32_t>((x != 0) ? (10U / x) : v0);");
+        pmuxDiv.statements.emplace_back("v2 = static_cast<std::uint32_t>((x != 0) ? (10U / x) : v1);");
+        pmuxDiv.statements.emplace_back("v3 = static_cast<std::uint32_t>((x != 0) ? (10U / x) : v2);");
+        pmuxDiv.statements.emplace_back("v4 = static_cast<std::uint32_t>((x != 0) ? (10U / x) : v3);");
+        progsynth::ArrayLoopOptStats st;
+        PS_CHECK(!progsynth::p15_detail::runScalarPriorityMuxBalancePass(pmuxDiv.statements, st, uid));
+    }
+
+    // P0-11: P16 `parseTopBitAnd` must reject lower-precedence `gate & x | y` AND trapping `gate & (1U / x)`!
+    {
+        PS_CHECK(progsynth::w16_detail::parseTopBitAnd("grh_gate & grh_x | grh_y").empty());
+        PS_CHECK(!progsynth::w16_detail::isNonTrappingBitAndCone("(1U / grh_x)"));
+    }
+
+    // P0-12: P16 `frame` wildcard read MUST overlap exact `frame.grh_locals_1[0]` write (no fusion/hoist)!
+    {
+        emit::ModelFunction frFn;
+        frFn.name = "compute_node_60105";
+        frFn.statements.emplace_back("if ((frame.grh_locals_1[0] != 0)) {\n    frame.grh_locals_1[0] = 0;\n}");
+        frFn.statements.emplace_back("if ((frame.grh_locals_1[0] != 0)) {\n    grh_out = 1;\n}");
+        progsynth::ArrayLoopOptStats st;
+        PS_CHECK(!progsynth::w16_detail::runW16GuardedConePasses(frFn.statements, st, uid));
+    }
+
+    // P0-13: P16 opaque statement (`grh_dpi_call(grh_l_x)`) MUST record `grh_l_x` in `localReads`!
+    {
+        emit::ModelStatement dpiSt("grh_dpi_call(grh_l_x);");
+        const auto fp = progsynth::w16_detail::analyzeStatement(dpiSt, 0);
+        PS_CHECK(fp.hasOpaqueEffect && fp.localReads.contains("grh_l_x"));
+    }
+
+    // P0-14: P16 non-top-level / brace-unbalanced statements MUST be full barriers (`hasOpaqueEffect == true`)!
+    {
+        emit::ModelStatement openIf("if (grh_other) {");
+        emit::ModelStatement innerWr("grh_storage_3[0] = 9U;");
+        const auto fp0 = progsynth::w16_detail::analyzeStatement(openIf, 0);
+        const auto fp1 = progsynth::w16_detail::analyzeStatement(innerWr, 1);
+        PS_CHECK(fp0.hasOpaqueEffect && fp0.memWrites.allMem);
+        PS_CHECK(fp1.hasOpaqueEffect && fp1.memWrites.allMem);
+    }
+}
+
 } // namespace
 
 int main() {
+    testAstraAdversarialSoundnessRegressions();
+    testW16QualifiedBitAnd();
+    testWideSoundnessDefenseInDepth();
     testBulkRegionMatches();
     testSharedHistogramU8Enable();
     testArrayLoopOptEndToEnd();

@@ -113,7 +113,8 @@
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | Make 默认 1、0.10、0 | 显式转发共享值拆分参数 | — |
 | `GRHSIM_SEMANTIC_DEGREE_ONE`、`GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX` | Make 默认 off、空 | 显式转发语义收缩参数，空值不传 | — |
 | `WOLVRIX_GRHSIM_WAVEFORM`、`--emit-waveform` | Make 默认 0 | 整机驱动显式启用波形生成 | — |
-| `-source` | 默认零样本，GRHSIM 驱动可传 `guide-source=predefined` | 仅接受 `predefined`，从当前图生成预定义指导记录 | `grhsim-guide` |
+| `-source` | 默认零样本，提供 `-state-trace` 时默认为 `bool-diff` | `predefined` 从当前图生成预定义指导记录，`bool-diff` 使用一个或多个 `-state-trace=PATH[:WEIGHT]` | `grhsim-guide` |
+| `-portable-scenarios=N` | pass 默认 0，外层 CLI 使用 `--state-trace` 时默认 96 | 仅用于 `bool-diff`，从轨迹提取相关活动场景，范围 0～256，0 表示关闭 | `grhsim-guide` |
 | `-guide-use` | 默认 `full` | `placement-only` 限制指导信息的使用范围，不参与结构打包 | `grhsim-guide` |
 | `-target-threads`、`-ccd-count` | 单组 | 预定义模型目标线程数与组数，组数必须整除目标线程数，不替代分图布局 | `grhsim-guide` |
 | `-same-activity` | pass 关，staged 驱动开，`GRHSIM_PARTITION_SAME_ACTIVITY=0` 可关闭 | 启用指导日程第 1 步，P-26 | `grhsim-partition-merge` |

@@ -10,6 +10,7 @@
 #include "transform/grhsim-simplify/simplify.hpp"
 #include "transform/grhsim-progsynth/histogram.hpp"
 #include "../grhsim-partition/skeleton-decisions.hpp"
+#include "../grhsim-partition/static-predef.hpp"
 #include "../grhsim-simplify/local-rules.hpp"
 
 #include <algorithm>
@@ -17,7 +18,9 @@
 #include <bit>
 #include <charconv>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -1656,10 +1659,91 @@ std::string addByteNode(std::vector<ModelFunction>& functions, partition::NodeId
     return statement;
 }
 
+struct WakeHintPlan {
+    bool enabled = false;
+    static constexpr float hotThresh = 0.35f;
+    static constexpr float coldThresh = 0.05f;
+    std::span<const float> nodeBlend{};
+    std::span<const float> nodeMax{};
+    std::span<const partition::NodeId> computeSlots{};
+
+    static WakeHintPlan make(const Shape& shape, const partition::Schedule& schedule,
+                             bool dynamicCounts, bool sampleState, bool provenance) noexcept {
+        WakeHintPlan p;
+        if (dynamicCounts || sampleState || provenance || shape.activity.perfCounters ||
+            shape.activity.nodeWakeBlend.size() != schedule.nodes.size() ||
+            shape.activity.nodeWakeMax.size() != schedule.nodes.size() ||
+            !core::generationFlag("profile-branch-hints", true))
+            return p;
+        p.enabled = true;
+        p.nodeBlend = shape.activity.nodeWakeBlend;
+        p.nodeMax = shape.activity.nodeWakeMax;
+        p.computeSlots = schedule.compute;
+        return p;
+    }
+
+    bool isColdNode(partition::NodeId node) const noexcept {
+        return enabled && node < nodeMax.size() && nodeMax[node] < coldThresh;
+    }
+    bool isHotNode(partition::NodeId node) const noexcept {
+        return enabled && node < nodeBlend.size() && nodeBlend[node] >= hotThresh;
+    }
+
+    // Returns {pHotEstimate, pColdUpperBound} across compute slot span [slotBegin, slotEnd).
+    // Uses a max/independence blend for pHotEstimate and an independence union across max workload
+    // wake probabilities for pColdUpperBound so multi-WL hot spans avoid false-cold classification.
+    std::pair<float, float> spanProbs(std::size_t slotBegin, std::size_t slotEnd) const noexcept {
+        if (!enabled || slotBegin >= computeSlots.size()) return {0.0f, 1.0f};
+        slotEnd = std::min(slotEnd, computeSlots.size());
+        if (slotBegin >= slotEnd) return {0.0f, 1.0f};
+        float maxBlend = 0.0f;
+        double prodNotBlend = 1.0;
+        double prodNotMax = 1.0;
+        for (std::size_t s = slotBegin; s < slotEnd; ++s) {
+            const auto n = computeSlots[s];
+            const float pb = n < nodeBlend.size() ? nodeBlend[n] : 1.0f;
+            const float pm = n < nodeMax.size() ? nodeMax[n] : 1.0f;
+            if (pb > maxBlend) maxBlend = pb;
+            prodNotBlend *= (1.0 - static_cast<double>(pb));
+            prodNotMax *= (1.0 - static_cast<double>(pm));
+        }
+        const float indepBlend = static_cast<float>(1.0 - prodNotBlend);
+        const float pHot = (maxBlend >= hotThresh) ? maxBlend
+                         : (maxBlend >= 0.15f ? 0.5f * maxBlend + 0.5f * indepBlend : maxBlend);
+        const float pColdUpper = static_cast<float>(1.0 - prodNotMax);
+        return {pHot, pColdUpper};
+    }
+
+    std::string condForSpan(std::string cond, std::size_t slotBegin, std::size_t slotEnd,
+                            int unguidedExpect) const {
+        if (!enabled) {
+            if (unguidedExpect == 0) return "__builtin_expect(" + cond + ", 0)";
+            if (unguidedExpect == 1) return "__builtin_expect(" + cond + ", 1)";
+            return cond;
+        }
+        const auto [pHot, pColdUpper] = spanProbs(slotBegin, slotEnd);
+        if (pHot >= hotThresh) return "__builtin_expect(" + cond + ", 1)";
+        if (pColdUpper < coldThresh) return "__builtin_expect(" + cond + ", 0)";
+        return cond;
+    }
+
+    std::string condForNode(std::string cond, partition::NodeId node, int unguidedExpect) const {
+        if (!enabled || node >= nodeBlend.size()) {
+            if (unguidedExpect == 0) return "__builtin_expect(" + cond + ", 0)";
+            if (unguidedExpect == 1) return "__builtin_expect(" + cond + ", 1)";
+            return cond;
+        }
+        if (nodeBlend[node] >= hotThresh) return "__builtin_expect(" + cond + ", 1)";
+        if (nodeMax[node] < coldThresh) return "__builtin_expect(" + cond + ", 0)";
+        return cond;
+    }
+};
+
 void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::size_t begin,
                    std::size_t limit, bool dynamicCounts, bool allGated, bool uniformGate,
                    std::size_t firstSlot, std::size_t stopSlot,
-                   std::span<const std::uint8_t> byteHasDirect = {})
+                   std::span<const std::uint8_t> byteHasDirect = {},
+                   const WakeHintPlan* wakeHints = nullptr)
 {
     const auto wrap = [&](std::size_t first, std::size_t end, std::string condition, std::string_view tail) {
         groups[first].code.insert(0, "if (" + condition + ") {\n");
@@ -1682,7 +1766,11 @@ void addByteGuards(Code& groups, std::span<const std::string_view> gates, std::s
                 std::any_of(byteHasDirect.begin() + i, byteHasDirect.begin() + i + 8,
                             [](std::uint8_t v) { return v != 0; });
             if (hasDirectWord) continue;
-            wrap(i, i + 8, "__builtin_expect(hasActivity(" + std::to_string(i / 8) + "), 0)",
+            const std::string actTest = "hasActivity(" + std::to_string(i / 8) + ")";
+            const std::string guardedCond = wakeHints
+                ? wakeHints->condForSpan(actTest, i * 8, (i + 8) * 8, 0)
+                : ("__builtin_expect(" + actTest + ", 0)");
+            wrap(i, i + 8, guardedCond,
                  dynamicCounts ? "} else { grh_count_scanned_words_ += 8; }\n" : "}\n");
         }
         if (!gate.empty() && !uniformGate)
@@ -2945,6 +3033,13 @@ using ThreadSequence = std::vector<EventBatch>;
 struct ByteDispatcher {
     Code body{"bool again = false;"};
     bool scalarPulses = false;
+    const WakeHintPlan* wakeHints = nullptr;
+
+    std::string wrapWordTest(std::string test, std::size_t firstWord, std::size_t endWord) const {
+        if (!wakeHints || !wakeHints->enabled) return test;
+        return wakeHints->condForSpan(std::move(test), firstWord * activityWordBits,
+                                      endWord * activityWordBits, -1);
+    }
 
     // Keep long gates scalar even when cached pulses spill to the stack.
     std::string pulseTest(std::string_view gate) {
@@ -2979,8 +3074,10 @@ const auto grh_clause = [](bool pulse) {
     void finishGroup() {
         if (group && body.size() - group->firstCall >= 4) {
             const auto words = group->endWord - group->firstWord;
-            body[group->firstCall].code.insert(group->prefix, "if (hasActivity<" +
-                std::to_string(words) + ">(" + std::to_string(group->firstWord) + ")) {\n");
+            const auto test = wrapWordTest(
+                "hasActivity<" + std::to_string(words) + ">(" + std::to_string(group->firstWord) + ")",
+                group->firstWord, group->endWord);
+            body[group->firstCall].code.insert(group->prefix, "if (" + test + ") {\n");
             body.back().code += "\n}";
         }
         group.reset();
@@ -3009,10 +3106,10 @@ const auto grh_clause = [](bool pulse) {
             group->endWord = endWord;
         }
         if (singleWord)
-            call += "if (hasActivity(" + std::to_string(firstWord) + ")) ";
+            call += "if (" + wrapWordTest("hasActivity(" + std::to_string(firstWord) + ")", firstWord, firstWord + 1) + ") ";
         else if (aligned)
-            call += "if (hasActivity<" + std::to_string(endWord - firstWord) + ">(" +
-                    std::to_string(firstWord) + ")) ";
+            call += "if (" + wrapWordTest("hasActivity<" + std::to_string(endWord - firstWord) + ">(" +
+                    std::to_string(firstWord) + ")", firstWord, endWord) + ") ";
         body.emplace_back(call + invocation, origin);
     }
 
@@ -3893,7 +3990,8 @@ struct DormantTask {
 void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<ThreadSequence>& sequences,
                        const partition::Schedule& schedule, const std::map<std::string_view, std::size_t>& uses,
                        const Shape& shape, bool trackTopActive, const PublicationPlanes& planes,
-                       const DormantTask& dormant)
+                       const DormantTask& dormant, const WakeHintPlan* wakeHints = nullptr,
+                       const std::unordered_map<std::uint32_t, std::uint64_t>* pullByteCcds = nullptr)
 {
     std::map<std::string_view, std::size_t> frequency;
     for (const auto& sequence : sequences) {
@@ -3937,6 +4035,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
         std::size_t i = 0;
         do {
             ByteDispatcher dispatch;
+            if (mode == Mode::Fast) dispatch.wakeHints = wakeHints;
             std::map<std::string_view, std::string> cache;
             Code body;
             const auto begin = i;
@@ -4025,8 +4124,16 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 if (!keep[id]) continue;
                 const auto first = model.functions.size();
                 emitSequence(name + "_task_" + std::to_string(id), mode, batches[id]);
-                for (auto i = first; i < model.functions.size(); ++i)
-                    model.functions[i].cacheGroup = 1 + static_cast<std::size_t>(cut.physicalCcdOfLane(task.thread));
+                const bool coldModeTask = wakeHints && wakeHints->enabled &&
+                    (mode == Mode::Top || mode == Mode::Sparse || (mode == Mode::Slow && !dominant.empty()));
+                for (auto i = first; i < model.functions.size(); ++i) {
+                    if (coldModeTask) {
+                        model.functions[i].cold = true;
+                        model.functions[i].cacheGroup = 0;
+                    } else {
+                        model.functions[i].cacheGroup = 1 + static_cast<std::size_t>(cut.physicalCcdOfLane(task.thread));
+                    }
+                }
                 planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
             }
             Code body;
@@ -4035,6 +4142,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             if ((mode == Mode::Top || mode == Mode::Sparse) && count <= 128) {
                 std::vector<uint8_t> keptLane(shape.activity.transfers->workers.size(), 0);
                 std::uint64_t keptCcdsMask = 0;
+                if (model.simThreads > 1) body.emplace_back("mt_pool_.quiesceHierFast();");
                 body.emplace_back("bool again = false;");
                 for (const auto& task : tasks) {
                     if (keep[task.id]) {
@@ -4067,6 +4175,11 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             model.privateMembers.emplace_back("grh_runtime::HierStateCutPlan " + plan + ";");
             const auto islandCount = cut.islandCount;
             std::vector<std::uint32_t> localIndex(tasks.size(), UINT32_MAX);
+            const bool emitEarlyTickets = core::generationFlag("early-tickets", false);
+            const auto taskEarlyTicket = [](const auto& t) -> std::uint16_t {
+                if constexpr (requires { t.earlyTicket; }) return t.earlyTicket;
+                else return UINT16_MAX;
+            };
             for (std::uint32_t c = 0; c < islandCount; ++c) {
                 const auto begin = cut.islandTaskBegin[c];
                 const auto end = cut.islandTaskEnd[c];
@@ -4094,9 +4207,10 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                     if (!row.empty()) predRows.emplace_back(row + ",");
                     const std::uint32_t localHome = (task.thread % lanesPerIsland) |
                         (task.fixedWorker ? (UINT32_C(1) << 31) : 0U);
+                    const std::uint16_t earlyTicket = emitEarlyTickets ? taskEarlyTicket(task) : UINT16_MAX;
                     body.emplace_back("    {[](void* p) { return static_cast<Impl*>(p)->" + name + "_task_" +
                                       std::to_string(id) + "(); }, " + std::to_string(localHome) + "U, " +
-                                      std::to_string(edgeCount) + "},");
+                                      std::to_string(edgeCount) + ", " + std::to_string(earlyTicket) + "},");
                 }
                 body.emplace_back("}};");
                 if (edgeCount > 0) {
@@ -4167,6 +4281,114 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 : "nullptr";
             const std::uint32_t modeCode =
                 mode == Mode::Fast ? 0U : mode == Mode::Slow ? 1U : mode == Mode::Sparse ? 2U : 3U;
+            if (const char* path = core::generationOption("static-predef-dump");
+                path && *path && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty())))
+                partition::dumpStaticTasks(path, graph, schedule, localIndex);
+            if (const char* dagPath = core::generationOption("emit-warmstart-dag");
+                dagPath && dagPath[0] != '\0' && (mode == Mode::Fast || (mode == Mode::Slow && dominant.empty()))) {
+                std::ofstream df(dagPath, std::ios::trunc);
+                if (!df)
+                    throw std::runtime_error(std::string("Failed to open -gen-emit-warmstart-dag: ") + dagPath);
+                const auto writeJsonStr = [&](std::string_view s) {
+                    df << '"';
+                    for (unsigned char ch : s) {
+                        if (ch == '"' || ch == '\\') { df << '\\' << static_cast<char>(ch); }
+                        else if (ch == '\n') { df << "\\n"; }
+                        else if (ch == '\r') { df << "\\r"; }
+                        else if (ch == '\t') { df << "\\t"; }
+                        else if (ch < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                            df << buf;
+                        } else {
+                            df << static_cast<char>(ch);
+                        }
+                    }
+                    df << '"';
+                };
+                df << "{\n  \"schema\": \"grhsim-warmstart-dag-v1\",\n"
+                   << "  \"mode\": " << modeCode << ",\n"
+                   << "  \"islands\": " << islandCount << ",\n"
+                   << "  \"lanes_per_island\": " << lanesPerIsland << ",\n"
+                   << "  \"tasks\": [\n";
+                bool firstTask = true;
+                for (std::uint32_t c = 0; c < islandCount; ++c) {
+                    const auto begin = cut.islandTaskBegin[c];
+                    const auto end = cut.islandTaskEnd[c];
+                    for (std::uint32_t id = begin; id < end; ++id) {
+                        if (!keep[id]) continue;
+                        const auto& task = tasks[id];
+                        std::map<std::string, std::uint64_t> writtenWeight;
+                        std::set<std::string> readStates;
+                        for (std::size_t slot = task.slotBegin; slot < task.slotBegin + task.slotCount; ++slot) {
+                            const auto nodeId = schedule.compute[slot];
+                            const auto& members = schedule.nodes[nodeId].members;
+                            const std::uint64_t nodeOps = std::max<std::size_t>(1, members.size());
+                            std::vector<std::string> nodeWriters;
+                            for (const auto op : members) {
+                                const auto kind = graph.opKind(op);
+                                if (partition::isWrite(kind)) {
+                                    const auto decl = partition::stateDeclaration(graph, op);
+                                    if (!decl) continue;
+                                    const auto sym = graph.symbolText(graph.operationSymbol(decl));
+                                    if (!sym.empty()) nodeWriters.emplace_back(sym);
+                                } else if (partition::isRead(kind)) {
+                                    const auto decl = partition::stateDeclaration(graph, op);
+                                    if (!decl) continue;
+                                    const auto sym = graph.symbolText(graph.operationSymbol(decl));
+                                    if (!sym.empty()) readStates.emplace(sym);
+                                }
+                            }
+                            if (!nodeWriters.empty()) {
+                                const std::uint64_t perWriter =
+                                    std::max<std::uint64_t>(1, nodeOps / nodeWriters.size());
+                                for (const auto& sym : nodeWriters) writtenWeight[sym] += perWriter;
+                            }
+                        }
+                        if (!firstTask) df << ",\n";
+                        firstTask = false;
+                        df << "    {\"island\": " << c << ", \"task\": " << localIndex[id] << ", \"preds\": [";
+                        bool firstPred = true;
+                        for (auto p : pred[id]) {
+                            if (p < begin || p >= end || localIndex[p] == UINT32_MAX) continue;
+                            if (!firstPred) df << ", ";
+                            firstPred = false;
+                            df << localIndex[p];
+                        }
+                        df << "], \"written_states\": [";
+                        bool firstW = true;
+                        for (const auto& [sym, w] : writtenWeight) {
+                            (void)w;
+                            if (!firstW) df << ", ";
+                            firstW = false;
+                            writeJsonStr(sym);
+                        }
+                        df << "], \"written_weights\": [";
+                        firstW = true;
+                        for (const auto& [sym, w] : writtenWeight) {
+                            (void)sym;
+                            if (!firstW) df << ", ";
+                            firstW = false;
+                            df << w;
+                        }
+                        df << "]";
+                        if (writtenWeight.empty() && !readStates.empty()) {
+                            df << ", \"read_states\": [";
+                            bool firstR = true;
+                            for (const auto& sym : readStates) {
+                                if (!firstR) df << ", ";
+                                firstR = false;
+                                writeJsonStr(sym);
+                            }
+                            df << "]";
+                        }
+                        df << "}";
+                    }
+                }
+                df << "\n  ]\n}\n";
+                if (!df)
+                    throw std::runtime_error(std::string("Failed writing -gen-emit-warmstart-dag: ") + dagPath);
+            }
             const auto balance = skeleton_detail::resolvePullClBalanceMode();
             const bool crossCcdPullSpill = balance == skeleton_detail::PullClBalanceMode::Cap ||
                                            balance == skeleton_detail::PullClBalanceMode::Global;
@@ -4181,9 +4403,12 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                   "[](void* p, std::uint32_t t, grh_runtime::SenderMask m, grh_runtime::ShadowDeferBuf* d) { static_cast<Impl*>(p)->pull_export_lane_defer(t, m, d); }, "
                   "[](void* p, const grh_runtime::ShadowDeferBuf& d) noexcept { static_cast<Impl*>(p)->flush_shadow_defer(d); }, "
                   "[](void* p) noexcept { static_cast<Impl*>(p)->rollback_exports_and_shadows(); }, "
-                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }}"
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }, "
+                  "[](void* p, std::uint32_t t, grh_runtime::SenderMask& m, std::uint16_t& d) { return static_cast<Impl*>(p)->commit_export_lane_dst(t, m, d); }, b1PrereqMask.data(), "
+                  "[](void* p, grh_runtime::ShadowDeferBuf& d, bool ok) noexcept { static_cast<Impl*>(p)->flush_shadow_batch(d, ok); }, "
+                  "[](void* p, std::uint32_t c) noexcept { return static_cast<Impl*>(p)->round_flags_mask_ccd(c); }}"
                 : ", grh_runtime::HierStateCutPlan::ShadowHooks{false, nullptr, nullptr, nullptr, "
-                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }}";
+                  "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }, nullptr, nullptr, nullptr, nullptr}";
             body.emplace_back((quiescentLocalNba ? "bool grh_again = " : "const bool grh_again = ") + plan +
                               ".run(mt_pool_, runtime_, this, runtime_.evaluationCount(), islands, " +
                               std::string(freezeArg) + ", " + localNbaArg +
@@ -4201,8 +4426,15 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 body.emplace_back("if (!runtime_.hasDeferredExit()) nba_committed_ = true;");
             body.emplace_back("if (const auto grh_rd = " + plan + ".lastRoundDirtyMask()) join_round_flags(grh_rd);");
             if (quiescentLocalNba) {
-                body.emplace_back("if (!runtime_.hasDeferredExit() && !" + plan + ".lastAborted())");
-                body.emplace_back("    grh_again |= commit_local_nba_quiescent();");
+                if (model.simThreads > 1) {
+                    body.emplace_back("if (!runtime_.hasDeferredExit() && !" + plan + ".lastAborted()) {");
+                    body.emplace_back("    mt_pool_.quiesceHierFast();");
+                    body.emplace_back("    grh_again |= commit_local_nba_quiescent();");
+                    body.emplace_back("}");
+                } else {
+                    body.emplace_back("if (!runtime_.hasDeferredExit() && !" + plan + ".lastAborted())");
+                    body.emplace_back("    grh_again |= commit_local_nba_quiescent();");
+                }
                 body.emplace_back("nba_committed_ = true;");
             }
             body.emplace_back("return grh_again;");
@@ -4222,7 +4454,16 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 mask |= UINT64_C(1) << s;
                 const auto first = model.functions.size();
                 emitSequence(boxes(s), mode, sequences[s]);
-                for (auto i = first; i < model.functions.size(); ++i) model.functions[i].cacheGroup = s + 1;
+                const bool coldModeBox = wakeHints && wakeHints->enabled &&
+                    (mode == Mode::Top || mode == Mode::Sparse || (mode == Mode::Slow && !dominant.empty()));
+                for (auto i = first; i < model.functions.size(); ++i) {
+                    if (coldModeBox) {
+                        model.functions[i].cold = true;
+                        model.functions[i].cacheGroup = 0;
+                    } else {
+                        model.functions[i].cacheGroup = s + 1;
+                    }
+                }
             }
             if (!retained) {
                 addFunction(model.functions, "bool", name, "", {"return false;"});
@@ -4351,9 +4592,17 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
             const auto child = name + "_task_" + std::to_string(id);
             const auto first = model.functions.size();
             emitSequence(child, mode, std::move(batches[id]), buildAnchorEpilogue(id));
-            if (model.cacheGroups > 1)
+            const bool coldModeTask = wakeHints && wakeHints->enabled &&
+                (mode == Mode::Top || mode == Mode::Sparse || (mode == Mode::Slow && !dominant.empty()));
+            if (coldModeTask) {
+                for (auto i = first; i < model.functions.size(); ++i) {
+                    model.functions[i].cold = true;
+                    model.functions[i].cacheGroup = 0;
+                }
+            } else if (model.cacheGroups > 1) {
                 for (auto i = first; i < model.functions.size(); ++i)
                     model.functions[i].cacheGroup = 1 + task.thread / (model.simThreads / model.cacheGroups);
+            }
             planes.prependDrain(model.functions.back().statements, id, model.cacheGroups > 1);
             if (!signals.entry.empty()) {
                 auto& code = model.functions.back().statements;
@@ -4516,15 +4765,30 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                 Code guard{"if (!may_have_top_active_) {", "    bool grh_sparse_ready = false;"};
                 for (const auto& [gate, bytes] : sparseGateMasks) {
                     std::string check;
+                    std::uint64_t gatePullCcds = 0ULL;
                     for (const auto& [b, m] : bytes) {
                         if (!check.empty()) check += " | ";
                         check += "(" + planes.load(b) + " & " + std::to_string(m) + "U)";
+                        if (model.hierStateCut && model.simThreads > 1 && pullByteCcds) {
+                            const std::uint32_t physByte = shape.activity.taskBytes.empty()
+                                ? static_cast<std::uint32_t>(b)
+                                : static_cast<std::uint32_t>(shape.activity.taskBytes[b].offset);
+                            if (const auto it = pullByteCcds->find(physByte); it != pullByteCcds->end())
+                                gatePullCcds |= it->second;
+                        }
                     }
-                    guard.emplace_back("    if (!grh_sparse_ready && (" + std::string(gate) + ") && ((" +
-                                       check + ") != 0)) grh_sparse_ready = true;");
+                    if (gatePullCcds != 0ULL) {
+                        guard.emplace_back("    if (!grh_sparse_ready && (" + std::string(gate) + ")) { "
+                                           "mt_pool_.waitHierFastCcds(" + std::to_string(gatePullCcds) + "ULL); "
+                                           "if ((" + check + ") != 0) grh_sparse_ready = true; }");
+                    } else {
+                        guard.emplace_back("    if (!grh_sparse_ready && (" + std::string(gate) + ") && ((" +
+                                           check + ") != 0)) grh_sparse_ready = true;");
+                    }
                 }
                 guard.emplace_back("    if (!grh_sparse_ready) return false;");
                 guard.emplace_back("}");
+                if (model.hierStateCut && model.simThreads > 1) guard.emplace_back("mt_pool_.quiesceHierFast();");
                 if (!model.stateCut) guard.emplace_back("may_have_top_active_ = true;");
                 fn.statements.insert(fn.statements.begin(), guard.begin(), guard.end());
             } else if (!model.stateCut) {
@@ -4845,6 +5109,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     const auto nodeBudget = options.gsimByteNodeBudget;
     const auto batchBudget = options.gsimByteBatchBudget;
     const bool share = !provenance && !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState;
+    const auto wakeHints = WakeHintPlan::make(shape, schedule, options.dynamicCounts, model.sampleState, provenance);
     std::vector<Code> bodies(schedule.compute.size());
     std::vector<SharedBody> candidates(share ? bodies.size() : 0);
     std::vector<std::size_t> slotGroup;
@@ -4886,12 +5151,13 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 local = {ModelStatement{"            " + call, origin}};
                 for (auto i = firstHelper; i < functions.size(); ++i) {
                     functions[i].cold = true;
-                    if (!slotGroup.empty()) functions[i].cacheGroup = slotGroup[slot];
+                    if (!slotGroup.empty() && !wakeHints.enabled) functions[i].cacheGroup = slotGroup[slot];
                 }
                 continue;
             }
             std::size_t size = 0;
             for (const auto& statement : local) size += statement.code.size() + 1;
+            const bool coldProfileNode = wakeHints.isColdNode(node);
             const bool inlineBody = small && (options.dynamicCounts || size <= nodeBudget) && inlineBudget.fits(local);
             if (share) {
                 if (((model.stateCut && !model.hierStateCut) || !schedule.mtasks) && shape.nodeSegments[node].ends.empty())
@@ -4901,8 +5167,14 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 const auto call = addByteNode(functions, node, std::move(local), origin);
                 local = {ModelStatement{"            " + call, origin}};
             }
-            if (!slotGroup.empty())
-                for (auto i = firstHelper; i < functions.size(); ++i) functions[i].cacheGroup = slotGroup[slot];
+            for (auto i = firstHelper; i < functions.size(); ++i) {
+                if (coldProfileNode) {
+                    functions[i].cold = true;
+                    functions[i].cacheGroup = 0;
+                } else if (!slotGroup.empty()) {
+                    functions[i].cacheGroup = slotGroup[slot];
+                }
+            }
         }
     });
     const bool parallel = schedule.mtasks.has_value();
@@ -5067,8 +5339,14 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
     for (std::size_t slot = 0; slot < candidates.size(); ++slot) {
         if (!candidates[slot].outlined || calls[slot].group != partition::noNode) continue;
         auto& local = bodies[slot];
-        const auto call = addByteNode(outlinedHelpers[slot / 8], schedule.compute[slot], std::move(local), {});
-        if (!slotGroup.empty()) outlinedHelpers[slot / 8].back().cacheGroup = slotGroup[slot];
+        const auto node = schedule.compute[slot];
+        const auto call = addByteNode(outlinedHelpers[slot / 8], node, std::move(local), {});
+        if (wakeHints.isColdNode(node)) {
+            outlinedHelpers[slot / 8].back().cold = true;
+            outlinedHelpers[slot / 8].back().cacheGroup = 0;
+        } else if (!slotGroup.empty()) {
+            outlinedHelpers[slot / 8].back().cacheGroup = slotGroup[slot];
+        }
         local = {"            " + call};
     }
     if (share && parallel && model.cacheGroups == 2 && !model.stateCut) {
@@ -5164,8 +5442,13 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             }
             const std::string selected = uniform && bitBegin == 0 && count == 8 ? "activeByte" :
                 "static_cast<std::uint8_t>(activeByte & eligibleByte)";
-            if (parallel && selected == "activeByte") emit("    if (activeByte != 0) {");
-            else emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
+            if (wakeHints.enabled) {
+                emit("    if (" + wakeHints.condForSpan(selected + " != 0", begin, begin + count, -1) + ") {");
+            } else if (parallel && selected == "activeByte") {
+                emit("    if (activeByte != 0) {");
+            } else {
+                emit("    if (__builtin_expect(" + selected + " != 0, 0)) {");
+            }
             emit("        auto pendingByte = " + selected + ";");
             emit("        " + access + "::clearByte(" + active + (exclusive ? ", 255U);" : ", eligibleByte);"));
             if (options.dynamicCounts) emit("        ++grh_count_eligible_words_;");
@@ -5294,7 +5577,21 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                 }
             }
             auto origin = nodeOrigin(schedule, node, provenance);
-            emit({"        if ((pendingByte & " + std::to_string(bitMask) + "U) != 0) {", origin});
+            // Keep inline arms >= 256B in exact `if ((pendingByte & M) != 0) {` form so
+            // grhsim-progsynth's optimizePendingByteArms matches them cleanly; apply
+            // __builtin_expect on outlined/compact cold (<0.05) and compact hot (>=0.35) arms.
+            std::string slotCond = "(pendingByte & " + std::to_string(bitMask) + "U) != 0";
+            if (wakeHints.enabled) {
+                std::size_t inlineLen = 0;
+                for (const auto& st : bodies[slot]) inlineLen += st.code.size() + 1;
+                if (inlineLen < 256) {
+                    if (wakeHints.isHotNode(node))
+                        slotCond = "__builtin_expect(" + slotCond + ", 1)";
+                    else if (wakeHints.isColdNode(node))
+                        slotCond = "__builtin_expect(" + slotCond + ", 0)";
+                }
+            }
+            emit({"        if (" + slotCond + ") {", origin});
             if (shape.activity.perfCounters) emit("            " + shape.activity.countPerf("computeBatchExecCount"));
             for (const auto& statement : bodies[slot]) append(group, statement, line);
             emit("        }");
@@ -5396,7 +5693,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
                         const auto span = std::to_string(stop - i);
                         const auto test = stop - i <= 32 ? "hasByteActivity<" + span + ">(" + start + ")" :
                             "hasByteActivitySpan(" + start + ", " + span + "U)";
-                        groups[i].code = "if (__builtin_expect(" + test + ", 0)) {\n    compute_shared_bytes_" +
+                        groups[i].code = "if (" + wakeHints.condForSpan(test, i * 8, stop * 8, 0) + ") {\n    compute_shared_bytes_" +
                             id + "(" + start + ", " + span + "U, kSharedParams_" + id + " + " +
                             std::to_string(first.row) + (first.usesAgain ? ", again);\n}\n" : ");\n}\n");
                     }
@@ -5422,7 +5719,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         const bool singleWord = !batchHasDirect && same && end - begin == bytesPerWord;
         if (!singleWord)
             addByteGuards(groups, gates, begin, end, options.dynamicCounts, allGated, uniformGate, start, stop,
-                          byteHasDirect);
+                          byteHasDirect, &wakeHints);
         Code batch(std::make_move_iterator(groups.begin() + begin), std::make_move_iterator(groups.begin() + end));
         auto origin = scaffold(firstOrigin(batch));
         const auto thread = (model.stateCut && !model.hierStateCut) ? schedule.stateCut->lane[schedule.compute[start]] :
@@ -5451,7 +5748,7 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
             const auto span = std::to_string(end - begin);
             const auto test = end - begin <= 32 ? "hasByteActivity<" + span + ">(" + head + ")" :
                 "hasByteActivitySpan(" + head + ", " + span + "U)";
-            call = "if (__builtin_expect(" + test + ", 0)) ";
+            call = "if (" + wakeHints.condForSpan(test, start, stop, 0) + ") ";
         }
         if (again) call += "again |= ";
         call += name;
@@ -5474,8 +5771,18 @@ void addGsimByteCompute(Skeleton& model, const core::Graph& graph, const partiti
         }
     }
     for (auto& batch : batches) appendFunctions(model.functions, std::move(batch));
-    if (model.stateCut) skeleton_detail::addStateTransfers(model, schedule, shape);
-    emitEventDispatch(graph, model, sequences, schedule, uses, shape, trackTopActive, planes, dormant);
+    std::unordered_map<std::uint32_t, std::uint64_t> pullByteCcds;
+    if (model.stateCut) skeleton_detail::addStateTransfers(model, schedule, shape, &pullByteCcds);
+    emitEventDispatch(graph, model, sequences, schedule, uses, shape, trackTopActive, planes, dormant, &wakeHints,
+                      model.hierStateCut ? &pullByteCcds : nullptr);
+    if (wakeHints.enabled) {
+        for (auto& fn : model.functions) {
+            if (!fn.isPublic && fn.name.starts_with("initialize_storage")) {
+                fn.cold = true;
+                fn.cacheGroup = 0;
+            }
+        }
+    }
     addFunction(model.functions, "bool", "p_compute", "bool has_event",
                 {"return has_event ? p_compute_event() : p_compute_top();"});
     emitSharedHelpers(model, sharedHelpers);
@@ -6184,6 +6491,8 @@ void addNba(Skeleton& model, Shape& shape, const SkeletonOptions& options,
     }
     auto body = splitBody(model.functions, "p_nba", parameters, arguments, "",
                           std::move(dispatch), options.maxFunctionOps);
+    if (model.hierStateCut && model.simThreads > 1 && !body.empty())
+        body.insert(body.begin(), "mt_pool_.quiesceHierFast();");
     body.insert(body.begin(), "bool " + flag + " = false;");
     if (eventTwoLayer && shape.activity.observableEventPulses)
         body.push_back("need_event_ |= has_event;");
@@ -6281,14 +6590,18 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
             wake.emplace_back("active_.back() = " + wordMask((uint64_t{1} << bits) - 1) + ";");
     }
     Code init;
+    if (model.simThreads > 1) init.emplace_back("mt_pool_.quiesceHierFast();");
     if (shape.residualX) {
         addPhase(model.functions, "fill_initial_x", shape.randomizeInitialX, options.maxFunctionOps,
                  model.provenanceGraph);
         model.privateMembers.emplace_back("bool initial_x_pending_ = false;");
         if (model.snapshot) model.snapshotFields.push_back("initial_x_pending_");
         init.emplace_back("initial_x_pending_ = true;");
-        Code fill{"if (!initial_x_pending_) return;", "initial_x_pending_ = false;", "fill_initial_x();"};
+        Code fill{"if (!initial_x_pending_) return;", "initial_x_pending_ = false;"};
+        if (model.simThreads > 1) fill.emplace_back("mt_pool_.quiesceHierFast();");
+        fill.emplace_back("fill_initial_x();");
         fill.insert(fill.end(), wake.begin(), wake.end());
+        if (model.hasStateShadows) fill.emplace_back("sync_shadows();");
         addFunction(model.functions, "void", "randomize_initial_x", "", std::move(fill), true);
     }
     if (model.backdoor) {
@@ -6297,6 +6610,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         if (model.snapshot) model.snapshotFields.push_back("grh_backdoor_ready_");
         init.emplace_back("grh_backdoor_ready_ = false;");
         auto dirty = wake;
+        if (model.simThreads > 1) dirty.insert(dirty.begin(), "mt_pool_.quiesceHierFast();");
         if (model.backdoor->deferredOutputs)
             dirty.emplace_back(dirtyAll("grh_output_dirty_", model.backdoor->deferredOutputs));
         if (model.hasStateShadows)
@@ -6304,7 +6618,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
     }
     const auto& primary = shape.primaryClock;
-    model.deferNegedge = primary && primary->defer;
+    model.deferNegedge = primary && primary->defer && !model.stateTrace;
     if (model.deferNegedge) {
         model.privateMembers.emplace_back("bool deferred_negedge_ = false;");
         init.emplace_back("deferred_negedge_ = false;");
@@ -6348,8 +6662,17 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     const bool skipIdleResample = shape.activity.eventTwoLayer && !shape.activity.observableEventPulses &&
         !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState &&
         shape.allNbaEventGated;
+    if (model.stateTrace) {
+        model.privateMembers.push_back("grh_state_trace::Writer grh_state_trace_;");
+    }
     Code eval;
     if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
+    if (model.stateTrace) {
+        if (model.simThreads > 1)
+            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_before_eval(); }");
+        else
+            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] grh_state_trace_before_eval();");
+    }
     eval.emplace_back("runtime_.beginEval();");
     if (shape.activity.perfCounters) eval.emplace_back("++perf_.evalCount;");
     if (primary) {
@@ -6366,12 +6689,16 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         entry.emplace_back("}");
         entry.emplace_back("eval_step(clock_only);");
         addFunction(model.functions, "void", "eval", "", std::move(entry), true);
-        eval.emplace_back("if (!clock_only) p_input();");
+        if (model.simThreads > 1)
+            eval.emplace_back("if (!clock_only) { mt_pool_.quiesceHierFast(); p_input(); }");
+        else
+            eval.emplace_back("if (!clock_only) p_input();");
         eval.emplace_back("const bool level = " + primary->cell + " != 0;");
         std::string fire = "if (clock_only) {\n" + primary->history + primary->rising + " = level;\n";
         if (!primary->falling.empty()) fire += primary->falling + " = !level;\n";
         eval.emplace_back(fire + "}");
     } else {
+        if (model.simThreads > 1) eval.emplace_back("mt_pool_.quiesceHierFast();");
         eval.emplace_back("p_input();");
     }
     if (skipIdleResample) eval.emplace_back("bool prev_again = true;");
@@ -6390,8 +6717,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         eval.insert(eval.end(), {
             "    if (need_event_) {",
             "        need_event_ = false;",
-            "        has_event = p_event();",
         });
+        if (model.simThreads > 1)
+            eval.emplace_back("        mt_pool_.quiesceHierFast();");
+        eval.emplace_back("        has_event = p_event();");
         if (model.hasStateShadows && shape.activity.transfers &&
             shape.activity.transfers->shadowPlan.eventWritesShadowed) {
             eval.emplace_back("        sync_shadows();");
@@ -6447,6 +6776,13 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     }
     if (shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.push_back("        observeDynamicCounts();");
+    if (model.stateTrace) {
+        if (model.simThreads > 1)
+            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_after_eval(); }");
+        else
+            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] grh_state_trace_after_eval();");
+        eval.push_back("        if (grh_state_trace_.active()) [[unlikely]] grh_state_trace_.finishEval();");
+    }
     eval.emplace_back("        runtime_.endEval();");
     if (!shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.emplace_back("        observeDynamicCounts();");
@@ -6474,6 +6810,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
                     std::move(dump), false, " const");
         dump = {"visitStates(stream, nullptr);"};
     }
+    if (model.simThreads > 1) dump.insert(dump.begin(), "mt_pool_.quiesceHierFast();");
     dump.insert(dump.begin(), "if (!stream) return;");
     addFunction(model.functions, "void", "dumpState", "std::FILE* stream", std::move(dump), true, " const", "stream");
     addFunction(model.functions, model.className + "::PerfCounters", "perf_counters", "",
@@ -6484,9 +6821,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     addFunction(model.functions, "void", "configure_waveform", "bool enabled",
                 {"configure_waveform(enabled, nullptr);"}, true, "", "enabled");
     if (model.waveform) {
-        Code open{"grh_waveform_.reset();", "if (!enabled) return;",
-                  "auto wave = std::make_unique<grh_runtime::Waveform>(path, \"" +
-                      model.fileStem.substr(filePrefix.size()) + "\", options);"};
+        Code open{"grh_waveform_.reset();", "if (!enabled) return;"};
+        if (model.simThreads > 1) open.emplace_back("mt_pool_.quiesceHierFast();");
+        open.emplace_back("auto wave = std::make_unique<grh_runtime::Waveform>(path, \"" +
+                          model.fileStem.substr(filePrefix.size()) + "\", options);");
         for (auto& line : shape.waveformPorts) open.emplace_back(std::move(line));
         open.emplace_back("visitStates(nullptr, wave.get());");
         open.emplace_back("grh_waveform_ = std::move(wave);");
@@ -6498,7 +6836,10 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         addFunction(model.functions, "bool", "waveform_enabled", "",
                     {"return bool(grh_waveform_);"}, true, " const");
         addFunction(model.functions, "void", "dump_waveform", "std::uint64_t time",
-                    {"if (grh_waveform_) grh_waveform_->dump(time);"}, true, "", "time");
+                    model.simThreads > 1
+                        ? Code{"if (grh_waveform_) { mt_pool_.quiesceHierFast(); grh_waveform_->dump(time); }"}
+                        : Code{"if (grh_waveform_) grh_waveform_->dump(time);"},
+                    true, "", "time");
         return;
     }
     addFunction(model.functions, "void", "configure_waveform", "bool enabled, const char* path",
@@ -6737,9 +7078,16 @@ void addSampling(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         }
         if (i == eval) {
             auto& body = variant.statements;
-            body.insert(body.begin(), "if (grh_sample_.first()) p_sample_baseline();");
-            body.insert(std::ranges::find(body, "        runtime_.endEval();", &ModelStatement::code),
-                        {"        p_sample_final();", "        grh_sample_.end();"});
+            body.insert(body.begin(), model.simThreads > 1
+                ? "if (grh_sample_.first()) { mt_pool_.quiesceHierFast(); p_sample_baseline(); }"
+                : "if (grh_sample_.first()) p_sample_baseline();");
+            if (model.simThreads > 1) {
+                body.insert(std::ranges::find(body, "        runtime_.endEval();", &ModelStatement::code),
+                            {"        mt_pool_.quiesceHierFast();", "        p_sample_final();", "        grh_sample_.end();"});
+            } else {
+                body.insert(std::ranges::find(body, "        runtime_.endEval();", &ModelStatement::code),
+                            {"        p_sample_final();", "        grh_sample_.end();"});
+            }
         }
         variants.push_back(std::move(variant));
         for (auto& statement : functions[i].statements) resolveSampleTags(statement.code, false);
@@ -7373,6 +7721,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
             if (member.starts_with("std::array<")) member.insert(0, "alignas(64) ");
     model.sampleState = shape.sampling.has_value();
     model.backdoor = std::move(shape.backdoor);
+    model.stateTrace = std::move(shape.stateTrace);
     if (model.backdoor) {
         const auto& states = model.backdoor->states;
         for (std::size_t i = 0; i < states.size(); ++i) {

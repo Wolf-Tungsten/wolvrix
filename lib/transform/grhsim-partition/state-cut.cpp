@@ -2576,6 +2576,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     const bool isZeroTraceHier = wantHier && !hasTracedGuide && !hasWarmAssign && !hasWarmProfile;
     const bool staticL1 = isZeroTraceHier && core::generationFlag("static-predef-l1", true);
     const bool staticL2 = staticL1 && core::generationFlag("static-predef-l2", true);
+    const bool staticSmallP = staticL2 && p <= 4;
     const bool useLegacyGuideCosts = useGuide && !staticL1;
     std::shared_ptr<StaticPredefModel> staticModel;
     StaticPlacement placement;
@@ -2635,7 +2636,9 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         compute[i] = true;
         if (staticL1) {
             statCost[i] = staticModel->bodyQ[i];
-            cost[i] = (4ULL * staticModel->liveQ[i] + statCost[i] + 2) / 5;
+            cost[i] = staticSmallP
+                ? ((uint64_t{staticModel->liveQ[i]} + statCost[i] + 1) / 2)
+                : ((4ULL * staticModel->liveQ[i] + statCost[i] + 2) / 5);
             if (isRead(kind)) placement.readState[i] = stateDeclaration(graph, op).index;
         } else {
             const uint32_t statSz = guide::estimateEmissionSize(kind, guide::emissionSizeWidth(graph, op)).value_or(1);
@@ -3179,7 +3182,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         const auto start = staticL1 ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
         // Exact closure refinement can absorb some initial imbalance.
-        part = solveKm1Outer(h, rawNodeW, rawEdgeW, p, staticL1 ? 0.04 : 0.03);
+        part = solveKm1Outer(h, rawNodeW, rawEdgeW, p, (staticL1 && !staticSmallP) ? 0.04 : 0.03);
         if (staticL1) placement.km1Ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
     } else {

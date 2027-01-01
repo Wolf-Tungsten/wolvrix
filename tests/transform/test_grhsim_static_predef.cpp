@@ -333,14 +333,13 @@ void matrix() {
         for (int rep = 0; rep < 3; ++rep)
             check(ref == run(files, Source::Placement, 0, 2, threads, true, true), "thread determinism");
     check(ref == run(files, Source::Null, 0, 2, 1, true, true), "zero-trace paths disagree");
+    const auto l2 = run(files, Source::Placement, 0, 3, 1, true, true);
     for (auto option : {"warmstart-allow-coloc=0", "warmstart-max-export-growth=0.025",
                         "warmstart-max-moves=0", "warmstart-max-oprep-growth=0.015",
                         "warmstart-max-rbits-growth=0.20", "warmstart-target-ratio-pct=106"}) {
         const auto tuned = run(files, Source::Placement, 0, 3, 1, true, true, std::string("-gen-") + option);
-        check(tuned.owner == ref.owner && tuned.closure == std::vector<uint64_t>{13582, 13669, 13687, 13587},
-              "explicit warm tuning changed placement");
+        check(tuned == l2, "explicit warm tuning changed placement");
     }
-    const auto l2 = run(files, Source::Placement, 0, 3, 1, true, true);
     for (int threads : {1, 2, 4, 8})
         for (int rep = 0; rep < 3; ++rep)
             check(l2 == run(files, Source::Placement, 0, 3, threads, true, true), "L2 thread determinism");

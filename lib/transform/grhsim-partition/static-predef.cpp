@@ -743,7 +743,11 @@ class StaticRefiner {
         m.p3 = traffic.p3;
         // Width has little independent predictive value after calibration.
         // Keep it as a small stress term, outside source selection.
-        const auto pi = model.liveFirst ? std::array{0.10, 0.75, 0.025, 0.125}
+        // With <= 4 large islands, each island spans >=25% of the chip, so keep
+        // static body and estimated live work balanced together.
+        const bool smallP = model.liveFirst && p <= 4;
+        const auto pi = smallP          ? std::array{0.35, 0.50, 0.025, 0.125}
+                      : model.liveFirst ? std::array{0.10, 0.75, 0.025, 0.125}
                       : activity        ? std::array{0.30, 0.55, 0.025, 0.125}
                                         : std::array{0.85, 0.0, 0.025, 0.125};
         double variance = 0, exposure = 0;
@@ -825,7 +829,7 @@ class StaticRefiner {
         } else if (model.liveFirst && (m.live - std::min(m.live, b.live) > b.live / 50 ||
                                        m.peak2 - std::min(m.peak2, b.peak2) > b.peak2 / 10 ||
                                        m.peak3 - std::min(m.peak3, b.peak3) > b.peak3 / 10)) ++stats.ops;
-        else if (m.skew[0] > std::max(model.liveFirst ? 1.25 : 1.12, b.peak[0]) ||
+        else if (m.skew[0] > std::max((model.liveFirst && p <= 4) ? 1.08 : (model.liveFirst ? 1.25 : 1.12), b.peak[0]) ||
                    (activity && m.skew[1] > std::max(1.10, b.peak[1]))) ++stats.ops;
         else if (m.objective >= stats.final.objective - 1e-7) ++stats.obj;
         else return true;
@@ -1140,7 +1144,12 @@ class StaticRefiner {
         }
         for (auto& list : live) std::sort(list.begin(), list.end());
         for (auto& list : cold) std::sort(list.begin(), list.end());
+        const bool smallP = model.liveFirst && p <= 4;
         auto overload = [&](uint32_t c) {
+            if (smallP) {
+                return 0.50 * std::max(0., effective(c, 1) - 1) + 0.35 * std::max(0., effective(c, 0) - 1)
+                     + 0.15 * std::max(0., effective(c, 3) - 1);
+            }
             return 0.75 * std::max(0., effective(c, 1) - 1) + 0.15 * std::max(0., effective(c, 3) - 1)
                  + 0.10 * std::max(0., effective(c, 0) - 1.2);
         };

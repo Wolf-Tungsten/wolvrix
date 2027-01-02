@@ -241,6 +241,28 @@ static void groupSharedStorage(const Schedule& schedule, StorageOrder& order) {
     std::ranges::stable_sort(order.states, {}, [&](std::size_t index) { return groups[index]; });
 }
 
+// Separate a lane's private temporaries from the values it publishes
+// to siblings. Group publications with the same set of remote readers.
+static void groupFrozenStorage(const Schedule& schedule, StorageOrder& order) {
+    const auto lanes = schedule.stateCut->lanesPerIsland;
+    if (lanes < 2 || lanes > 64) return;
+    std::vector<std::uint32_t> writer(order.nodes.size());
+    for (const auto& task : schedule.mtasks->tasks)
+        for (auto node : std::span(schedule.compute).subspan(task.slotBegin, task.slotCount))
+            writer[node] = task.thread;
+    std::vector<std::uint64_t> readers(order.nodes.size());
+    for (const auto& boundary : schedule.boundaries) {
+        if (boundary.producer == noNode) continue;
+        auto& mask = readers[boundary.producer];
+        for (auto node : boundary.consumers)
+            if (writer[node] != writer[boundary.producer])
+                mask |= UINT64_C(1) << (writer[node] % lanes);
+    }
+    std::ranges::stable_sort(order.nodes, {}, [&](NodeId id) {
+        return std::pair{writer[id], readers[id]};
+    });
+}
+
 StorageOrder storageOrder(const Schedule& schedule, std::span<const std::uint32_t> nbaOwners) {
     auto order = naturalStorageOrder(schedule, nbaOwners);
     if (schedule.mtasks && schedule.simThreads > 1 && schedule.cacheGroups == 2 &&
@@ -250,6 +272,7 @@ StorageOrder storageOrder(const Schedule& schedule, std::span<const std::uint32_
     if (schedule.stateCut) {
         const auto& cut = *schedule.stateCut;
         if (cut.hierarchical) {
+            if (schedule.mtasks && schedule.mtasks->freezeSchedule) groupFrozenStorage(schedule, order);
             const std::size_t nS = schedule.states.size();
             std::vector<std::uint64_t> rMask(nS, 0);
             for (std::size_t s = 0; s < nS; ++s) {
@@ -2869,7 +2892,7 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     Storage stateStorage(statePrefix);
     std::vector<std::vector<OperationId>> zeroedInitializers;
     std::size_t statePoolCount = 0;
-    const bool emitStateTrace = core::generationFlag("emit-state-trace", false);
+    const bool emitEvolution = core::generationOption("collect-evolution-db") != nullptr;
     if (backdoor) {
         if (schedule.states.size() > UINT32_MAX)
             throw std::invalid_argument("GRHSIM backdoor state IDs exceed 32 bits");
@@ -2877,10 +2900,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         plan.graph = graph.symbol();
         plan.states.reserve(schedule.states.size());
     }
-    if (emitStateTrace) {
+    if (emitEvolution) {
         if (schedule.states.size() > UINT32_MAX)
-            throw std::invalid_argument("GRHSIM state-trace state IDs exceed 32 bits");
-        auto& plan = shape.stateTrace.emplace();
+            throw std::invalid_argument("GRHSIM Evolution state IDs exceed 32 bits");
+        auto& plan = shape.evolution.emplace();
         plan.states.reserve(schedule.states.size());
     }
     std::vector<std::pair<std::size_t, std::size_t>> cells(schedule.states.size());
@@ -2897,8 +2920,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         cells[i] = stateStorage.allocate(storageTypeName, !type.shape.empty() && !smallLeafArray(type));
     }
     const auto logical = graph.metadata("grhsim.bitplane.order");
-    if (logical && (shape.waveform || backdoor || sampleState || emitStateTrace))
-        throw std::invalid_argument("Disable bitplanes with waveform, backdoor, state-trace or state sampling");
+    if (logical && (shape.waveform || backdoor || sampleState || emitEvolution))
+        throw std::invalid_argument("Disable bitplanes with waveform, backdoor, Evolution or state sampling");
     struct View { std::size_t index; unsigned plane; };
     std::unordered_map<std::string, View> views;
     const auto record = [&](const std::string& name, View view) {
@@ -2913,8 +2936,8 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
         const auto [pool, cell] = cells[i];
         if (shape.backdoor)
             shape.backdoor->states.push_back({statePath(graph, declaration), declaration, type, pool, cell});
-        if (shape.stateTrace && type.kind == ValueType::Logic)
-            shape.stateTrace->states.push_back({graph.operationDisplayName(declaration), type, pool, cell});
+        if (shape.evolution && type.kind == ValueType::Logic)
+            shape.evolution->states.push_back({graph.operationDisplayName(declaration), type, pool, cell});
         statePoolCount = std::max(statePoolCount, pool + 1);
         StateShape state{type, storageCellName(statePrefix, pool, cell), i};
         states.emplace(declaration, std::move(state));
@@ -2953,9 +2976,9 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
             return std::tie(state.path, state.declaration.index, state.declaration.generation);
         });
     }
-    if (shape.stateTrace) {
-        shape.stateTrace->poolCount = statePoolCount;
-        std::ranges::sort(shape.stateTrace->states, {}, [](const auto& state) {
+    if (shape.evolution) {
+        shape.evolution->poolCount = statePoolCount;
+        std::ranges::sort(shape.evolution->states, {}, [](const auto& state) {
             return std::tie(state.symbol, state.pool, state.slot);
         });
     }
@@ -3032,12 +3055,12 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
     std::vector<std::string> inputMembers;
     inputMembers.reserve(inputs.size());
     for (const auto& port : inputs) inputMembers.push_back(addPublicPort(shape, graph, port, ports, true));
-    if (shape.stateTrace) {
+    if (shape.evolution) {
         for (std::size_t idx = 0; idx < inputs.size(); ++idx) {
             const auto type = graph.valueLogicalType(inputs[idx].value);
             if (type.kind != ValueType::Logic || !type.shape.empty() || type.width <= 0)
                 continue;
-            shape.stateTrace->inputs.push_back({
+            shape.evolution->inputs.push_back({
                 inputs[idx].name,
                 inputMembers[idx],
                 static_cast<std::uint32_t>(type.width),
@@ -3592,7 +3615,10 @@ Shape planStorageAndScopes(const Design& design, const Graph& graph, const Sched
                 uint32_t bestLocal = 0;
                 uint64_t bestLoad = UINT64_MAX;
                 const std::size_t baseLane = static_cast<std::size_t>(bkt.dstIsland) * B;
-                for (uint32_t l = 0; l < B; ++l) {
+                // Leave the caller free to dispatch the next round once all
+                // commits are visible. Keep every copy on its receiver island.
+                const bool reserveCaller = baseLane == 0 && B >= 4 && schedule.mtasks && schedule.mtasks->freezeSchedule;
+                for (uint32_t l = reserveCaller ? 1U : 0U; l < B; ++l) {
                     if (laneShadowLoad[baseLane + l] < bestLoad) {
                         bestLoad = laneShadowLoad[baseLane + l];
                         bestLocal = l;

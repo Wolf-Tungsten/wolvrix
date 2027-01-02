@@ -5633,6 +5633,32 @@ void testEventActivityPlanRoundTrip()
         halfwordChanges(16, false);
         halfwordChanges(16, true);
         halfwordChanges(16, false, true);
+        for (unsigned variant = 0; variant < 4; ++variant) {
+            auto test = byteShape;
+            const auto node = memoryPlan.compute[16];
+            auto& statements = test.nodes[node];
+            statements.clear();
+            for (unsigned j = 0; j < 8; ++j) {
+                const auto dst = "grh_storage_9[" + std::to_string(j + (variant == 1 && j >= 4)) + "]";
+                const auto flag = "frame.grh_chg_16_" + std::to_string(variant == 2 && j >= 4 ? 1 : 0);
+                const auto shift = std::to_string(1 + j + (variant == 3 && j >= 4));
+                statements.push_back({{}, "{\nauto next = static_cast<std::uint8_t>(((static_cast<std::uint32_t>(((grh_runtime::"
+                    "loadBitIntLimb(grh_storage_7[0], 0U) >> " + shift + "U) & 0x1ULL))) & 0x1ULL));\n" +
+                    flag + " |= static_cast<std::uint8_t>(next != " + dst + ");\n" + dst + " = next;\n}\n"});
+            }
+            statements.push_back({{}, "consume(frame.grh_chg_16_0);\n"});
+            auto& segments = test.nodeSegments[node];
+            segments = {};
+            segments.ends = {8, 9};
+            segments.fields = {"std::uint8_t grh_chg_16_0{};", "std::uint8_t grh_chg_16_1{};"};
+            const auto model = partition::planSkeleton(g, memoryPlan, std::move(test), options, 1);
+            std::string code;
+            for (const auto& function : model.functions)
+                if (function.name == "compute_node_" + std::to_string(node) + "_segment_0")
+                    for (const auto& statement : function.statements) code += statement.code;
+            require(!code.empty() && (code.find("publishBitBytes") != code.npos) == (variant == 0 && !counts && !model.provenanceGraph),
+                    "Pack only consecutive one-bit publications with a common change flag");
+        }
         const auto maskedChain = [&](bool gap, std::size_t extraUse, std::size_t bitCount = 0,
                                      std::size_t bitwiseCount = 0) {
             auto test = byteShape;

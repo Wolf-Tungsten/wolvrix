@@ -2434,7 +2434,7 @@ std::optional<HierGeometry> resolveHierGeometry(std::size_t simThreads, std::siz
     if (simThreads % P != 0) return std::nullopt;
     const std::size_t L = simThreads / P;
 
-    std::size_t I = P;
+    std::size_t I = core::generationOption("state-work") && L == 8 && (P == 4 || P == 5) ? 2 * P : P;
     if (const char* v = core::generationOption("hier-islands"); v && v[0] != '\0') {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(v, &end, 10);
@@ -2576,6 +2576,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     const auto& units = schedule.units;
     const auto size = std::ranges::max(graph.operations(), {}, &OperationId::index).index + 1;
     const bool useGuide = wantHier && model && model->sampleCount() > 0;
+    const char* workPath = useGuide ? core::generationOption("state-work") : nullptr;
     guide::RepCutScenarioTable scenTbl;
     std::vector<uint32_t> opToUnitIdx;
     if (useGuide) {
@@ -2590,6 +2591,15 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         repOpts.provisionalCover = physAux;
         repOpts.siliconCalibration = true;
         scenTbl = model->buildRepCutScenarioTable(graph, units, repOpts);
+        if (workPath && scenTbl.numScenarios) {
+            for (std::size_t ui = 0; ui < units.size(); ++ui) {
+                const double active = std::min<double>(scenTbl.opActiveTicks[ui], 8.0);
+                const double idle = active * 0.04;
+                scenTbl.opLiveBlend[ui] += idle;
+                for (unsigned w = 0; w < 4; ++w)
+                    scenTbl.opWorkloadTicks[ui * 4 + w] += idle;
+            }
+        }
         opToUnitIdx.assign(size, none);
         for (std::size_t ui = 0; ui < units.size(); ++ui)
             opToUnitIdx[units[ui].index] = static_cast<uint32_t>(ui);
@@ -2789,9 +2799,11 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
     }
     if (h.nodeWeights.size() < 2 && !wantHier) return;
     std::vector<uint64_t> rawNodeW(h.nodeWeights.size(), 0);
+    Indices exclusive(workPath ? size : 0, none);
     std::vector<Indices> roots(h.nodeWeights.size());
     for (auto op : units) if (vertex[op.index] != none) {
         auto v = remap[vertex[op.index]];
+        if (workPath) exclusive[op.index] = v;
         const uint64_t w = useGuide ? static_cast<uint64_t>(cost[op.index]) : uint64_t{64};
         rawNodeW[v] += w;
         h.nodeWeights[v] += static_cast<uint32_t>(std::min<uint64_t>(UINT32_MAX / 8, w));
@@ -2816,6 +2828,7 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         unique(dst);
         saturated[i] = saturated[i] || dst.size() > satCap;
         if (!saturated[i] && !dst.empty()) {
+            if (workPath && dst.size() == 1) exclusive[i] = dst.front();
             const uint64_t opLiveW = useGuide ? static_cast<uint64_t>(cost[i]) : uint64_t{1};
             const uint64_t opEdgeW = useGuide ? std::max<uint64_t>(statCost[i], opLiveW) : uint64_t{1};
             for (auto n : dst) {
@@ -2870,7 +2883,73 @@ void cutStateCones(Graph& graph, Schedule& schedule, std::size_t threads, guide:
         Indices{}.swap(dst);
     }
     users.clear();
+    if (workPath) {
+        std::vector<double> scale(rawNodeW.size(), 1.0);
+        for (unsigned v = 0; v < rawNodeW.size(); ++v) {
+            const double ticks = rawNodeW[v] / 256.0;
+            if (ticks <= 4096 || roots[v].size() > 1) continue;
+            scale[v] = std::sqrt(4096.0 / ticks);
+            rawNodeW[v] = std::llround(rawNodeW[v] * scale[v]);
+            h.nodeWeights[v] = rawNodeW[v];
+        }
+        for (auto op : units) {
+            if (exclusive[op.index] == none) continue;
+            const auto factor = scale[exclusive[op.index]];
+            if (factor >= 1.0) continue;
+            const auto ui = opToUnitIdx[op.index];
+            cost[op.index] = std::llround(cost[op.index] * factor);
+            scenTbl.opActiveTicks[ui] *= factor;
+            scenTbl.opLiveBlend[ui] *= factor;
+            for (unsigned w = 0; w < 4; ++w) scenTbl.opWorkloadTicks[4 * ui + w] *= factor;
+            if (ui + 1 >= scenTbl.termOffsets.size()) continue;
+            for (auto j = scenTbl.termOffsets[ui]; j < scenTbl.termOffsets[ui + 1]; ++j) {
+                auto& term = scenTbl.auxiliaryTerms[j];
+                term.ticks *= factor;
+                for (unsigned w = 0; w < 4; ++w)
+                    scenTbl.auxiliaryWorkloadTicks[4 * term.auxIndex + w] *= factor;
+            }
+        }
+    }
     std::vector<uint64_t> rawEdgeW;
+    if (workPath) {
+        std::ifstream fp(workPath);
+        std::unordered_map<std::string, double> history;
+        std::string s;
+        double mass = 0.0;
+        while (fp >> s) {
+            if (!(fp >> mass) || !(mass > 0.0 && mass <= 1e6) || !history.emplace(s, mass).second)
+                throw std::runtime_error("invalid state work entry");
+        }
+        if (!fp.eof() || history.empty()) throw std::runtime_error("cannot read state work");
+        std::vector<double> projected(roots.size());
+        for (auto op : graph.operations()) {
+            if (state[op.index] == none) continue;
+            const auto sym = graph.symbolText(graph.operationSymbol(op));
+            auto it = history.find(std::string(sym));
+            if (it != history.end()) projected[remap[state[op.index]]] += it->second;
+        }
+        const auto total = std::accumulate(projected.begin(), projected.end(), 0.0);
+        const auto initial = std::accumulate(rawNodeW.begin(), rawNodeW.end(), 0.0) / 256.0;
+        // Use eight parts historical work to one part structural estimate.
+        constexpr double ratio = 8.0;
+        const auto k = ratio * initial / std::max(1.0, total);
+        scenTbl.stateWorkTicks.assign(units.size(), 0.0f);
+        for (unsigned v = 0; v < roots.size(); ++v) {
+            if (projected[v] < 0.001 || roots[v].empty()) continue;
+            const auto ticks = std::min(projected[v] * k, (UINT32_MAX - h.nodeWeights[v]) / 256.0);
+            const auto w = static_cast<uint32_t>(std::llround(256 * ticks));
+            rawNodeW[v] += w;
+            h.nodeWeights[v] += w;
+            const auto share = ticks / roots[v].size();
+            for (auto op : roots[v]) {
+                const auto ui = opToUnitIdx[op];
+                cost[op] += std::min<uint64_t>(UINT32_MAX - cost[op], std::llround(share * 256.0));
+                scenTbl.opLiveBlend[ui] += share;
+                for (unsigned j = 0; j < 4; ++j) scenTbl.opWorkloadTicks[ui * 4 + j] += share;
+                scenTbl.stateWorkTicks[ui] += share;
+            }
+        }
+    }
     h.edges.reserve(weights.size());
     rawEdgeW.reserve(weights.size());
     std::vector<std::pair<Indices, uint64_t>> sortedEdges(weights.begin(), weights.end());
@@ -4424,6 +4503,26 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
     const bool enableP2B =
         w13LocalNbaMode() == W13LocalNbaMode::Quiescent &&
         w13LocalNbaBudget() > 0 && w13LocalNbaIslandCap() > 0;
+    StateAccessTable access;
+    std::vector<std::string> accessNames;
+    if (const char* path = core::generationOption("state-access")) {
+        std::ifstream fp(path);
+        std::string name;
+        StateAccessCost row{};
+        std::vector<StateAccessCost> data;
+        while (fp >> name) {
+            if (!(fp >> row.prior >> row.reader >> row.writer) || !(row.prior > 0 && row.prior < 1e9 &&
+                  row.reader >= 0 && row.reader < 1e9 && row.writer >= 0 && row.writer < 1e9))
+                throw std::runtime_error("invalid historical access costs");
+            accessNames.push_back(name);
+            data.push_back(row);
+        }
+        if (!fp.eof() || data.empty()) throw std::runtime_error("cannot read historical access costs");
+        access.reserve(data.size());
+        for (std::size_t i = 0; i < data.size(); ++i)
+            if (!access.emplace(accessNames[i], data[i]).second)
+                throw std::runtime_error("duplicate historical access cost");
+    }
     for (int p2bPass = 0; p2bPass < 2; ++p2bPass) {
     auto& cut = *schedule.stateCut;
     const uint32_t C = cut.islandCount;
@@ -4626,7 +4725,7 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
     auto& plan = schedule.mtasks.emplace();
     plan.simThreads = schedule.simThreads;
     plan.placementMode = PlacementMode::HierarchicalKm1;
-    plan.freezeSchedule = false;
+    plan.freezeSchedule = core::generationOption("state-work") != nullptr;
     cut.islandTaskBegin.assign(C, 0u);
     cut.islandTaskEnd.assign(C, 0u);
 
@@ -4638,7 +4737,7 @@ static void planHierarchicalStateWorkers(const Graph& graph, Schedule& schedule,
         std::size_t islEdges = 0;
         planMTasksIsland(graph, schedule, islandNodes[c], c, cut.physicalCcdOfIsland(c), B, multiExportComp,
                          hasExportWriter, isExportedState, model, plan.tasks, newCompute,
-                         &slices[c], &islCP, &islEdges, nodeExportCommitCost);
+                         &slices[c], &islCP, &islEdges, nodeExportCommitCost, access.empty() ? nullptr : &access);
         plan.criticalPathCost = std::max(plan.criticalPathCost, islCP);
         plan.dagEdges += islEdges;
         cut.islandTaskEnd[c] = static_cast<uint32_t>(plan.tasks.size());

@@ -63,7 +63,7 @@
   | 内部波形重建 | 独立观察器按依赖顺序执行重建块。每次打开文件后的首帧全量重建。后续采样仅在块的全部外部操作数和读取的持久状态逐字节相同时复用结果。动态索引需比较整个源数组及外部索引依赖。端口刷新、拆分状态拷贝、依赖无法完整比较或比较成本过高的块继续执行。缓存仅属于观察器，不改变模型调度与覆盖率采样。 |
   | 模型快照 | 生成时启用后提供 `save_snapshot(write) const` 和 `load_snapshot(read)`，两个参数类型均为 `const std::function<void(void*, std::size_t)>&`。宿主负责按回调顺序完整写出或读入指定字节数，写出时只读缓冲区，短读写须抛异常。状态范围和校验见 E-21。 |
   | `-backdoor=1` | 生成 `BackdoorStatus` 和按 `uint32_t state_id` 访问的六个方法。读写 `logic` 用 `uint64_t` 字数组的 span，读写 `real` 用 `double`，`string` 读入调用方字符串，写入时复制 `string_view`。仅在 `eval()` 正常返回后开放，进入下一次 `init()` 或 `eval()` 时关闭。 |
-  | `-gen-emit-state-trace=1` | 生成 `<stem>_state_trace.hpp` 与内建 `grh_state_trace::Writer`，禁用下降沿延后以逐相精确采样，并在 `eval()` 首尾按需捕获 `GrhSrc02` 轨迹（通过 `RuntimeOptions::stateTrace` 或 `+grhsim-state-trace=PATH` 及相关 plusargs 触发，析构时自动落盘）。 |
+  | `-gen-collect-evolution-db=DIR` | 由 GRHSIM 采集模式传入生成期元数据目录，依赖状态轨迹采集器。元数据嵌入模型。运行时默认从首次 eval 连续记录，在可执行文件旁发布单个 SQLite 画像切片。可用 plusargs 调整区间、窗口、步长与输出位置。支持任务计时的层级模型同步采集。 |
   | 活动驱动输出 | 内部头增加 `<bit>` |
   | 动态计数 | 内部头增加 `<string>`，API 源增加 `<charconv>`、`<cstdlib>` |
 - **参数** 在生成模型时分别传入 pass 参数 `-gen-waveform=1`、`-gen-snapshot=1`。两项默认关闭，可单独启用或同时启用。`eval()` 内不插入波形和快照调用。启用波形时，模型编译需包含 `external/libfst/src`，宿主链接 `wolvrix-libfst` 和 zlib。模型快照与状态采样模式互斥。头文件的类型能力、动态计数和活动输出开关分别见 E-02、E-09、E-22。
@@ -822,13 +822,14 @@ Local 或 Shape 以 Design 实例、GraphId 和 revision 识别计划。优先�
 | `schedule.fuseNba`、`schedule.sparseInlineMaxLanes` | 默认 1、16。符合条件时合并计算与提交派发。稀疏动态掩码路径最多允许 64 个线程，活动线程数不超过阈值时可内联清空提交队列，阈值 0 关闭；不提前在计算阶段写回状态。 |
 | **运行期：分层 State-Cut** | B1 为计算结束后的同步，B2 为导出提交后的归约。下列策略仅在对应路径生效。 |
 | `schedule.fastDispatch`、`schedule.prefetchIncoming` | 默认 1、0。Fast 模式且线程池满员时允许快速派发；第二项开启入边预取。 |
-| `schedule.barrierBareSpins`、`schedule.localBareSpins` | 默认 64、2，分别控制屏障与本地等待的初始忙等次数。 |
-| `schedule.autoOoo`、`schedule.autoOooMinWork`、`schedule.earlyTickets`、`schedule.persistentAsyncP3`、`schedule.ccdWorkDonate`、`schedule.donateMinTicks`、`schedule.donateMaxSlots`、`schedule.warmupSamples` | 分层岛内迟滞自适应乱序窗口（0/4/8）默认开（最小岛工作量阈值默认 15000，显式设置 `oooWindow` 时关闭）；提前完成票据默认跟随工作捐献；跨周期持久异步 P3 影子拉取默认 2（0 关闭）；跨组工作捐献默认关（最小任务代价默认 800，每岛槽位上限默认 6）；热身采样默认 32（最小 4）。 |
+| `schedule.barrierBareSpins`、`schedule.localBareSpins` | 默认 64、2，分别控制屏障与本地等待的初始忙等次数。生成时冻结的快速计划本地默认 16。 |
+| `schedule.progressStripes` | 0 自动，生成时冻结的快速计划用 4 条缓存行，其余用 1 条。显式值向下取 1、2、4、8 中的档位。每个线程按完成步骤轮换发布，取消时更新全部缓存行。 生成时冻结的快速计划在每组至多 8 核的流式提交路径上按物理组分散通知读取。1 组使用原缓存行，2–3 组用两份，4 组以上用四份。每份独立发布相同的接收掩码、错误和轮次信息，接收组号对副本数取余选择读取位置。回绕时清空全部轮次。 |
+| `schedule.autoOoo`、`schedule.autoOooMinWork`、`schedule.earlyTickets`、`schedule.persistentAsyncP3`、`schedule.ccdWorkDonate`、`schedule.donateMinTicks`、`schedule.donateMaxSlots`、`schedule.warmupSamples` | 分层岛内迟滞自适应乱序窗口（0/4/8）默认开（最小岛工作量阈值默认 15000，显式设置 `oooWindow` 时关闭）；提前完成票据默认跟随工作捐献；跨周期持久异步 P3 影子拉取默认 2（0 关闭）。生成时冻结的快速计划默认 3，允许主线程取得全局提交结果后先返回；跨组工作捐献默认关（最小任务代价默认 800，每岛槽位上限默认 6）；热身采样默认 32（最小 4）。 |
 | `schedule.refillPenalty` | 岛内重调度的迁移代价，默认按固定任务占比从 70 增至 120，可指定整数覆盖。 |
 | `schedule.b1LocalOnly`、`schedule.b1PrereqMask` | 默认均开。仅在跨组读均有影子、导出均有锚点、无跨组拉取溢出并满足流式等安全条件时使用局部屏障；`b1LocalOnly=0` 强制走常规 B1，`b1PrereqMask` 按静态前驱掩码收窄本地 P1 等待。 |
 | `schedule.b1OooGather` | 默认允许乱序收集；false 强制顺序收集。 |
 | `schedule.b1AllToAll`、`schedule.b1TreeBcast` | 默认全互联。树形广播默认禁用全互联；显式指定全互联时优先。 |
-| `schedule.b2LeaderOnly`、`schedule.b2DstFilter`、`schedule.b2LightLeader`、`schedule.streamingShadowDrain` | 默认前三项开、第四项关。分别控制仅由组领航者收集/发布 B2、按目标 CCD 过滤发送者掩码、热身选择最轻 P2 线程作 B2 领航者，以及按批流式排空影子缓冲。 |
+| `schedule.b2LeaderOnly`、`schedule.b2DstFilter`、`schedule.b2LightLeader`、`schedule.streamingShadowDrain` | 默认前三项开、第四项关。生成时冻结的快速计划默认流式排空，跳过领航者和工作捐献热身。分别控制仅由组领航者收集/发布 B2、按目标线程组过滤发送者掩码、热身选择最轻 P2 线程作 B2 领航者，以及按批流式排空影子缓冲。 |
 | `schedule.b2Reduce`、`schedule.streaming` | 默认允许 P2→P3 流式拉取，不能流式时用乱序归约。显式指定 `Central`、`Butterfly` 或 `OutOfOrder` 后默认关闭流式，显式流式设置优先。 |
 | **运行期：诊断** | 仅输出诊断，不提供将文件读回分图的入口。 |
 | `schedule.taskPath`、`schedule.taskWarmup`、`schedule.taskStride`、`schedule.taskWindow` | 路径默认空，预热 0，步长 1（最小 1），窗口上限默认 0（不拆窗）。有样本时输出任务耗时 JSON；Fast 用指定路径，其他模式追加 `.modeN`。 |

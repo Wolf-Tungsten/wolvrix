@@ -114,9 +114,7 @@ struct LeafData {
 
 struct PhaseRec {
     std::uint64_t evalIdx = 0;
-    std::array<std::uint64_t, 8> pi{};
-    std::array<std::uint64_t, 10> dpi{};
-    std::vector<std::pair<std::uint32_t, std::uint64_t>> v2Inputs;
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> inputs;
     std::vector<LeafData> deltas;
 };
 
@@ -128,11 +126,9 @@ struct BlockRec {
     std::vector<PhaseRec> phases;
 };
 
-struct SrcTrace {
-    std::uint32_t formatVersion = 1; // 1 = GrhSrc01, 2 = GrhSrc02
+struct EvolutionObservations {
     std::uint32_t nFields = 0;
     std::uint32_t nInputs = 0;
-    std::uint32_t margPhases = 0;
     std::vector<std::string> inputNames;
     std::vector<std::uint32_t> inputWidth;
     std::vector<std::uint32_t> inputToValOrd;
@@ -141,8 +137,9 @@ struct SrcTrace {
     std::vector<std::uint32_t> fieldLeafCnt;
     std::vector<std::uint32_t> fieldLeafBytes;
     std::vector<std::uint32_t> fieldIsArr;
-    std::vector<std::uint32_t> margToggle;
-    std::vector<std::uint32_t> margNz;
+    // Evolution pools rates by workload. Negative means missing, distinct from zero.
+    std::vector<double> pooledRate;
+    std::vector<std::uint8_t> confidence;
     std::vector<BlockRec> blocks;
 
     // Mapping between trace field index and dense local state index [0..nStates).
@@ -164,7 +161,7 @@ constexpr std::uint32_t kMaxTraceBlocks = 65'536u;
 constexpr std::uint32_t kMaxTraceNameBytes = 65'536u;
 constexpr std::uint32_t kMaxTraceRecordBytes = 16u << 20;
 
-SrcTrace loadSrcTrace(const std::filesystem::path& path,
+EvolutionObservations loadEvolutionObservations(const std::filesystem::path& path,
                       const std::unordered_map<std::string, std::uint32_t>& stateSymToIdx,
                       const std::unordered_map<std::string, std::pair<std::uint32_t, std::uint8_t>>& bitplaneSymToStateBit,
                       const std::vector<std::uint8_t>& stateBitplaneWidth,
@@ -173,33 +170,28 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
 {
     std::ifstream in(path, std::ios::binary);
     if (!in)
-        invalidTrace(path, "cannot open GrhSrc01/GrhSrc02 trace file");
+        invalidTrace(path, "cannot open Evolution observations");
     std::array<char, 8> magic{};
     readExact(in, magic.data(), magic.size(), path, "magic header");
     const std::string_view magicSv(magic.data(), magic.size());
-    SrcTrace tr;
-    if (magicSv == "GrhSrc01") {
-        tr.formatVersion = 1;
-    } else if (magicSv == "GrhSrc02") {
-        tr.formatVersion = 2;
-    } else {
-        invalidTrace(path, "invalid GrhSrc magic (expected GrhSrc01 or GrhSrc02)");
-    }
+    EvolutionObservations tr;
+    if (magicSv != "EvoObs01")
+        invalidTrace(path, "invalid Evolution observations");
 
-    std::array<std::uint32_t, 6> hdr{};
+    std::array<std::uint32_t, 3> hdr{};
     readExact(in, hdr.data(), hdr.size(), path, "header");
+    tr.confidence.assign(numStates, 0);
     tr.nFields = hdr[0];
-    tr.nInputs = (tr.formatVersion == 2) ? hdr[1] : 0u;
+    tr.nInputs = hdr[1];
     const std::uint32_t nBlocks = hdr[2];
-    tr.margPhases = hdr[4];
     if (tr.nFields > kMaxTraceFields)
-        invalidTrace(path, "GrhSrc field count exceeds safety limit");
+        invalidTrace(path, "Evolution field count exceeds safety limit");
     if (tr.nInputs > kMaxTraceInputs)
-        invalidTrace(path, "GrhSrc input count exceeds safety limit");
+        invalidTrace(path, "Evolution input count exceeds safety limit");
     if (nBlocks > kMaxTraceBlocks)
-        invalidTrace(path, "GrhSrc block count exceeds safety limit");
+        invalidTrace(path, "Evolution block count exceeds safety limit");
 
-    if (tr.formatVersion == 2) {
+    {
         tr.inputNames.resize(tr.nInputs);
         tr.inputWidth.resize(tr.nInputs);
         tr.inputToValOrd.assign(tr.nInputs, 0u);
@@ -207,11 +199,13 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
             std::array<std::uint32_t, 2> imeta{};
             readExact(in, imeta.data(), imeta.size(), path, "input metadata");
             if (imeta[0] > kMaxTraceNameBytes)
-                invalidTrace(path, "GrhSrc02 input name length exceeds safety limit");
+                invalidTrace(path, "Evolution input name length exceeds safety limit");
             tr.inputNames[i].resize(imeta[0]);
             if (imeta[0] > 0)
                 readExact(in, tr.inputNames[i].data(), imeta[0], path, "input name");
             tr.inputWidth[i] = imeta[1];
+            if (tr.inputNames[i].empty())
+                continue;
             if (const auto it = piNameToValOrd.find(tr.inputNames[i]); it != piNameToValOrd.end()) {
                 tr.inputToValOrd[i] = it->second;
                 ++tr.matchedInputs;
@@ -232,7 +226,7 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         std::array<std::uint32_t, 5> meta{};
         readExact(in, meta.data(), meta.size(), path, "field metadata");
         if (meta[0] > kMaxTraceNameBytes)
-            invalidTrace(path, "GrhSrc field name length exceeds safety limit");
+            invalidTrace(path, "Evolution field name length exceeds safety limit");
         tr.fieldNames[i].resize(meta[0]);
         if (meta[0] > 0)
             readExact(in, tr.fieldNames[i].data(), meta[0], path, "field name");
@@ -241,6 +235,8 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         tr.fieldLeafBytes[i] = meta[3];
         tr.fieldIsArr[i] = meta[4];
 
+        if (tr.fieldNames[i].empty())
+            continue;
         if (const auto it = stateSymToIdx.find(tr.fieldNames[i]); it != stateSymToIdx.end()) {
             tr.fieldToState[i] = it->second;
             tr.stateToField[it->second] = i;
@@ -254,10 +250,20 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         }
     }
 
-    tr.margToggle.resize(tr.nFields);
-    tr.margNz.resize(tr.nFields);
-    readExact(in, tr.margToggle.data(), tr.nFields, path, "marginal toggle counters");
-    readExact(in, tr.margNz.data(), tr.nFields, path, "marginal nonzero counters");
+    {
+        tr.pooledRate.resize(tr.nFields);
+        readExact(in, tr.pooledRate.data(), tr.nFields, path, "profile rates");
+        std::vector<std::uint8_t> confidence(tr.nFields);
+        readExact(in, confidence.data(), tr.nFields, path, "profile confidence");
+        for (std::uint32_t i = 0; i < tr.nFields; ++i) {
+            const double rate = tr.pooledRate[i];
+            if (confidence[i] > 100 || !(rate == -1.0 || (rate >= 0.0 && rate <= 1.0)))
+                invalidTrace(path, "invalid profile rate or confidence");
+            const auto s = tr.fieldToState[i];
+            if (s != noState)
+                tr.confidence[s] = std::max(tr.confidence[s], confidence[i]);
+        }
+    }
 
     tr.blocks.resize(nBlocks);
     for (std::uint32_t bi = 0; bi < nBlocks; ++bi) {
@@ -268,18 +274,18 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         blk.length = static_cast<std::uint32_t>(bhdr[1]);
         blk.isVal = static_cast<std::uint8_t>(bhdr[2]);
         if (blk.length == 0 || blk.length > 64)
-            invalidTrace(path, "invalid GrhSrc block length (expected 1..64)");
+            invalidTrace(path, "invalid Evolution block length (expected 1..64)");
 
         std::uint32_t nzCnt = 0;
         readExact(in, &nzCnt, 1, path, "block init count");
         if (nzCnt > kMaxTraceFields)
-            invalidTrace(path, "GrhSrc block init count exceeds safety limit");
+            invalidTrace(path, "Evolution block init count exceeds safety limit");
         blk.initNz.resize(nzCnt);
         for (std::uint32_t j = 0; j < nzCnt; ++j) {
             std::array<std::uint32_t, 3> rh{};
             readExact(in, rh.data(), rh.size(), path, "init record header");
             if (rh[2] > kMaxTraceRecordBytes)
-                invalidTrace(path, "GrhSrc init record byte length exceeds safety limit");
+                invalidTrace(path, "Evolution init record byte length exceeds safety limit");
             blk.initNz[j].stateIdx = rh[0];
             blk.initNz[j].leafIdx = rh[1];
             blk.initNz[j].bytes.resize(rh[2]);
@@ -290,33 +296,30 @@ SrcTrace loadSrcTrace(const std::filesystem::path& path,
         for (std::uint32_t t = 0; t < blk.length; ++t) {
             auto& pr = blk.phases[t];
             readExact(in, &pr.evalIdx, 1, path, "phase eval index");
-            if (tr.formatVersion == 1) {
-                readExact(in, pr.pi.data(), pr.pi.size(), path, "phase PI values");
-                readExact(in, pr.dpi.data(), pr.dpi.size(), path, "phase DPI values");
-            } else {
+            {
                 std::uint32_t piCnt = 0;
                 readExact(in, &piCnt, 1, path, "phase input count");
                 if (piCnt > kMaxTraceInputs)
-                    invalidTrace(path, "GrhSrc02 phase input count exceeds safety limit");
-                pr.v2Inputs.resize(piCnt);
+                    invalidTrace(path, "Evolution phase input count exceeds safety limit");
+                pr.inputs.resize(piCnt);
                 for (std::uint32_t j = 0; j < piCnt; ++j) {
                     std::uint32_t inputIdx = 0;
                     std::uint64_t val = 0;
                     readExact(in, &inputIdx, 1, path, "phase input index");
                     readExact(in, &val, 1, path, "phase input value");
-                    pr.v2Inputs[j] = {inputIdx, val};
+                    pr.inputs[j] = {inputIdx, val};
                 }
             }
             std::uint32_t dCnt = 0;
             readExact(in, &dCnt, 1, path, "phase delta count");
             if (dCnt > kMaxTraceFields)
-                invalidTrace(path, "GrhSrc phase delta count exceeds safety limit");
+                invalidTrace(path, "Evolution phase delta count exceeds safety limit");
             pr.deltas.resize(dCnt);
             for (std::uint32_t j = 0; j < dCnt; ++j) {
                 std::array<std::uint32_t, 3> dh{};
                 readExact(in, dh.data(), dh.size(), path, "delta record header");
                 if (dh[2] > kMaxTraceRecordBytes)
-                    invalidTrace(path, "GrhSrc delta record byte length exceeds safety limit");
+                    invalidTrace(path, "Evolution delta record byte length exceeds safety limit");
                 pr.deltas[j].stateIdx = dh[0];
                 pr.deltas[j].leafIdx = dh[1];
                 pr.deltas[j].bytes.resize(dh[2]);
@@ -425,12 +428,8 @@ struct PrecomputedGraph {
     std::vector<std::uint32_t> valShapeOff;
     std::vector<std::uint16_t> valShapeCnt;
     std::vector<std::uint8_t> valIsSigned;
-    std::vector<std::int8_t> valPiIdx;
-    std::vector<std::int8_t> valDpiIdx;
     std::vector<std::uint8_t> valIsClock;
     std::vector<std::uint8_t> valIsConst;
-    std::vector<std::uint32_t> piVals;
-    std::vector<std::uint32_t> dpiVals;
 
     std::vector<std::uint32_t> stateDeclOpOrd;
     std::unordered_map<std::string, std::uint32_t> stateSymToIdx;
@@ -466,8 +465,6 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
     pg.valShapeOff.assign(pg.nVals + 1, 0);
     pg.valShapeCnt.assign(pg.nVals + 1, 0);
     pg.valIsSigned.assign(pg.nVals + 1, 0);
-    pg.valPiIdx.assign(pg.nVals + 1, -1);
-    pg.valDpiIdx.assign(pg.nVals + 1, -1);
     pg.valIsClock.assign(pg.nVals + 1, 0);
     pg.valIsConst.assign(pg.nVals + 1, 0);
 
@@ -499,7 +496,7 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
             pg.valIsConst[ord] = 1;
     });
 
-    // Map primary inputs by symbol name (for GrhSrc02) and positionally for the first 8 (GrhSrc01).
+    // Bind replay inputs by logical name.
     const auto inputs = graph.inputPorts();
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         const auto vOrd = valIndex.find(graph.id(), inputs[i].value);
@@ -509,10 +506,6 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
         const auto disp = graph.valueDisplayName(inputs[i].value);
         if (!disp.empty() && disp != inputs[i].name)
             pg.piNameToValOrd.emplace(disp, vOrd);
-        if (i < 8) {
-            pg.valPiIdx[vOrd] = static_cast<std::int8_t>(i);
-            pg.piVals.push_back(vOrd);
-        }
         std::string lower = inputs[i].name;
         for (char& ch : lower) {
             if (ch >= 'A' && ch <= 'Z')
@@ -525,7 +518,6 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
     std::vector<std::uint32_t> opToState(pg.nOps + 1, noState);
     pg.opPrimaryResult.assign(pg.nOps + 1, 0);
 
-    std::vector<core::ValueId> xsRamDpi, xsFlashDpi, xsJtagDpi, genericDpi;
     core::detail::forEachSerializedOperation(graph, [&](std::uint32_t ord, core::OperationId op) {
         const auto kind = graph.opKind(op);
         const auto results = graph.opResults(op);
@@ -551,44 +543,10 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
             for (const auto d : st.shape)
                 dims.push_back(static_cast<std::uint32_t>(std::max<std::int64_t>(1, d)));
             pg.stateArrayShape.push_back(std::move(dims));
-        } else if (kind == sim::op::dpicCall && !results.empty()) {
-            std::string_view target;
-            if (const auto attr = graph.opAttrRange(op).find("targetImportSymbol"))
-                target = attr->value().asString();
-            if (target == "difftest_ram_read") {
-                for (const auto r : results) xsRamDpi.push_back(r);
-            } else if (target == "flash_read") {
-                for (const auto r : results) xsFlashDpi.push_back(r);
-            } else if (target == "jtag_tick") {
-                for (const auto r : results) xsJtagDpi.push_back(r);
-            }
-            for (const auto r : results)
-                genericDpi.push_back(r);
         }
     });
 
     pg.nStates = static_cast<std::uint32_t>(pg.stateDeclOpOrd.size());
-
-    // Bind DPI outputs (XiangShan targetImportSymbol convention when present, else positional).
-    if (!xsRamDpi.empty() || !xsFlashDpi.empty() || !xsJtagDpi.empty()) {
-        for (std::size_t i = 0; i < xsRamDpi.size() && i < 4; ++i) {
-            const auto vo = valIndex.find(graph.id(), xsRamDpi[i]);
-            if (vo) { pg.valDpiIdx[vo] = static_cast<std::int8_t>(i); pg.dpiVals.push_back(vo); }
-        }
-        if (!xsFlashDpi.empty()) {
-            const auto vo = valIndex.find(graph.id(), xsFlashDpi.front());
-            if (vo) { pg.valDpiIdx[vo] = 4; pg.dpiVals.push_back(vo); }
-        }
-        for (std::size_t i = 0; i < xsJtagDpi.size() && i < 5; ++i) {
-            const auto vo = valIndex.find(graph.id(), xsJtagDpi[i]);
-            if (vo) { pg.valDpiIdx[vo] = static_cast<std::int8_t>(5 + i); pg.dpiVals.push_back(vo); }
-        }
-    } else {
-        for (std::size_t i = 0; i < genericDpi.size() && i < 10; ++i) {
-            const auto vo = valIndex.find(graph.id(), genericDpi[i]);
-            if (vo) { pg.valDpiIdx[vo] = static_cast<std::int8_t>(i); pg.dpiVals.push_back(vo); }
-        }
-    }
 
     // Build flat need-op table & shared flat operand ordinals for all operations.
     std::vector<std::uint32_t> opInOff(pg.nOps + 1, 0);
@@ -640,7 +598,7 @@ PrecomputedGraph prepareGraph(const core::Graph& graph, const SerializedIndex& v
         if (!oOrd)
             continue;
         const std::uint32_t ov = pg.opPrimaryResult[oOrd];
-        if (!ov || pg.valDpiIdx[ov] >= 0)
+        if (!ov || graph.opKind(op) == sim::op::dpicCall)
             continue;
         const auto kind = graph.opKind(op);
         FlatEvalOp fop;
@@ -718,7 +676,7 @@ struct BlockWords {
     std::vector<Word> stateD; // [nStates]
 };
 
-void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec& blk,
+void evalBlock64(const PrecomputedGraph& pg, const EvolutionObservations& tr, const BlockRec& blk,
                  std::vector<Word>& planes, BlockWords& out)
 {
     const std::uint32_t len = blk.length;
@@ -774,42 +732,19 @@ void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec&
     }
 
     out.stateD.assign(pg.nStates, 0);
-    std::array<std::array<Word, 64>, 8> piPlanes{};
-    std::array<std::array<Word, 64>, 10> dpiPlanes{};
-    std::vector<std::array<Word, 64>> v2PiPlanes;
-    if (tr.formatVersion == 2 && tr.nInputs > 0)
-        v2PiPlanes.resize(tr.nInputs);
+    std::vector<std::array<Word, 64>> piPlanes(tr.nInputs);
     for (std::uint32_t k = 0; k < len; ++k) {
         const auto& pr = blk.phases[k];
         const Word kBit = Word{1} << k;
-        if (tr.formatVersion == 1) {
-            for (int p = 0; p < 8; ++p) {
-                std::uint64_t v = pr.pi[p];
-                while (v) {
-                    const int b = std::countr_zero(v);
-                    piPlanes[p][b] |= kBit;
-                    v &= v - 1;
-                }
-            }
-            for (int d = 0; d < 10; ++d) {
-                std::uint64_t v = pr.dpi[d];
-                while (v) {
-                    const int b = std::countr_zero(v);
-                    dpiPlanes[d][b] |= kBit;
-                    v &= v - 1;
-                }
-            }
-        } else {
-            for (const auto& [inIdx, rawVal] : pr.v2Inputs) {
-                if (inIdx >= tr.nInputs || tr.inputToValOrd[inIdx] == 0)
-                    continue;
-                std::uint64_t v = rawVal;
-                auto& dst = v2PiPlanes[inIdx];
-                while (v) {
-                    const int b = std::countr_zero(v);
-                    dst[b] |= kBit;
-                    v &= v - 1;
-                }
+        for (const auto& [inIdx, rawVal] : pr.inputs) {
+            if (inIdx >= tr.nInputs || tr.inputToValOrd[inIdx] == 0)
+                continue;
+            std::uint64_t v = rawVal;
+            auto& dst = piPlanes[inIdx];
+            while (v) {
+                const int b = std::countr_zero(v);
+                dst[b] |= kBit;
+                v &= v - 1;
             }
         }
         for (const std::uint32_t s : activeScalars) {
@@ -870,46 +805,21 @@ void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec&
     out.validTransMask = transMask;
     bool foundClock = false;
     Word clkCur = 0;
-    if (tr.formatVersion == 1) {
-        for (const std::uint32_t v : pg.piVals) {
-            if (!foundClock && pg.valIsClock[v]) {
-                foundClock = true;
-                clkCur = piPlanes[pg.valPiIdx[v]][0] & validMask;
-            }
-            if (pg.valArrayLen[v] > 0 || pg.valTrackW[v] == 0)
-                continue;
-            const std::uint32_t w = std::min<std::uint32_t>(pg.valTrackW[v], 64);
-            Word* dst = planes.data() + pg.valPlaneOff[v];
-            const auto& src = piPlanes[pg.valPiIdx[v]];
-            for (std::uint32_t b = 0; b < w; ++b)
-                dst[b] = src[b];
+    for (std::uint32_t inIdx = 0; inIdx < tr.nInputs; ++inIdx) {
+        const std::uint32_t v = tr.inputToValOrd[inIdx];
+        if (v == 0)
+            continue;
+        if (!foundClock && pg.valIsClock[v]) {
+            foundClock = true;
+            clkCur = piPlanes[inIdx][0] & validMask;
         }
-        for (const std::uint32_t v : pg.dpiVals) {
-            if (pg.valArrayLen[v] > 0 || pg.valTrackW[v] == 0)
-                continue;
-            const std::uint32_t w = std::min<std::uint32_t>(pg.valTrackW[v], 64);
-            Word* dst = planes.data() + pg.valPlaneOff[v];
-            const auto& src = dpiPlanes[pg.valDpiIdx[v]];
-            for (std::uint32_t b = 0; b < w; ++b)
-                dst[b] = src[b];
-        }
-    } else {
-        for (std::uint32_t inIdx = 0; inIdx < tr.nInputs; ++inIdx) {
-            const std::uint32_t v = tr.inputToValOrd[inIdx];
-            if (v == 0)
-                continue;
-            if (!foundClock && pg.valIsClock[v]) {
-                foundClock = true;
-                clkCur = v2PiPlanes[inIdx][0] & validMask;
-            }
-            if (pg.valArrayLen[v] > 0 || pg.valTrackW[v] == 0)
-                continue;
-            const std::uint32_t w = std::min<std::uint32_t>(pg.valTrackW[v], 64);
-            Word* dst = planes.data() + pg.valPlaneOff[v];
-            const auto& src = v2PiPlanes[inIdx];
-            for (std::uint32_t b = 0; b < w; ++b)
-                dst[b] = src[b];
-        }
+        if (pg.valArrayLen[v] > 0 || pg.valTrackW[v] == 0)
+            continue;
+        const std::uint32_t w = std::min<std::uint32_t>(pg.valTrackW[v], 64);
+        Word* dst = planes.data() + pg.valPlaneOff[v];
+        const auto& src = piPlanes[inIdx];
+        for (std::uint32_t b = 0; b < w; ++b)
+            dst[b] = src[b];
     }
     if (foundClock) {
         const Word clkPrev = clkCur << 1;
@@ -1678,7 +1588,7 @@ void evalBlock64(const PrecomputedGraph& pg, const SrcTrace& tr, const BlockRec&
 Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& options)
 {
     if (options.traces.empty())
-        throw std::invalid_argument("BoolDiff model requires at least one -state-trace=PATH");
+        throw std::invalid_argument("BoolDiff model requires at least one -evolution-observations=PATH");
     if (options.coldFloor < 0.0 || options.coldFloor > 1.0)
         throw std::invalid_argument("BoolDiff -cold-floor must be within [0, 1]");
 
@@ -1690,8 +1600,7 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
     data->dispatchCost = options.dispatchCost;
     data->robustBlendWeight = options.robustBlendWeight;
     data->targetTopology = options.targetTopology;
-    data->hwPriors = cost::HwCostPriors::forTopology(options.targetTopology.simThreads,
-                                                     options.targetTopology.coresPerCcd);
+    data->hwPriors = cost::HwCostPriors::forTopology(options.targetTopology.simThreads, options.targetTopology.coresPerCcd);
     data->costEpoch.semanticEpoch = 1;
 
     const auto valueCount = graph.values().size();
@@ -1751,7 +1660,7 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
 
     // 1. Load all traces in parallel (pure file I/O + read-only stateSymToIdx).
     struct LoadedWL {
-        SrcTrace trace;
+        EvolutionObservations trace;
         double weight = 1.0;
         std::vector<std::size_t> selectedBlocks;
         std::size_t validPhases = 0;
@@ -1767,7 +1676,7 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
 
     const std::size_t ioThreads = resolveWorkerCount(options.threads, options.traces.size());
     parallelFor(ioThreads, options.traces.size(), [&](std::size_t, std::size_t wi) {
-        loaded[wi].trace = loadSrcTrace(options.traces[wi].path, pg.stateSymToIdx,
+        loaded[wi].trace = loadEvolutionObservations(options.traces[wi].path, pg.stateSymToIdx,
                                         pg.bitplaneSymToStateBit, pg.stateBitplaneWidth,
                                         pg.piNameToValOrd, pg.nStates);
     });
@@ -1799,7 +1708,7 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
             lastBlockLen = blk.length;
         }
         if (wl.selectedBlocks.empty())
-            invalidTrace(options.traces[wi].path, "no usable sample blocks found in GrhSrc01 trace");
+            invalidTrace(options.traces[wi].path, "no usable sample blocks found in Evolution trace");
         std::string wlLabel = options.traces[wi].path.stem().string();
         if (wlLabel.empty())
             wlLabel = "wl" + std::to_string(wi);
@@ -2099,6 +2008,7 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
         }
 
         double scBlend = 0.0;
+        double observedWeight = 0.0;
         for (std::size_t wi = 0; wi < loaded.size(); ++wi) {
             const auto& wl = data->workloads[wi];
             const auto& tr = loaded[wi].trace;
@@ -2114,13 +2024,20 @@ Model Model::buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& opti
             // stateD already ORs all lane deltas within each phase. Only
             // ordinary declarations have a matching whole-state marginal.
             // Individual lane counters cannot recover their joint distribution.
-            if (tr.margPhases > 0 && fi != noState) {
-                const double margRate = static_cast<double>(tr.margToggle[fi]) / static_cast<double>(tr.margPhases);
-                wlRate = options.stateMarginalWeight * margRate + (1.0 - options.stateMarginalWeight) * sketchRate;
+            if (!tr.confidence.empty()) {
+                if (!tr.confidence[s])
+                    continue;
+                if (fi != noState && tr.pooledRate[fi] >= 0.0)
+                    wlRate = options.stateMarginalWeight * tr.pooledRate[fi] +
+                             (1.0 - options.stateMarginalWeight) * sketchRate;
+                const double confidence = tr.confidence[s] / 100.0;
+                wlRate = confidence * wlRate + (1.0 - confidence) * options.coldFloor;
             }
+            observedWeight += wl.weight;
             scBlend += wl.weight * wlRate;
         }
-        data->stateChangeBlend.emplace(declOrd, static_cast<float>(scBlend / weightSum));
+        data->stateChangeBlend.emplace(declOrd, static_cast<float>(
+            observedWeight > 0 ? scBlend / observedWeight : options.coldFloor));
     }
 
     data->changed = std::move(changedRows);

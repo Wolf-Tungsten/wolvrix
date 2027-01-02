@@ -1,12 +1,18 @@
+#include "core/attributes.hpp"
+#include "core/detail/serialization_ids.hpp"
 #include "core/generation_options.hpp"
+#include "dialect/grh/builders.hpp"
 #include "dialect/grh/ops.hpp"
 #include "dialect/grhsim/ops.hpp"
 #include "transform/grhsim-guide/model.hpp"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -65,15 +71,54 @@ bool parseWeightedTrace(std::string_view spec, WeightedTraceSpec& out)
     return true;
 }
 
+// The profile matcher sees logical symbols only. Never persist graph or task ordinals.
+void exportProfileSymbols(const core::Graph& graph, const std::filesystem::path& path)
+{
+    std::ofstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.open(path, std::ios::binary);
+    out.write("EvoSym01", 8);
+    const auto emit = [&](std::string_view name, bool input, std::uint32_t width,
+                          std::uint32_t leaves, bool array) {
+        const std::array<std::uint32_t, 5> fields{
+            static_cast<std::uint32_t>(name.size()), input, width, leaves, array};
+        out.write(reinterpret_cast<const char*>(fields.data()), sizeof(fields));
+        out.write(name.data(), static_cast<std::streamsize>(name.size()));
+    };
+    for (const auto& port : graph.inputPorts()) {
+        const auto type = graph.valueLogicalType(port.value);
+        if (type.kind == core::ValueType::Logic && type.shape.empty() && type.width > 0)
+            emit(port.name, true, type.width, 1, false);
+    }
+    core::detail::forEachSerializedOperation(graph, [&](std::uint32_t, core::OperationId op) {
+        const auto kind = graph.opKind(op);
+        if (kind != dialect::grh::op::registerDecl && kind != dialect::grh::op::latch)
+            return;
+        const auto lanes = core::readAttribute<std::vector<std::string>>(graph, op, "grhsim.bitplane.names");
+        if (lanes && !lanes->empty() && lanes->size() <= 64) {
+            for (const auto& lane : *lanes)
+                emit(lane, false, 1, 1, false);
+            return;
+        }
+        const auto type = dialect::grh::stateLogicalType(graph, op);
+        const auto width = std::max<std::int32_t>(1, type.leafWidth());
+        emit(graph.operationDisplayName(op), false, width, std::max<std::int64_t>(1, type.width / width),
+             !type.shape.empty());
+    });
+    out.close();
+}
+
 enum class GuidePassSource { None, Predefined, BoolDiff };
 
 class GuideModelPass final : public core::Pass {
 public:
     GuideModelPass(std::string top, GuidePassSource source, BoolDiffOptions boolDiff,
-                   std::optional<GuideUse> explicitGuideUse, TargetTopology targetTopology)
+                   std::optional<GuideUse> explicitGuideUse, TargetTopology targetTopology,
+                   std::filesystem::path profileSymbols)
         : Pass(std::string(passName), std::string(passName)), top_(std::move(top)),
           source_(source), boolDiff_(std::move(boolDiff)),
-          explicitGuideUse_(explicitGuideUse), targetTopology_(targetTopology)
+          explicitGuideUse_(explicitGuideUse), targetTopology_(targetTopology),
+          profileSymbols_(std::move(profileSymbols))
     {
     }
 
@@ -96,6 +141,10 @@ public:
             return {.failed = true};
         }
         try {
+            if (!profileSymbols_.empty()) {
+                exportProfileSymbols(*graph, profileSymbols_);
+                return {};
+            }
             Model model;
             if (source_ == GuidePassSource::Predefined) {
                 model = buildPredefinedModel(*graph);
@@ -106,7 +155,7 @@ public:
                 if (explicitGuideUse_)
                     opts.guideUse = *explicitGuideUse_;
                 model = buildBoolDiffModel(*graph, opts);
-                info("Loaded GrhSrc bool-diff guide: traces=" + std::to_string(opts.traces.size()) +
+                info("Loaded Evolution bool-diff guide: traces=" + std::to_string(opts.traces.size()) +
                      " samples=" + std::to_string(model.sampleCount()) +
                      " portableScenarios=" + std::to_string(model.scenarioCount()) +
                      " coldFloor=" + std::to_string(opts.coldFloor));
@@ -252,6 +301,7 @@ private:
     BoolDiffOptions boolDiff_;
     std::optional<GuideUse> explicitGuideUse_;
     TargetTopology targetTopology_{};
+    std::filesystem::path profileSymbols_;
 };
 
 } // namespace
@@ -261,7 +311,8 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
 {
     constexpr std::string_view topPrefix = "-top=";
     constexpr std::string_view sourcePrefix = "-source=";
-    constexpr std::string_view stateTracePrefix = "-state-trace=";
+    constexpr std::string_view exportPrefix = "-export-profile-symbols=";
+    constexpr std::string_view evolutionPrefix = "-evolution-observations=";
     constexpr std::string_view sketchPhasesPrefix = "-sketch-phases=";
     constexpr std::string_view portableScenariosPrefix = "-portable-scenarios=";
     constexpr std::string_view coldFloorPrefix = "-cold-floor=";
@@ -273,6 +324,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     std::string top;
     std::optional<GuidePassSource> explicitSource;
     BoolDiffOptions boolDiff{};
+    std::filesystem::path profileSymbols;
     bool seenSketchPhases = false;
     bool seenPortableScenarios = false;
     bool seenColdFloor = false;
@@ -295,10 +347,13 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
                 error = std::string(passName) + " requires -source=predefined|bool-diff";
                 return nullptr;
             }
-        } else if (argument.starts_with(stateTracePrefix)) {
+        } else if (argument.starts_with(exportPrefix) && argument.size() > exportPrefix.size() &&
+                   profileSymbols.empty()) {
+            profileSymbols = argument.substr(exportPrefix.size());
+        } else if (argument.starts_with(evolutionPrefix)) {
             WeightedTraceSpec spec;
-            if (!parseWeightedTrace(argument.substr(stateTracePrefix.size()), spec)) {
-                error = std::string(passName) + " invalid -state-trace=PATH[:WEIGHT]";
+            if (!parseWeightedTrace(argument.substr(evolutionPrefix.size()), spec)) {
+                error = std::string(passName) + " invalid -evolution-observations=PATH[:WEIGHT]";
                 return nullptr;
             }
             boolDiff.traces.push_back(std::move(spec));
@@ -362,7 +417,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
             seenCcdCount = true;
         } else {
             error = std::string(passName) +
-                    " accepts -top=NAME, -source=predefined|bool-diff, -state-trace=PATH[:WEIGHT], "
+                    " accepts -top=NAME, -source=predefined|bool-diff, -evolution-observations=PATH[:WEIGHT], "
                     "-sketch-phases=N, -portable-scenarios=N, -cold-floor=F, -threads=N, -target-threads=N, -ccd-count=C "
                     "and -guide-use=placement-only|full";
             return nullptr;
@@ -376,15 +431,19 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
         source = GuidePassSource::BoolDiff;
     }
 
+    if (!profileSymbols.empty() && source != GuidePassSource::None) {
+        error = "profile symbol export requires a separate guide invocation";
+        return nullptr;
+    }
     if (source != GuidePassSource::BoolDiff &&
         (!boolDiff.traces.empty() || seenSketchPhases || seenPortableScenarios || seenColdFloor || seenThreads)) {
         error = std::string(passName) +
-                " accepts -state-trace, -sketch-phases, -portable-scenarios, -cold-floor and -threads only with -source=bool-diff";
+                " accepts -evolution-observations, -sketch-phases, -portable-scenarios, -cold-floor and -threads only with -source=bool-diff";
         return nullptr;
     }
     if (source == GuidePassSource::BoolDiff && boolDiff.traces.empty()) {
         error = std::string(passName) +
-                " with -source=bool-diff requires at least one -state-trace=PATH[:WEIGHT]";
+                " with -source=bool-diff requires at least one -evolution-observations=PATH[:WEIGHT]";
         return nullptr;
     }
 
@@ -395,7 +454,7 @@ std::unique_ptr<core::Pass> makeGuideModelPass(std::span<const std::string_view>
     if (seenTargetThreads)
         targetTopology.coresPerCcd = targetTopology.simThreads / targetTopology.ccdCount;
     return std::make_unique<GuideModelPass>(std::move(top), source, std::move(boolDiff),
-                                            explicitGuideUse, targetTopology);
+                                            explicitGuideUse, targetTopology, std::move(profileSymbols));
 }
 
 } // namespace wolvrix::lib::transform::guide

@@ -8,6 +8,7 @@
 #include "transform/pass_factory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <stdexcept>
 
@@ -372,12 +373,204 @@ void testP3WideSliceOnlyMuxAndShiftFolding()
             "o_oh9 must fold to constant 0");
 }
 
+void testRotatedSlices()
+{
+    Design ref, opt;
+    for (auto* design : {&ref, &opt}) {
+        auto& g = design->createGraph("rotate");
+        design->markAsTop("rotate");
+        const auto v = addInput(g, "v", 352);
+        const auto low = addSlice(g, v, 0, 345);
+        const auto high = addSlice(g, v, 345, 7);
+        const auto rot = addOp(g, grh::op::concat, 352, {low, high});
+        g.bindOutputPort("inside", addSlice(g, rot, 11, 9));
+        g.bindOutputPort("across", addSlice(g, rot, 2, 9));
+        g.bindOutputPort("head", addSlice(g, rot, 3, 1));
+        g.bindOutputPort("tail", addSlice(g, rot, 351, 1));
+        runPass(*design, "grhsim-simplify-import");
+        runPass(*design, "grhsim-simplify-normalize");
+    }
+    require(runPass(opt, "grhsim-simplify-assembly", {"-columns"}), "expected nested slice rewrite");
+    runPass(opt, "grhsim-simplify-verify");
+    const auto& g = *opt.findGraph("rotate");
+    const auto source = [&](std::string_view name) { return g.opOperands(g.valueDef(g.outputPortValue(name)))[0]; };
+    require(source("inside") == g.inputPortValue("v") && source("head") == g.inputPortValue("v") &&
+            source("tail") == g.inputPortValue("v"), "expected direct reads of rotated bits");
+    require(g.opKind(g.valueDef(source("across"))) == grh::op::concat, "cross-boundary slice lost a part");
+    const auto proof = simplify::verifyDifferentialEquivalence(*ref.findGraph("rotate"), g, 4096, 0x3412ULL);
+    require(proof.proven(), "rotation mismatch: " + proof.reason);
+}
+
+void testDecoderTable()
+{
+    Design design;
+    auto& g = design.createGraph("decode");
+    design.markAsTop("decode");
+    const auto input = addInput(g, "instruction", 10);
+    for (unsigned j = 0; j < 2; ++j) {
+        auto concat = g.createTemporaryOperation(grh::op::concat);
+        auto vector = g.createTemporaryValue({ValueType::Logic, 512, false, LogicDomain::TwoState, {}});
+        g.addResult(concat, vector);
+        for (unsigned i = 0; i < 512; ++i) {
+            const auto pattern = j ? i * 2 + 1 : (i * 37) % 1024;
+            auto literal = addConst(g, 10, "10'd" + std::to_string(pattern));
+            g.addOperand(concat, addOp(g, grh::op::eq, 1, {input, literal}));
+        }
+        g.bindOutputPort(j ? "odd" : "selected", addOp(g, grh::op::reduceOr, 1, {vector}));
+    }
+    runPass(design, "grhsim-simplify-import");
+    runPass(design, "grhsim-simplify-normalize");
+    require(runPass(design, "grhsim-simplify-assembly", {"-tables"}), "large decoder was not packed");
+    runPass(design, "grhsim-simplify-verify");
+    require(!runPass(design, "grhsim-simplify-assembly", {"-tables"}), "table pass not idempotent");
+    // Interpret the emitted byte arrays independently, including their index bit order.
+    for (unsigned x = 0; x < 1024; ++x) {
+        const auto eval = [&](auto&& self, ValueId value) -> unsigned {
+            if (value == g.inputPortValue("instruction")) return x;
+            const auto id = g.valueDef(value);
+            const auto args = g.opOperands(id);
+            if (g.opKind(id) == grh::op::sliceStatic)
+                return (self(self, args[0]) >> readAttribute<int64_t>(g, id, "sliceStart").value()) & 1;
+            if (g.opKind(id) == grh::op::concat) {
+                unsigned result = 0;
+                for (auto arg : args) result = (result << g.valueWidth(arg)) | self(self, arg);
+                return result;
+            }
+            require(g.opKind(id) == grh::op::sliceArray, "unexpected decoder node");
+            const auto index = self(self, args[1]);
+            const auto data = readAttribute<std::string>(g, g.valueDef(args[0]), "constValue").value();
+            require(index < static_cast<unsigned>(g.valueShape(args[0]).front()), "decoder address overflow");
+            return std::stoul(data.substr(data.size() - 2 * (index + 1), 2), nullptr, 16);
+        };
+        // 941 is the inverse of 37 modulo 1024.
+        require(eval(eval, g.outputPortValue("selected")) == ((x * 941 % 1024) < 512), "decode mismatch");
+        require(eval(eval, g.outputPortValue("odd")) == x % 2, "shared decode mismatch");
+    }
+}
+
+void testByteRecords()
+{
+    for (bool aligned : {false, true}) {
+        Design design;
+        auto& g = design.createGraph("records");
+        design.markAsTop("records");
+        auto cat = g.createTemporaryOperation(grh::op::concat);
+        auto result = g.createTemporaryValue({ValueType::Logic, 16 * 72, false, LogicDomain::TwoState, {}});
+        g.addResult(cat, result);
+        std::vector<ValueId> fields;
+        for (int i = 0; i < 16; ++i) {
+            const auto hi = addInput(g, "hi" + std::to_string(i), aligned ? 8 : 9);
+            const auto lo = addInput(g, "lo" + std::to_string(i), aligned ? 64 : 63);
+            fields.push_back(hi);
+            fields.push_back(lo);
+            g.addOperand(cat, addOp(g, grh::op::concat, 72, {hi, lo}));
+        }
+        g.bindOutputPort("packed", result);
+        runPass(design, "grhsim-simplify-import");
+        runPass(design, "grhsim-simplify-normalize");
+        runPass(design, "grhsim-simplify-assembly", {"-columns"});
+        runPass(design, "grhsim-simplify-verify");
+        const auto& out = *design.findGraph("records");
+        const auto args = out.opOperands(out.valueDef(out.outputPortValue("packed")));
+        require(aligned ? std::ranges::equal(args, fields) : args.size() == 16, "unexpected record layout");
+    }
+}
+
+void testIndexedSelect()
+{
+    enum class Case { Direct, Mask, Duplicate, Missing, WrongSeed, Mixed, Nonzero };
+    for (const auto mode : {Case::Direct, Case::Mask, Case::Duplicate, Case::Missing,
+                            Case::WrongSeed, Case::Mixed, Case::Nonzero}) {
+        Design d;
+        auto& g = d.createGraph("indexed");
+        d.markAsTop("indexed");
+        const auto key = addInput(g, "key", 3);
+        const auto other = addInput(g, "other", 3);
+        const auto one = addConst(g, 8, mode == Case::WrongSeed ? "8'd2" : "8'd1");
+        const auto mask = addOp(g, grh::op::shl, 8, {one, key});
+        const auto alt = addOp(g, grh::op::shl, 8, {one, other});
+        const auto zero = addConst(g, 5, mode == Case::Nonzero ? "5'd1" : "5'd0");
+        const auto ones = addConst(g, 5, "5'd31");
+        std::array<ValueId, 8> rows;
+        ValueId result{};
+        for (int i = 0; i < (mode == Case::Missing ? 7 : 8); ++i) {
+            const int slot = i ^ 5;
+            rows[slot] = addInput(g, "d" + std::to_string(slot), 5);
+            const auto bit = addSlice(g, mode == Case::Mixed && i == 3 ? alt : mask,
+                                      mode == Case::Duplicate && i == 7 ? 5 : slot, 1);
+            const auto leaf = mode == Case::Mask
+                ? addOp(g, grh::op::bitAnd, 5, {addOp(g, grh::op::mux, 5, {bit, ones, zero}), rows[slot]})
+                : addOp(g, grh::op::mux, 5, {bit, rows[slot], zero});
+            result = result ? addOp(g, grh::op::bitOr, 5, {result, leaf}) : leaf;
+        }
+        g.bindOutputPort("result", result);
+        runPass(d, "grhsim-simplify-import");
+        runPass(d, "grhsim-simplify-normalize");
+        runPass(d, "grhsim-simplify-assembly", {"-columns"});
+        runPass(d, "grhsim-simplify-verify");
+        const auto& out = *d.findGraph("indexed");
+        const auto root = out.valueDef(out.outputPortValue("result"));
+        if (mode != Case::Direct && mode != Case::Mask) {
+            require(out.opKind(root) == grh::op::bitOr, "unsafe indexed select");
+            continue;
+        }
+        require(out.opKind(root) == grh::op::sliceArray, "missing indexed select");
+        const auto args = out.opOperands(root);
+        require(args.size() == 2 && args[1] == key, "incorrect select index");
+        const auto build = out.valueDef(args[0]);
+        require(out.opKind(build) == grh::op::arrayCreate, "missing array");
+        require(std::ranges::equal(out.opOperands(build), rows), "shuffled select rows");
+    }
+}
+
+void testColumnPacking()
+{
+    for (const bool shuffle : {false, true}) {
+        Design ref, opt;
+        for (auto* d : {&ref, &opt}) {
+            auto& g = d->createGraph("row");
+            d->markAsTop("row");
+            const auto select = addInput(g, "sel", 1);
+            const auto a = addInput(g, "a", 64);
+            const auto b = addInput(g, "b", 32);
+            const auto enable = addInput(g, "enable", 1);
+            const auto cat = g.createTemporaryOperation(grh::op::concat);
+            const auto out = g.createTemporaryValue({ValueType::Logic, 32, false, LogicDomain::TwoState, {}});
+            g.addResult(cat, out);
+            for (int i = 31; i >= 0; --i) {
+                const auto high = addSlice(g, a, i + 32, 1);
+                const auto low = addSlice(g, a, i, 1);
+                const auto pick = addOp(g, grh::op::mux, 1, {select, high, low});
+                const auto bit = addSlice(g, b, shuffle ? i ^ 1 : i, 1);
+                const auto masked = addOp(g, grh::op::bitAnd, 1, {enable, bit});
+                g.addOperand(cat, addOp(g, grh::op::bitOr, 1, {pick, masked}));
+                if (i == 7) g.bindOutputPort("shared", pick);
+            }
+            g.bindOutputPort("result", out);
+            runPass(*d, "grhsim-simplify-import");
+            runPass(*d, "grhsim-simplify-normalize");
+        }
+        require(runPass(opt, "grhsim-simplify-assembly", {"-columns"}), "could not pack mux columns");
+        runPass(opt, "grhsim-simplify-verify");
+        const auto& packed = *opt.findGraph("row");
+        const auto kind = packed.opKind(packed.valueDef(packed.outputPortValue("result")));
+        require(kind == (shuffle ? grh::op::concat : grh::op::assign), "unexpected column grouping");
+        const auto proof = simplify::verifyDifferentialEquivalence(*ref.findGraph("row"), packed, 4096, 0xA532ULL);
+        require(proof.proven(), "column packing mismatch: " + proof.reason);
+    }
+}
+
 } // namespace
 
 int main()
 {
     try {
         testAssemblyRewriteAndDifferential();
+        testColumnPacking();
+        testIndexedSelect();
+        testByteRecords();
+        testRotatedSlices();
+        testDecoderTable();
         testOhToUIntZeroCascadeAndZExtConst();
         testP3WideSliceOnlyMuxAndShiftFolding();
         return 0;

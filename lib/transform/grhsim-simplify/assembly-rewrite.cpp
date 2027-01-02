@@ -1526,10 +1526,390 @@ bool rewriteLowFanoutOneHotShiftSlices(Graph& graph, const std::vector<uint8_t>&
     return changed;
 }
 
+// Reconstruct word operations across parallel bit columns. A column may
+// depend only on a common selector, a common scalar, or the corresponding
+// bit of a single word. Thus grouping never introduces a new dependency.
+struct ColumnPacker {
+    Graph& graph;
+    const std::vector<uint8_t>& fire;
+    bool keepDeclared;
+    using Bits = std::vector<ValueId>;
+    struct Packed {
+        ValueId word;
+        int32_t bit;
+    };
+    std::unordered_map<uint32_t, Packed> replacements;
+    std::vector<ValueId> created;
+    unsigned budget = 0;
+
+    ValueId create(OperationKind kind, int32_t width, std::initializer_list<ValueId> args, OperationId source)
+    {
+        auto id = graph.createTemporaryOperation(kind);
+        auto result = graph.createTemporaryValue({ValueType::Logic, width, false, LogicDomain::TwoState, {}});
+        for (auto arg : args) graph.addOperand(id, arg);
+        graph.addResult(id, result);
+        core::detail::mergeFirrtlProvenance(graph, id, source);
+        created.push_back(result);
+        return result;
+    }
+
+    ValueId fill(bool one, int32_t width, OperationId source)
+    {
+        auto v = create(op::constant, width, {}, source);
+        graph.setAttr(graph.valueDef(v), "constValue", std::to_string(width) + "'b" + std::string(width, one ? '1' : '0'));
+        return v;
+    }
+
+    bool bit(ValueId v) const
+    {
+        return isScalarTwoState(graph, v) && graph.valueWidth(v) == 1 && !graph.valueSigned(v);
+    }
+
+    ValueId pack(const Bits& bits, OperationId origin, unsigned depth)
+    {
+        if (depth > 80 || !budget) return {};
+        --budget;
+        const auto n = static_cast<int32_t>(bits.size());
+        const auto base = bits.front();
+        if (!bit(base)) return {};
+        if (const auto it = replacements.find(base.index); it != replacements.end()) {
+            const auto word = it->second.word;
+            if (graph.valueWidth(word) != n) return {};
+            for (int32_t i = 0; i < n; ++i) {
+                const auto pos = replacements.find(bits[i].index);
+                if (pos == replacements.end() || pos->second.word != word || pos->second.bit != i) return {};
+            }
+            return word;
+        }
+        const auto first = graph.valueDef(base);
+        if (std::ranges::all_of(bits, [&](auto b) { return b == base; })) {
+            if (!depth) return {};
+            if (const auto lit = getAssemblyLiteral(graph, base); lit && !lit->hasUnknown())
+                return fill(lit->as<uint64_t>().value() != 0, n, origin);
+            return create(op::mux, n, {base, fill(true, n, origin), fill(false, n, origin)}, origin);
+        }
+        if (!first) return {};
+        const auto kind = graph.opKind(first);
+        if (kind == op::sliceStatic) {
+            if (!depth) return {};
+            const auto src = graph.opOperands(first)[0];
+            if (!isScalarTwoState(graph, src) || graph.valueSigned(src)) return {};
+            const auto lo = readAttribute<int64_t>(graph, first, "sliceStart").value_or(-1);
+            if (lo < 0 || lo > graph.valueWidth(src) - n) return {};
+            for (int32_t i = 0; i < n; ++i) {
+                const auto opId = graph.valueDef(bits[i]);
+                if (!opId || !bit(bits[i]) || graph.opKind(opId) != kind ||
+                    graph.opOperands(opId)[0] != src || hasExtraSliceAttrs(graph, opId) ||
+                    readAttribute<int64_t>(graph, opId, "sliceStart") != lo + i ||
+                    readAttribute<int64_t>(graph, opId, "sliceEnd") != lo + i) return {};
+            }
+            if (graph.valueWidth(src) == n) return src;
+            auto v = create(kind, n, {src}, first);
+            graph.setAttr(graph.valueDef(v), "sliceStart", lo);
+            graph.setAttr(graph.valueDef(v), "sliceEnd", lo + n - 1);
+            return v;
+        }
+        if (kind != op::mux && kind != op::bitAnd && kind != op::bitOr) return {};
+        const bool mux = kind == op::mux;
+        const auto select = graph.opOperands(first)[0];
+        if (mux && !bit(select)) return {};
+        Bits a, b;
+        for (auto v : bits) {
+            const auto id = graph.valueDef(v);
+            if (!id || !bit(v) || graph.opKind(id) != kind || fire[id.index] ||
+                (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(id)))) return {};
+            for (const auto attr : graph.opAttrRange(id))
+                if (semanticAttr(attr.key()) && !(mux && attr.key() == "firrtl.when")) return {};
+            const auto args = graph.opOperands(id);
+            if (mux && args[0] != select) return {};
+            a.push_back(args[mux ? 1 : 0]);
+            b.push_back(args[mux ? 2 : 1]);
+        }
+        const auto lhs = pack(a, first, depth + 1);
+        if (!lhs) return {};
+        const auto rhs = pack(b, first, depth + 1);
+        if (!rhs) return {};
+        const auto result = mux ? create(kind, n, {select, lhs, rhs}, first) : create(kind, n, {lhs, rhs}, first);
+        for (int32_t i = 0; i < n; ++i) replacements.emplace(bits[i].index, Packed{result, i});
+        return result;
+    }
+};
+
+// Flatten in-range slices of rotated words before sharing. A slice that
+// crosses a concatenation boundary must keep its original source.
+bool collapseSlice(Graph& graph, OperationId id, const std::vector<uint8_t>& fire, bool keepDeclared)
+{
+    if (graph.opKind(id) != op::sliceStatic || fire[id.index] || hasExtraSliceAttrs(graph, id) ||
+        (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(id)))) return false;
+    const auto result = graph.opResults(id).front();
+    const auto original = graph.opOperands(id).front();
+    if (!isScalarTwoState(graph, result) || !isScalarTwoState(graph, original)) return false;
+    const int64_t width = graph.valueWidth(result);
+    auto lo = readAttribute<int64_t>(graph, id, "sliceStart").value_or(-1);
+    if (lo < 0 || lo > graph.valueWidth(original) - width ||
+        readAttribute<int64_t>(graph, id, "sliceEnd") != lo + width - 1) return false;
+    auto src = original;
+    for (unsigned depth = 0; depth < kMaxWalkerDepth; ++depth) {
+        const auto def = graph.valueDef(src);
+        if (!def || fire[def.index]) break;
+        const auto args = graph.opOperands(def);
+        if (graph.opKind(def) == op::sliceStatic && !hasExtraSliceAttrs(graph, def)) {
+            const auto offset = readAttribute<int64_t>(graph, def, "sliceStart").value_or(-1);
+            if (offset < 0 || !isScalarTwoState(graph, args[0]) ||
+                offset > graph.valueWidth(args[0]) - graph.valueWidth(src) ||
+                readAttribute<int64_t>(graph, def, "sliceEnd") != offset + graph.valueWidth(src) - 1) break;
+            lo += offset;
+            src = args[0];
+        } else if (isEqualWidthAssign(graph, def) && !hasSemanticAttrs(graph, def)) {
+            src = args[0];
+        } else if (graph.opKind(def) == op::concat && !hasSemanticAttrs(graph, def)) {
+            int64_t offset = 0;
+            ValueId part{};
+            for (auto it = args.rbegin(); it != args.rend(); ++it) {
+                if (!isScalarTwoState(graph, *it)) break;
+                if (lo < offset + graph.valueWidth(*it)) {
+                    if (lo + width <= offset + graph.valueWidth(*it)) part = *it;
+                    break;
+                }
+                offset += graph.valueWidth(*it);
+            }
+            if (!part) break;
+            lo -= offset;
+            src = part;
+        } else break;
+    }
+    if (src == original) return false;
+    graph.replaceOperand(id, 0, src);
+    graph.setAttr(id, "sliceStart", lo);
+    graph.setAttr(id, "sliceEnd", lo + width - 1);
+    return true;
+}
+
+// OR-reductions gated by every bit of (1 << index) select exactly one
+// element. An arbitrary one-hot-looking signal is not sufficient.
+bool foldIndexedSelect(Graph& graph, OperationId root, const std::vector<uint8_t>& fire, bool keepDeclared)
+{
+    if (graph.opKind(root) != op::bitOr || fire[root.index] ||
+        (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(root)))) return false;
+    const auto result = graph.opResults(root).front();
+    const auto width = graph.valueWidth(result);
+    if (!isScalarTwoState(graph, result) || graph.valueSigned(result) || width > 64) return false;
+    for (const auto user : graph.valueUsers(result))
+        if (graph.opKind(user.operation) == op::bitOr) return false;
+
+    ValueId decoder{}, index{};
+    std::vector<ValueId> rows;
+    std::vector<ValueId> pending{result};
+    unsigned visited = 0;
+    while (!pending.empty()) {
+        if (++visited > 511) return false;
+        const auto v = pending.back();
+        pending.pop_back();
+        const auto id = graph.valueDef(v);
+        if (!id || !isScalarTwoState(graph, v) || graph.valueWidth(v) != width ||
+            graph.valueSigned(v) || hasSemanticAttrs(graph, id)) return false;
+        const auto args = graph.opOperands(id);
+        const auto kind = graph.opKind(id);
+        if (kind == op::bitOr) {
+            pending.insert(pending.end(), args.begin(), args.end());
+            continue;
+        }
+        if (kind != op::mux && kind != op::bitAnd) return false;
+        auto gate = args[0];
+        const auto data = args[1];
+        if (!isScalarTwoState(graph, data) || graph.valueSigned(data) || graph.valueWidth(data) != width)
+            return false;
+        const auto zero = [&](ValueId x) {
+            const auto lit = getAssemblyLiteral(graph, x);
+            return lit && !lit->hasUnknown() && lit->countOnes() == 0;
+        };
+        if (kind == op::mux) {
+            if (!zero(args[2])) return false;
+        } else if (width > 1) {
+            const auto mask = graph.valueDef(gate);
+            if (!mask || graph.opKind(mask) != op::mux || hasSemanticAttrs(graph, mask) ||
+                !isScalarTwoState(graph, gate) || graph.valueWidth(gate) != width) return false;
+            const auto arms = graph.opOperands(mask);
+            const auto ones = getAssemblyLiteral(graph, arms[1]);
+            if (!ones || ones->hasUnknown() || ones->countOnes() != static_cast<unsigned>(width) ||
+                graph.valueWidth(arms[1]) != width || !zero(arms[2])) return false;
+            gate = arms[0];
+        }
+        const auto bit = graph.valueDef(gate);
+        if (!bit || !isScalarTwoState(graph, gate) || graph.valueWidth(gate) != 1 ||
+            graph.opKind(bit) != op::sliceStatic || hasExtraSliceAttrs(graph, bit)) return false;
+        const auto source = graph.opOperands(bit).front();
+        if (!decoder) {
+            decoder = source;
+            const auto shift = graph.valueDef(source);
+            if (!shift || graph.opKind(shift) != op::shl || hasSemanticAttrs(graph, shift) ||
+                !isScalarTwoState(graph, source) || graph.valueSigned(source)) return false;
+            const auto shiftArgs = graph.opOperands(shift);
+            index = shiftArgs[1];
+            if (!isScalarTwoState(graph, index) || graph.valueSigned(index) ||
+                graph.valueWidth(index) < 3 || graph.valueWidth(index) > 8 ||
+                graph.valueWidth(source) != (1 << graph.valueWidth(index)) ||
+                graph.valueWidth(shiftArgs[0]) != graph.valueWidth(source)) return false;
+            const auto one = getAssemblyLiteral(graph, shiftArgs[0]);
+            if (!one || one->hasUnknown() || one->as<uint64_t>() != 1) return false;
+            rows.resize(graph.valueWidth(source));
+        }
+        const auto pos = readAttribute<int64_t>(graph, bit, "sliceStart").value_or(-1);
+        if (source != decoder || pos < 0 || pos >= graph.valueWidth(source) ||
+            readAttribute<int64_t>(graph, bit, "sliceEnd") != pos || rows[pos]) return false;
+        rows[pos] = data;
+    }
+    if (rows.empty() || std::ranges::find(rows, ValueId{}) != rows.end()) return false;
+
+    // Reuse a common array if the leaves already read its consecutive elements.
+    std::vector<ValueId> read;
+    const auto existing = [&]() -> ValueId {
+        ValueId base{};
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto id = graph.valueDef(rows[i]);
+            if (!id || graph.opKind(id) != op::sliceArray) return {};
+            const auto args = graph.opOperands(id);
+            if (args.size() < 2 || (base && base != args[0])) return {};
+            if (!i) {
+                read.assign(args.begin(), args.end());
+                read[1] = index;
+            } else if (!std::equal(args.begin() + 2, args.end(), read.begin() + 2, read.end())) return {};
+            base = args[0];
+            const auto pos = getAssemblyLiteral(graph, args[1]);
+            if (!pos || pos->hasUnknown() || pos->as<uint64_t>() != i) return {};
+        }
+        const auto shape = graph.valueShape(base);
+        if (shape.size() + 1 != read.size() || shape.front() != static_cast<int32_t>(rows.size()) ||
+            graph.valueSigned(base) || graph.valueType(base) != ValueType::Logic ||
+            graph.valueDomain(base) != LogicDomain::TwoState ||
+            graph.valueLogicalType(base).leafWidth() != width) return {};
+        return base;
+    };
+    auto array = existing();
+    if (!array) {
+        const auto count = static_cast<int32_t>(rows.size());
+        const auto build = graph.createTemporaryOperation(op::arrayCreate);
+        array = graph.createTemporaryValue({ValueType::Logic, width * count, false, LogicDomain::TwoState, {count}});
+        for (auto row : rows) graph.addOperand(build, row);
+        graph.addResult(build, array);
+        core::detail::mergeFirrtlProvenance(graph, build, root);
+        read = {array, index};
+    }
+    graph.replaceOperands(root, read);
+    graph.setOpKind(root, op::sliceArray);
+    return true;
+}
+
+// A vector of byte-aligned records can be written straight into the final
+// buffer. Avoid one padded _BitInt temporary and copy per inner record.
+bool flattenByteRecords(Graph& graph, OperationId id, const std::vector<uint8_t>& fire, bool keepDeclared)
+{
+    if (graph.opKind(id) != op::concat || fire[id.index] || hasSemanticAttrs(graph, id) ||
+        (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(id)))) return false;
+    const auto args = graph.opOperands(id);
+    const auto out = graph.opResults(id).front();
+    if (args.size() < 16 || !graph.valueShape(out).empty() || graph.valueType(out) != ValueType::Logic ||
+        graph.valueDomain(out) != LogicDomain::TwoState || graph.valueWidth(out) > 32768) return false;
+    const auto width = graph.valueWidth(args.front());
+    if (width <= 64 || width % 8 || width % 64 == 0) return false;
+    std::vector<ValueId> fields;
+    for (auto record : args) {
+        const auto child = graph.valueDef(record);
+        if (!child || fire[child.index] || graph.opKind(child) != op::concat || hasSemanticAttrs(graph, child) ||
+            (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(child))) ||
+            !isScalarTwoState(graph, record) || graph.valueWidth(record) != width ||
+            graph.valueUsers(record).size() != 1) return false;
+        for (auto field : graph.opOperands(child)) {
+            if (!isScalarTwoState(graph, field) || graph.valueWidth(field) > 64 || graph.valueWidth(field) % 8)
+                return false;
+            fields.push_back(field);
+        }
+    }
+    graph.replaceOperands(id, fields);
+    return true;
+}
+
+bool packColumns(Graph& graph, std::size_t threads, bool keepDeclared)
+{
+    if (graph.metadata(fixedPointBodyMetadata) == core::AttributeValue(true)) return false;
+    const auto fire = collectFireProtectedOps(graph);
+    ColumnPacker packer{graph, fire, keepDeclared, {}, {}};
+    const auto order = topologicalOrder(graph);
+    bool changed = false;
+    for (auto id : order) changed |= flattenByteRecords(graph, id, fire, keepDeclared);
+    for (auto id : order) changed |= collapseSlice(graph, id, fire, keepDeclared);
+    for (auto id : order) {
+        if (graph.opKind(id) != op::concat || fire[id.index] || hasSemanticAttrs(graph, id) ||
+            (keepDeclared && graph.isDeclaredSymbol(graph.operationSymbol(id)))) continue;
+        const auto args = graph.opOperands(id);
+        const auto result = graph.opResults(id).front();
+        if (args.size() < 16 || !isScalarTwoState(graph, result) || graph.valueSigned(result) ||
+            args.size() != static_cast<std::size_t>(graph.valueWidth(result))) continue;
+        const auto first = graph.valueDef(args.front());
+        if (!first || (graph.opKind(first) != op::mux && graph.opKind(first) != op::bitOr)) continue;
+        const ColumnPacker::Bits bits(args.rbegin(), args.rend());
+        ColumnPacker::Bits words;
+        for (std::size_t i = 0; i < bits.size();) {
+            std::size_t n = std::min<std::size_t>(64, bits.size() - i);
+            ValueId word{};
+            for (; n >= 16; n /= 2) {
+                packer.budget = 1024;
+                word = packer.pack({bits.begin() + i, bits.begin() + i + n}, id, 0);
+                if (word) break;
+            }
+            if (!word) break;
+            words.push_back(word);
+            i += n;
+            if (i != bits.size()) continue;
+            std::reverse(words.begin(), words.end());
+            graph.replaceOperands(id, words);
+            if (words.size() == 1) graph.setOpKind(id, op::assign);
+            changed = true;
+        }
+    }
+    for (auto id : order) {
+        const auto results = graph.opResults(id);
+        if (results.size() != 1) continue;
+        auto it = packer.replacements.find(results.front().index);
+        if (it == packer.replacements.end()) continue;
+        const auto [word, bit] = it->second;
+        graph.replaceOperands(id, std::span(&word, 1));
+        graph.eraseAttr(id, "firrtl.when");
+        graph.setOpKind(id, op::sliceStatic);
+        graph.setAttr(id, "sliceStart", static_cast<int64_t>(bit));
+        graph.setAttr(id, "sliceEnd", static_cast<int64_t>(bit));
+        changed = true;
+    }
+    const auto updatedFire = collectFireProtectedOps(graph);
+    for (auto id : topologicalOrder(graph)) changed |= foldIndexedSelect(graph, id, updatedFire, keepDeclared);
+    if (changed) {
+        eliminateDeadCode(graph, threads, false, keepDeclared);
+        refreshReadAccesses(graph);
+        partition::annotateDecodeFamilies(graph);
+    } else {
+        // A rejected root can still have built a constant or a partial slice.
+        for (auto it = packer.created.rbegin(); it != packer.created.rend(); ++it) {
+            if (!graph.eraseOpUnchecked(graph.valueDef(*it)) || !graph.eraseValue(*it))
+                throw std::logic_error("Failed to remove speculative column temporary");
+        }
+    }
+    return changed;
+}
+
 } // namespace
 
-bool rewriteExtendedAssemblies(Graph& graph, std::size_t threads, bool keepDeclared)
+std::vector<uint8_t> protectedAssemblyOps(const Graph& graph)
 {
+    auto flags = collectFireProtectedOps(graph);
+    for (auto id : graph.operations()) {
+        if (graph.opKind(id) == op::reduceOr && hasSemanticAttrs(graph, id)) flags[id.index] = 1;
+    }
+    return flags;
+}
+
+bool rewriteExtendedAssemblies(Graph& graph, std::size_t threads, bool keepDeclared, bool columns)
+{
+    if (columns) return packColumns(graph, threads, keepDeclared);
     bool anyChanged = false;
     const auto prot = collectProtectedValues(graph, threads, keepDeclared);
     auto fireOps = collectFireProtectedOps(graph);

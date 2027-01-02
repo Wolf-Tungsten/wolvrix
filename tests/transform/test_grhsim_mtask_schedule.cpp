@@ -314,6 +314,13 @@ void checkSharedStorageOrder() {
     schedule.stateCut->owner.resize(schedule.states.size());
     schedule.stateCut->exported.resize(schedule.states.size());
     checkOriginal();
+    schedule.stateCut->hierarchical = true;
+    schedule.stateCut->lanesPerIsland = 4;
+    schedule.stateCut->commitOwner.resize(schedule.states.size());
+    checkOriginal();
+    plan.freezeSchedule = true;
+    require(storageOrder(schedule).nodes == std::vector<NodeId>{2, 3, 4, 5, 1, 0, 6, 7},
+            "Frozen storage did not group each writer's private and shared values");
 }
 
 void checkStorageOrder() {

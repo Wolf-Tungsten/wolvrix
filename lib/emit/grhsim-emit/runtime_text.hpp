@@ -30,8 +30,9 @@ struct ScheduleOptions {
     std::uint32_t sparseInlineMaxLanes = 16;
     std::optional<std::uint32_t> oooWindow;
     std::uint32_t barrierBareSpins = 64;
-    std::uint32_t localBareSpins = 2;
-    std::uint32_t persistentAsyncP3 = 2;
+    std::optional<std::uint32_t> localBareSpins;
+    unsigned progressStripes = 0;
+    std::optional<std::uint32_t> persistentAsyncP3;
     bool autoOoo = true;
     std::uint32_t autoOooMinWork = 15000;
     std::optional<bool> earlyTickets;
@@ -50,7 +51,7 @@ struct ScheduleOptions {
     bool b2LeaderOnly = true;
     bool b2DstFilter = true;
     bool b2LightLeader = true;
-    bool streamingShadowDrain = false;
+    std::optional<bool> streamingShadowDrain;
     std::optional<Reduction> b2Reduce;
     std::optional<bool> streaming;
     std::optional<std::uint32_t> refillPenalty;
@@ -60,6 +61,7 @@ struct ScheduleOptions {
     std::optional<std::uint32_t> topThreads;
     std::optional<std::uint32_t> sparseThreads;
     std::string taskPath;
+    const bool* taskSample = nullptr; // Optional per-eval gate owned by the profile recorder.
     std::uint32_t taskWarmup = 0;
     std::uint32_t taskStride = 1;
     std::uint32_t taskWindow = 0;
@@ -92,22 +94,12 @@ struct WaveformOptions {
     const char* (*portName)(const char*) = nullptr;
 };
 
-struct StateTraceOptions {
-    std::string path;
-    std::uint64_t startEval = 0;
-    std::uint32_t blocks = 16;
-    std::uint32_t blockLength = 64;
-    std::uint32_t blockStride = 2000;
-    std::uint32_t marginalPhases = 4096;
-    std::uint32_t maxArraySnapshotBytes = 4096;
-};
 
 struct RuntimeOptions {
     bool hugePages = true;
     ScheduleOptions schedule;
     SampleOptions sample;
     CountOptions counts;
-    StateTraceOptions stateTrace;
     std::string instancePath;
     std::vector<std::string> plusargs;
     std::string scopePrefixToStrip;
@@ -1794,7 +1786,7 @@ public:
     };
     using CommitLocalFn = bool (*)(void*, std::uint32_t);
     using CommitExportFn = bool (*)(void*, std::uint32_t, SenderMask&);
-    using CommitExportDstFn = bool (*)(void*, std::uint32_t, SenderMask&, std::uint16_t&);
+    using CommitExportDstFn = bool (*)(void*, std::uint32_t, SenderMask&, std::uint64_t&);
     using CommitExportSummaryFn = bool (*)(void*, std::uint32_t, SenderMask&, std::uint64_t&);
     using PullFn = void (*)(void*, std::uint32_t, SenderMask);
     using PullWithSummaryFn = void (*)(void*, std::uint32_t, SenderMask, const std::uint64_t*);
@@ -1966,7 +1958,8 @@ private:
     };
     struct alignas(128) IslandLocalPlan {
         std::array<std::array<LocalLane, islandLanes>, 2> lanes_{};
-        std::array<LocalProgress, islandLanes> progress_{};
+        std::array<std::array<LocalProgress, 8>, islandLanes> progress_{};
+        unsigned stripeMask_ = 0;
         std::array<LocalProgress, kMaxTicketsPerIsland> tickets_{};
         std::array<DonateSlot, kMaxDonatePerIsland> donateSlots_{};
         std::vector<LocalWait> donateInputs_;
@@ -2017,7 +2010,8 @@ private:
         }
 
         void resetProgress() noexcept {
-            for (auto& p : progress_) p.step.store(0, std::memory_order_relaxed);
+            for (auto& row : progress_)
+                for (auto& p : row) p.step.store(0, std::memory_order_relaxed);
             for (auto& p : tickets_) p.step.store(0, std::memory_order_relaxed);
             for (auto& d : donateSlots_) d.state.store(0, std::memory_order_relaxed);
         }
@@ -2028,7 +2022,11 @@ private:
                 for (auto& s : lane.steps) s.setDonateSlot(kNoDonate);
         }
         void publishLocal(std::uint32_t l, std::uint64_t epochShift, std::uint32_t step) noexcept {
-            progress_[l].step.store(epochShift | step, std::memory_order_release);
+            if (__builtin_expect(step == kCancelStep, 0)) {
+                for (auto& slot : progress_[l]) slot.step.store(epochShift | step, std::memory_order_release);
+            } else {
+                progress_[l][step & stripeMask_].step.store(epochShift | step, std::memory_order_release);
+            }
         }
         void publishTicket(const HotLocalStep& step, std::uint64_t epochShift) noexcept {
             // Keep zero reserved for reset, even at a fast-dispatch epoch wrap.
@@ -2041,11 +2039,11 @@ private:
             if (ticket != kNoTicket) {
                 // A ticket proves only this body. Never advance the cached lane prefix.
                 if (tickets_[ticket].step.load(std::memory_order_acquire) == (epochShift | 1ULL)) return true;
-                cancelled = progress_[l].step.load(std::memory_order_acquire) == (epochShift | kCancelStep);
+                cancelled = progress_[l][0].step.load(std::memory_order_acquire) == (epochShift | kCancelStep);
                 return cancelled;
             }
             if (known >= want) return true;
-            const auto raw = progress_[l].step.load(std::memory_order_acquire);
+            const auto raw = progress_[l][want & stripeMask_].step.load(std::memory_order_acquire);
             if ((raw & ~UINT64_C(0xffffffff)) != epochShift) return false;
             const auto cur = static_cast<std::uint32_t>(raw);
             if (cur == kCancelStep) {
@@ -2069,8 +2067,8 @@ private:
                         return true;
                     }
                     if ((++cancelTick & 63U) == 0U) {
-                        if (progress_[l].step.load(std::memory_order_relaxed) == cancelVal) {
-                            (void)progress_[l].step.load(std::memory_order_acquire);
+                        if (progress_[l][0].step.load(std::memory_order_relaxed) == cancelVal) {
+                            (void)progress_[l][0].step.load(std::memory_order_acquire);
                             return false;
                         }
                     }
@@ -2078,11 +2076,11 @@ private:
                 }
             }
             for (;;) {
-                const auto raw = progress_[l].step.load(std::memory_order_relaxed);
+                const auto raw = progress_[l][want & stripeMask_].step.load(std::memory_order_relaxed);
                 if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
                     const auto cur = static_cast<std::uint32_t>(raw);
                     if (cur == kCancelStep || cur >= want) {
-                        const auto acq = progress_[l].step.load(std::memory_order_acquire);
+                        const auto acq = progress_[l][want & stripeMask_].step.load(std::memory_order_acquire);
                         const auto acqCur = static_cast<std::uint32_t>(acq);
                         if (acqCur == kCancelStep) return false;
                         known = acqCur;
@@ -2099,11 +2097,11 @@ private:
                                    std::uint32_t& known, unsigned bareSpins) const noexcept {
             unsigned spins = 0;
             for (;;) {
-                const auto raw = progress_[wl].step.load(std::memory_order_relaxed);
+                const auto raw = progress_[wl][want & stripeMask_].step.load(std::memory_order_relaxed);
                 if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
                     const auto cur = static_cast<std::uint32_t>(raw);
                     if (cur == kCancelStep || cur >= want) {
-                        const auto acq = progress_[wl].step.load(std::memory_order_acquire);
+                        const auto acq = progress_[wl][want & stripeMask_].step.load(std::memory_order_acquire);
                         const auto acqCur = static_cast<std::uint32_t>(acq);
                         if (acqCur == kCancelStep) return false;
                         known = acqCur;
@@ -2131,7 +2129,7 @@ private:
                 if (polledMask & lbit) return false;
                 polledMask |= lbit;
             }
-            const auto raw = progress_[wl].step.load(std::memory_order_acquire);
+            const auto raw = progress_[wl][want & stripeMask_].step.load(std::memory_order_acquire);
             if ((raw & ~UINT64_C(0xffffffff)) != epochShift) return false;
             const auto cur = static_cast<std::uint32_t>(raw);
             if (__builtin_expect(cur == kCancelStep, 0)) {
@@ -2229,14 +2227,13 @@ private:
         std::uint32_t firstP1Err = UINT32_MAX;
         bool p1Exit = false;
     };
-    // W14 + W14.3 + W15B: 128B-isolated cross-CCD P2 publication slot. Hot path writes CL0:
-    // `ccdLaneMask[0..15]` (exact 8-bit active sender mask per dst physical CCD, bytes 16..31)
-    // followed by 64-bit `packed` release store (seq<<14 | ccdActiveBits<<6 | flags, bytes 0..7).
+    // Sequence, error indices and 48 receiver masks share the first line.
+    // Each mask contains the active sender bits for one group of nearby lanes.
     struct alignas(128) P2PubSlot {
         std::atomic<std::uint64_t> packed{0};
         std::uint32_t firstErr = UINT32_MAX;
         std::uint32_t firstP1Err = UINT32_MAX;
-        std::array<std::uint8_t, 16> ccdLaneMask{};
+        std::array<std::uint8_t, 48> receiverMask{};
         std::atomic<std::uint64_t> seq{0};
         SenderMask activeMask{};
         std::uint64_t roundDirty = 0;
@@ -2246,6 +2243,7 @@ private:
     };
     struct alignas(64) B2LaneArrive {
         std::atomic<std::uint64_t> seq{0};
+        std::uint64_t destinations = 0;
         SenderMask mask{};
         std::uint64_t summary0 = 0;
         std::exception_ptr error{};
@@ -2347,7 +2345,9 @@ private:
     std::array<B2CcdArrive, physGroups> b2Ccd_{};
     std::array<B2Release, physGroups> b2CcdRel_{};
     std::array<P2LocalRel, physGroups> p2Loc_{};
-    std::array<P2PubSlot, physGroups> p2Pub_{};
+    static constexpr unsigned publicationCopies = physGroups >= 4U ? 4U : physGroups >= 2U ? 2U : 1U;
+    std::array<P2PubSlot, physGroups * publicationCopies> p2Pub_{};
+    unsigned publicationMask_ = 0;
     std::array<std::array<std::array<ButterflySlot, physGroups>, kBflyRounds>, 2> b2Bfly_{};
     // P8D-8: Packed 512B L1D-resident summary directory (1 exclusive 64B line per 8-core physical CCD).
     alignas(64) std::array<std::uint64_t, ((threads + 7U) & ~7U)> b2Summaries_{};
@@ -2497,6 +2497,24 @@ constexpr T umodFast(T lhs, T rhs) noexcept
 {
     static_assert(std::is_unsigned_v<T>);
     return rhs == 0 ? T{0} : (lhs < rhs ? lhs : static_cast<T>(lhs % rhs));
+}
+
+// Expand the low eight bits into consecutive byte-wide two-state boundaries.
+[[gnu::always_inline]] inline bool publishBitBytes(std::uint8_t* dst, std::uint64_t bits) noexcept
+{
+#if defined(__BMI2__) && defined(__x86_64__)
+    const auto expanded = __builtin_ia32_pdep_di(bits, 0x0101010101010101ULL);
+#else
+    std::uint64_t expanded = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto shift = std::endian::native == std::endian::little ? i : 7 - i;
+        expanded |= ((bits >> i) & 1ULL) << (8 * shift);
+    }
+#endif
+    std::uint64_t old;
+    std::memcpy(&old, dst, sizeof(old));
+    std::memcpy(dst, &expanded, sizeof(old));
+    return old != expanded;
 }
 
 template<class T>
@@ -4595,6 +4613,14 @@ bool ThreadPool::runHierFast(std::uint8_t flags, std::uint8_t asyncMode)
         return again;
     }
     if (asyncMode >= 1U && hierAsyncAllowExit_) {
+        // All P2 results were acquired before the leader allowed overlap.
+        // The sparse guard joins each required CCD, including the leader's
+        // CCD. The next dispatch joins local receivers before reading them.
+        if (asyncMode >= 3U && !progress_[0].error) {
+            inFlightFastSeq_ = seq;
+            inFlightDoneCcds_ = 0ULL;
+            return false;
+        }
         waitCcdDoneAtLeast(ccd0, seq);
         const auto ccd0Word = ccdResult_[ccd0].doneSeq.load(std::memory_order_acquire);
         if (__builtin_expect((ccd0Word >> 2) == seq && (ccd0Word & 3ULL) == 0ULL, 1)) {
@@ -5250,7 +5276,11 @@ void HierStateCutPlan::initPolicy(const ScheduleOptions& options, bool freezeSch
     oooWindow_ = hasExplicitOoo ? std::min(12U, *options.oooWindow) : (autoOoo_ ? 0U : 12U);
     autoOooMinWork_ = options.autoOooMinWork;
     barrierBareSpins_ = options.barrierBareSpins;
-    localBareSpins_ = options.localBareSpins;
+    const bool fixedFast = freezeSchedule && frozen_ && mode == 0U;
+    publicationMask_ = fixedFast && physCores <= 8U && physGroups >= 2U ? publicationCopies - 1U : 0U;
+    localBareSpins_ = options.localBareSpins.value_or(fixedFast ? 16U : 2U);
+    const auto stripes = options.progressStripes ? options.progressStripes : (fixedFast ? 4U : 1U);
+    for (auto& island : islands_) island.stripeMask_ = stripes >= 8 ? 7 : stripes >= 4 ? 3 : stripes >= 2 ? 1 : 0;
     profileEnabled_ = options.hierProfile;
     fastDispatchEnabled_ = options.fastDispatch;
     prefetchIncoming_ = options.prefetchIncoming;
@@ -5263,9 +5293,9 @@ void HierStateCutPlan::initPolicy(const ScheduleOptions& options, bool freezeSch
     b1PrereqMaskEnabled_ = options.b1PrereqMask;
     b2LeaderOnly_ = options.b2LeaderOnly;
     b2DstFilter_ = options.b2DstFilter;
-    streamingShadowDrain_ = options.streamingShadowDrain;
+    streamingShadowDrain_ = options.streamingShadowDrain.value_or(fixedFast);
     b2LightLeader_ = options.b2LightLeader;
-    asyncP3Mode_ = static_cast<std::uint8_t>(std::min(2U, options.persistentAsyncP3));
+    asyncP3Mode_ = static_cast<std::uint8_t>(std::min(3U, options.persistentAsyncP3.value_or(fixedFast ? 3U : 2U)));
     donateEnabled_ = options.ccdWorkDonate;
     donateMinTicks_ = options.donateMinTicks;
     donateMaxSlots_ = std::min<std::uint32_t>(kMaxDonatePerIsland, options.donateMaxSlots);
@@ -5602,7 +5632,7 @@ bool HierStateCutPlan::IslandLocalPlan::tryHelpDonate(
         auto cur = slot.state.load(std::memory_order_relaxed);
         if ((cur & ~UINT64_C(3)) == epochShift) continue;
         // Check owner cancellation before claiming.
-        const auto ownerRaw = progress_[slot.ownerLane].step.load(std::memory_order_relaxed);
+        const auto ownerRaw = progress_[slot.ownerLane][0].step.load(std::memory_order_relaxed);
         if (ownerRaw == (epochShift | kCancelStep)) continue;
         bool ready = true;
         if (slot.ownerReqStep > 0U) {
@@ -5767,7 +5797,7 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalInOrderNoTicket(
                 const auto wait = waits[cursor++];
                 const auto wl = wait.lane;
                 if (__builtin_expect(known[wl] >= wait.step, 1)) continue;
-                const auto raw = progress_[wl].step.load(std::memory_order_acquire);
+                const auto raw = progress_[wl][wait.step & stripeMask_].step.load(std::memory_order_acquire);
                 if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
                     const auto cur = static_cast<std::uint32_t>(raw);
                     if (__builtin_expect(cur == kCancelStep, 0)) {
@@ -5822,7 +5852,7 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooNoTicket(
                 const auto wl = wait.lane;
                 if (__builtin_expect(known[wl] >= wait.step, 1)) continue;
                 {
-                    const auto raw = progress_[wl].step.load(std::memory_order_acquire);
+                    const auto raw = progress_[wl][wait.step & stripeMask_].step.load(std::memory_order_acquire);
                     if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
                         const auto cur = static_cast<std::uint32_t>(raw);
                         if (__builtin_expect(cur == kCancelStep, 0)) {
@@ -5858,7 +5888,7 @@ bool HierStateCutPlan::IslandLocalPlan::execLocalOooNoTicket(
                     if (k != kEnd) continue;
                     again |= cand.call(self);
                     completed |= bit;
-                    const auto raw = progress_[wl].step.load(std::memory_order_acquire);
+                    const auto raw = progress_[wl][wait.step & stripeMask_].step.load(std::memory_order_acquire);
                     if ((raw & ~UINT64_C(0xffffffff)) == epochShift) {
                         const auto cur = static_cast<std::uint32_t>(raw);
                         if (__builtin_expect(cur == kCancelStep, 0)) {
@@ -6773,8 +6803,8 @@ bool HierStateCutPlan::executeCore(
 
             // Step 2: Speculative P2 after all canonical readers and staging writers finish.
             SenderMask localChanged{};
-            std::uint16_t localDstCcds = 0U;
-            const bool useDstFilter = (physGroups <= 16U) && b2DstFilter_ && (shadowHooks.commitExportsDst != nullptr);
+            std::uint64_t localDstCcds = 0U;
+            const bool useDstFilter = (physGroups > 1U && physGroups <= 16U) && b2DstFilter_ && (shadowHooks.commitExportsDst != nullptr);
             if (localOk) {
                 try {
                     if (useDstFilter) {
@@ -6815,9 +6845,12 @@ bool HierStateCutPlan::executeCore(
                 // Bit 0 summarizes *this lane's* failure/exit in either phase.
                 // Acquire of B2 also orders the earlier B1 status and exception.
                 const bool myFailure = myP1Err || myP1Exit || static_cast<bool>(b2Lane_[t].error);
-                const std::uint16_t myDstBits = myActive ? localDstCcds : 0U;
+                const auto myDstBits = myActive ? localDstCcds : 0ULL;
+                b2Lane_[t].destinations = myDstBits;
+                constexpr auto stride = (threads + 47U) / 48U;
+                constexpr auto bucketCount = (threads + stride - 1) / stride;
+                const auto bucket = t / stride;
                 const auto b2Word = (seq << 19) |
-                                    (static_cast<std::uint64_t>(myDstBits) << 3) |
                                     (myAgain ? 4ULL : 0ULL) |
                                     (myActive ? 2ULL : 0ULL) |
                                     (myFailure ? 1ULL : 0ULL);
@@ -6827,15 +6860,15 @@ bool HierStateCutPlan::executeCore(
                 if (doLocalGather) {
                     localCcdAgain = myAgain;
                     std::uint8_t localCcdBits = myActive ? static_cast<std::uint8_t>(1U << l) : 0U;
-                    std::uint8_t dstMasks[16]{};
+                    std::uint8_t dstMasks[bucketCount]{};
                     if constexpr (physGroups <= 16U) {
                         if (useDstFilter && myActive) {
                             const auto selfBit = static_cast<std::uint8_t>(1U << l);
-                            std::uint16_t dm = myDstBits;
+                            auto dm = myDstBits & ((UINT64_C(1) << bucketCount) - 1);
                             while (dm) {
                                 const auto d = static_cast<unsigned>(std::countr_zero(dm));
                                 dstMasks[d] |= selfBit;
-                                dm &= static_cast<std::uint16_t>(dm - 1U);
+                                dm &= dm - 1;
                             }
                         }
                     }
@@ -6846,11 +6879,11 @@ bool HierStateCutPlan::executeCore(
                             localCcdBits |= lb;
                             if constexpr (physGroups <= 16U) {
                                 if (useDstFilter) {
-                                    std::uint16_t dm = static_cast<std::uint16_t>((acq >> 3) & 0xffffULL);
+                                    auto dm = b2Lane_[m].destinations & ((UINT64_C(1) << bucketCount) - 1);
                                     while (dm) {
                                         const auto d = static_cast<unsigned>(std::countr_zero(dm));
                                         dstMasks[d] |= lb;
-                                        dm &= static_cast<std::uint16_t>(dm - 1U);
+                                        dm &= dm - 1;
                                     }
                                 }
                             }
@@ -6895,7 +6928,7 @@ bool HierStateCutPlan::executeCore(
                             absorbLane(m - base, m, acq);
                         }
                     }
-                    const std::uint8_t mySelfPullBits = (physGroups <= 16U && useDstFilter) ? dstMasks[c] : localCcdBits;
+                    const std::uint8_t mySelfPullBits = (physGroups <= 16U && useDstFilter) ? dstMasks[bucket] : localCcdBits;
                     senderMaskOrLaneBits(readyMask, base, mySelfPullBits);
                     if (t == 0) senderMaskOrLaneBits(totalActive, base, localCcdBits);
                     if (isB2Leader || t == 0) {
@@ -6911,21 +6944,8 @@ bool HierStateCutPlan::executeCore(
                         }
                     }
                     if (isB2Leader) {
-                        auto& pub = p2Pub_[c];
                         const bool hasP1Err = (localP1Err != UINT32_MAX);
                         const bool hasP2Err = (localFirstP2Err != UINT32_MAX);
-                        if (__builtin_expect(hasP1Err || hasP2Err, 0)) {
-                            pub.firstP1Err = localP1Err;
-                            pub.firstErr = localFirstP2Err;
-                        }
-                        if constexpr (physGroups <= 16U) {
-                            if (useDstFilter) {
-                                if constexpr (physGroups <= 8U)
-                                    std::memcpy(pub.ccdLaneMask.data(), dstMasks, 8);
-                                else
-                                    std::memcpy(pub.ccdLaneMask.data(), dstMasks, 16);
-                            }
-                        }
                         const std::uint64_t pubWord =
                             (seq << 14) |
                             (static_cast<std::uint64_t>(localCcdBits) << 6) |
@@ -6935,7 +6955,18 @@ bool HierStateCutPlan::executeCore(
                             (localP1Exit ? 4ULL : 0ULL) |
                             (hasP1Err ? 2ULL : 0ULL) |
                             (hasP2Err ? 1ULL : 0ULL);
-                        pub.packed.store(pubWord, std::memory_order_release);
+                        // Spread waiting CCDs across independent cache lines with the same commit status.
+                        for (unsigned i = 0; i <= publicationMask_; ++i) {
+                            auto& pub = p2Pub_[i * physGroups + c];
+                            if (__builtin_expect(hasP1Err || hasP2Err, 0)) {
+                                pub.firstP1Err = localP1Err;
+                                pub.firstErr = localFirstP2Err;
+                            }
+                            if constexpr (physGroups <= 16U) {
+                                if (useDstFilter) std::memcpy(pub.receiverMask.data(), dstMasks, bucketCount);
+                            }
+                            pub.packed.store(pubWord, std::memory_order_release);
+                        }
                     }
                 } else {
                     // P3 may overwrite a sibling's P1 activation bytes or remote
@@ -6996,13 +7027,14 @@ bool HierStateCutPlan::executeCore(
             bool anyNeedEvent = (t == 0) ? localNeedEvent : false;
             const auto pollRemotePub = [&](std::uint32_t rc, SenderMask& dstMask) noexcept -> bool {
                 if constexpr (physCores <= 8U) {
-                    const auto raw = p2Pub_[rc].packed.load(std::memory_order_relaxed);
+                    const auto& pub = p2Pub_[(c & publicationMask_) * physGroups + rc];
+                    const auto raw = pub.packed.load(std::memory_order_relaxed);
                     if ((raw >> 14) != seq) return false;
-                    const auto acq = p2Pub_[rc].packed.load(std::memory_order_acquire);
+                    const auto acq = pub.packed.load(std::memory_order_acquire);
                     if (__builtin_expect((acq & 7ULL) != 0ULL, 0)) {
                         if (acq & 4ULL) anyP1Exit = true;
-                        if ((acq & 2ULL) && p2Pub_[rc].firstP1Err < firstP1Err) firstP1Err = p2Pub_[rc].firstP1Err;
-                        if ((acq & 1ULL) && p2Pub_[rc].firstErr < firstP2Err) firstP2Err = p2Pub_[rc].firstErr;
+                        if ((acq & 2ULL) && pub.firstP1Err < firstP1Err) firstP1Err = pub.firstP1Err;
+                        if ((acq & 1ULL) && pub.firstErr < firstP2Err) firstP2Err = pub.firstErr;
                     }
                     if (t == 0) {
                         if (acq & 8ULL) globRoundDirty |= (UINT64_C(1) << rc);
@@ -7012,7 +7044,7 @@ bool HierStateCutPlan::executeCore(
                     const auto rawBits = static_cast<std::uint8_t>((acq >> 6) & 0xffULL);
                     std::uint8_t pullBits = rawBits;
                     if constexpr (physGroups <= 16U) {
-                        if (useDstFilter) pullBits = p2Pub_[rc].ccdLaneMask[c];
+                        if (useDstFilter) pullBits = pub.receiverMask[t / ((threads + 47U) / 48U)];
                     }
                     if (pullBits) senderMaskOrLaneBits(dstMask, rc * physCores, pullBits);
                     if (t == 0 && rawBits) senderMaskOrLaneBits(totalActive, rc * physCores, rawBits);
@@ -7390,7 +7422,8 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
     bool doDump = false;
     if (dumpTasksEnabled_) {
         ++dumpInvocations_;
-        if (eval >= dumpWarmup_) {
+        const auto* gate = pool.options().taskSample;
+        if (eval >= dumpWarmup_ && (!gate || *gate)) {
             if (dumpWindowInvocations_ == 0) dumpWindowStartEval_ = eval;
             dumpLastEval_ = eval;
             doDump = ((dumpWindowInvocations_++ % dumpStride_) == 0ULL);
@@ -7405,10 +7438,10 @@ bool HierStateCutPlan::run(ThreadPool& pool, Runtime& runtime, void* self, std::
     if (__builtin_expect(static_cast<bool>(replayError_), 0)) replayError_ = {};
     lastRoundDirtyMask_ = (physGroups >= 64U) ? ~UINT64_C(0) : ((UINT64_C(1) << (physGroups & 63U)) - 1ULL);
 
-    const bool needB2Cal = !b2LeaderCalibrated_ && shadowHooks.b1LocalEligible &&
+    const bool needB2Cal = !frozen_ && !b2LeaderCalibrated_ && shadowHooks.b1LocalEligible &&
         shadowHooks.pullDefer && shadowHooks.flushShadows && shadowHooks.rollbackExports &&
         streamingP2P3_ && !replayGate && !commitLocalNba && !pullTargetsSummary && b1LocalOnly_;
-    const bool needDonateCal = !donateCalibrated_ && donateEnabled_ && (islandLanes > 1U) && (donateMaxSlots_ > 0U);
+    const bool needDonateCal = !frozen_ && !donateCalibrated_ && donateEnabled_ && (islandLanes > 1U) && (donateMaxSlots_ > 0U);
     bool doWarmupB2 = false;
     bool doWarmupDonate = false;
     if (__builtin_expect(needB2Cal || needDonateCal, 0)) {

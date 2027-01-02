@@ -5807,6 +5807,11 @@ void RepCutScenarioTable::updateIsland(std::size_t opIdx, std::size_t island, bo
         wDst[3] += sign * static_cast<double>(wSrc[3]);
     }
     if (hasSc) {
+        if (!stateWorkTicks.empty() && stateWorkTicks[opIdx] != 0.0f) {
+            const auto average = sign * stateWorkTicks[opIdx];
+            auto* dst = islandScenarioTicks.data() + island * numScenarios;
+            for (std::size_t k = 0; k < numScenarios; ++k) dst[k] += average;
+        }
         const double act = sign * static_cast<double>(opActiveTicks[opIdx]);
         if (act != 0.0) {
             double* sDst = islandScenarioTicks.data() + island * numScenarios;

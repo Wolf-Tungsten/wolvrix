@@ -906,7 +906,6 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | `-gen-save-island-assign`、`-gen-emit-cal-map`、`-gen-emit-warmstart-dag` | 默认空。非空路径分别用于导出分层状态的岛归属（`#GrhIslandAssign01`）、任务校准映射和结构化分层任务 DAG（`grhsim-warmstart-dag-v1` JSON，供 `grhsim warmstart-profile` 归因）。 |
 | `-gen-warmstart-islands`、`-gen-warmstart-profile` | 默认空。仅分层 State-Cut 可选生效：分别读取 `#GrhIslandAssign01` 岛归属锚点与 `#GrhWarmStartProfile01`（兼容 `#GrhWarmStartTicks01`）多负载（1～8 个）岛/状态实测开销并运行有界微调器 `refineWarmStart`。 |
 | `-gen-warmstart-max-moves`、`-gen-warmstart-target-ratio-pct`、`-gen-warmstart-max-oprep-growth`、`-gen-warmstart-max-export-growth`、`-gen-warmstart-max-rbits-growth`、`-gen-warmstart-allow-coloc` | Warm-Start 微调护栏参数：最大迁移顶点数默认 8000（0～200000）、目标 max/mean 均衡比百分比默认 106（100～200）、允许操作复制增长默认 0.015、导出状态增长默认 0.025、远端位数增长默认 0.20、热点导出共置默认 1 开启。 |
-| `-gen-emit-state-trace` | 默认 0 关闭。设为 1 时在生成模型中内建轻量 `GrhSrc02` 状态轨迹采集器（不开启时零代码零开销），运行期由 `RuntimeOptions::stateTrace` 或 `+grhsim-state-trace=PATH` 触发，与位平面转置互斥。 |
 | **生成期：状态提交** | 以下开关决定布局和依赖处理，不改变仿真线程池大小。 |
 | `-gen-w13-phantom-war` | 默认开，仅对可证明计算阶段不写回的延迟导出状态豁免相应的先读后写依赖；0 保守保留依赖。 |
 | `-gen-w13-local-nba`、`-gen-w13-local-nba-budget`、`-gen-w13-local-nba-island-cap` | 默认关闭，`quiescent` 或 `QUIESCENT` 允许在所有工作线程成功结束后提交岛内 NBA。全局预算默认 0，每岛上限 16；候选选择要求二者均大于 0。 |
@@ -937,7 +936,8 @@ Compute 顺序、状态读写者、NBA、边界、副本、语义归属、复制
 | `--oracle` | `partition.py suite` 必填，指定执行调度检查点验证的参考程序。 |
 | `checkpoint-dir` | 整机 `--checkpoint-dir` 缺省为最终 GRH 的父目录下 `event-staged/`，设置检查点、统计及计时的上级目录。 |
 | `-gen-track-provenance` | 参数值为 `1` 时启用 FIRRTL 来源，未设则关。LogPerf 包装的 `LOGPERF_PROVENANCE` 默认传 1。完整流程收集分图各 pass 的来源覆盖，按注册名标记 pass，指导模型用 `grhsim-guide`，统计用 `grhsim-stats/partition`。复制克隆保留来源，实现见 `lib/core/wolvrix.cpp` 的 `detail::firrtlProvenanceEnabled`。 |
-| `-source=predefined`、`-source=bool-diff`、`-state-trace=PATH[:WEIGHT]`、`-sketch-phases=N`、`-cold-floor=F` | 默认零样本。`predefined` 从当前化简图构造合成记录；`bool-diff` 从一份或多份带权 `GrhSrc01`/`GrhSrc02` 状态轨迹（默认权重 1.0，窗口默认 1024 拍、冷节点下限默认 0.02）做 64-lane 位并行布尔差分活动度传播。 |
+| `-export-profile-symbols=PATH` | 单独调用 guide，导出当前化简图的逻辑输入、状态与位平面原名、叶位宽、叶数和数组标记。供发行驱动匹配设计画像，不构建活动模型或导出图序号。 |
+| `-source=predefined`、`-source=bool-diff`、`-evolution-observations=PATH[:WEIGHT]`、`-sketch-phases=N`、`-cold-floor=F` | 默认零样本。`predefined` 从当前化简图构造合成记录；`bool-diff` 从一份或多份带权 Evolution 内部观测数据（默认权重 1.0，窗口默认 1024 拍、冷节点下限默认 0.02）做 64-lane 位并行布尔差分活动度传播。 |
 | `-same-activity`、`GRHSIM_PARTITION_SAME_ACTIVITY` | 直接调用 pass 时默认关，staged 脚本与 Make 默认开，可设为 `0` 关闭。P-26 需要非空签名窗口。 |
 | `-gen-partition-activity-reserve-private` | 默认关，参数或 Make 取 `1` 时从 P-26 合并的容量中为后续 P-04 私有生产者预留。 |
 | `-topo-mincut`、`GRHSIM_PARTITION_TOPO_MINCUT` | 直接调用默认关，Make 默认传 `1` 开启 P-05 的拓扑最小割装箱。 |

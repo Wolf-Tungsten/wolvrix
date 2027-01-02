@@ -4709,7 +4709,7 @@ void planMTasksIsland(
     const IslandGraphSlice* prebuiltSlice,
     std::uint64_t* outIslandLiveCP,
     std::size_t* outIslandDagEdges,
-    std::span<const std::uint64_t> nodeExportCommitCost) {
+    std::span<const std::uint64_t> nodeExportCommitCost, const StateAccessTable* access) {
     if (islandNodes.empty())
         return;
     const std::size_t B = std::max<std::size_t>(1, lanesPerIsland);
@@ -5102,8 +5102,9 @@ void planMTasksIsland(
     // 5. Intra-island coarsening (P10C-2: depth-compressed CP-isolated coarsening gated behind
     // -gen-p10-cp-squeeze=1; default OFF after W10b ablation showed perCoreTarget=48 outperformed 32).
     const std::size_t numCcds = std::max<std::size_t>(1, schedule.cacheGroups);
-    const bool enableP10CpSqueeze = core::generationFlag("p10-cp-squeeze");
+    const bool enableP10CpSqueeze = core::generationFlag("p10-cp-squeeze", access != nullptr);
     std::size_t perCoreTarget = numCcds <= 2 ? 64u : (numCcds <= 4 ? (enableP10CpSqueeze ? 44u : 52u) : (enableP10CpSqueeze ? 32u : 48u));
+    if (core::generationOption("state-work")) perCoreTarget = B <= 4 ? 36 : 24;
     if (const char* v = core::generationOption("island-tasks-per-core"); v && v[0] != '\0')
         perCoreTarget = std::clamp<std::size_t>(std::strtoull(v, nullptr, 10), 8, 96);
     const std::size_t target = std::min<std::size_t>(order.size(), std::clamp<std::size_t>(perCoreTarget * B, 32, 640));
@@ -5617,6 +5618,52 @@ void planMTasksIsland(
 
     // 6. Intra-island 1xB locality-aware list scheduling (P8C-1b: runtime-aligned 120t/80t penalty!).
     const std::size_t M = order.size();
+    // Match the state features used by the offline regression. A writer
+    // owns a share of the operations in its node. Pure readers vote once
+    // per state, independent of how many times that state was referenced.
+    if (access && hasGuide) {
+        std::map<std::string_view, uint64_t> writers;
+        std::map<std::string_view, uint64_t> readers;
+        std::vector<std::string_view> outputs;
+        const double unit = double(totalLive) / std::max<std::size_t>(1, M);
+        for (auto u : order) {
+            auto& node = nodes[u];
+            writers.clear();
+            readers.clear();
+            for (auto id : node.members) {
+                const auto& members = schedule.nodes[id].members;
+                outputs.clear();
+                for (auto op : members) {
+                    const auto kind = graph.opKind(op);
+                    if (!isWrite(kind) && !isRead(kind)) continue;
+                    const auto decl = stateDeclaration(graph, op);
+                    if (!decl) continue;
+                    const auto name = graph.symbolText(graph.operationSymbol(decl));
+                    if (name.empty()) continue;
+                    if (isWrite(kind)) outputs.push_back(name);
+                    else readers[name] = 1;
+                }
+                for (auto name : outputs)
+                    writers[name] += std::max<std::size_t>(1, members.size() / outputs.size());
+            }
+            double numerator = 0, norm = 0;
+            for (auto [name, count] : writers.empty() ? readers : writers) {
+                const auto it = access->find(name);
+                if (it == access->end()) continue;
+                const auto& row = it->second;
+                const auto feature = row.prior * std::sqrt(double(count));
+                numerator += feature * (writers.empty() ? row.reader : row.writer);
+                norm += feature * feature;
+            }
+            const double mean = B >= 8 ? 300 : 460;
+            const double fallback = std::clamp(node.liveCost * mean / std::max(1., unit), 30., 8 * mean);
+            const double dispatch = 16 + 18 * std::sqrt(1. + node.pred.size()) + 10 * std::sqrt(1. + node.succ.size());
+            const double estimate = norm > 0 && numerator > 0
+                ? .82 * (numerator * numerator / norm) + .12 * fallback + dispatch
+                : .55 * fallback + dispatch;
+            node.liveCost = static_cast<uint64_t>(std::llround(std::clamp(estimate, 16., 8000.)));
+        }
+    }
     std::vector<uint64_t> bottom(nodes.size(), 0);
     std::vector<uint32_t> remaining(nodes.size(), 0);
     auto weightOf = [&](uint32_t u) -> uint64_t {
@@ -5627,7 +5674,7 @@ void planMTasksIsland(
     const uint64_t meanTaskW = M ? (totalSchedW / M) : 1;
     // Align with runtime CcdLocalPlan::scheduleLocal() transfer/wait penalty (~120t) when calibrated,
     // scaled gently when using uncalibrated static cost units.
-    const uint64_t xLanePen = (hasGuide && model->hasSiliconCalibration())
+    const uint64_t xLanePen = (hasGuide && (access || model->hasSiliconCalibration()))
         ? uint64_t{120}
         : std::clamp<uint64_t>(meanTaskW / 5, 120u, 800u);
     const uint64_t homeAffBonus = std::max<uint64_t>(40u, xLanePen / 3);
@@ -5854,6 +5901,15 @@ void planMTasksIsland(
                     const float* src = origSnap.origDur.data() + static_cast<std::size_t>(it->second) * nScen;
                     for (std::size_t k = 0; k < nScen; ++k) dst[k] += double(src[k]);
                 }
+            }
+        }
+        if (access && hasGuide) {
+            for (uint32_t i = 0; i < M; ++i) {
+                auto* row = dur.data() + static_cast<std::size_t>(i) * nScen;
+                const double avg = std::inner_product(row, row + nScen, scenProb.begin(), 0.);
+                const double estimate = weightOf(taskCluster[i]);
+                for (std::size_t j = 0; j < nScen; ++j)
+                    row[j] = estimate * (.8 + .2 * std::min(4., row[j] / std::max(1., avg)));
             }
         }
         const double xLanePenD = double(xLanePen);

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace wolvrix::lib::transform::guide {
@@ -176,6 +177,11 @@ struct IslandGraphSlice {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> edges; // local (u, v) edges (comb + WAR + WAW + ext)
 };
 
+struct StateAccessCost {
+    double prior, reader, writer;
+};
+using StateAccessTable = std::unordered_map<std::string_view, StateAccessCost>;
+
 // 2. Independent 1xB intra-island MTask DAG planner for a single RepCut island `islandId`.
 void planMTasksIsland(
     const core::Graph& graph,
@@ -193,7 +199,8 @@ void planMTasksIsland(
     const IslandGraphSlice* prebuiltSlice = nullptr,
     std::uint64_t* outIslandLiveCP = nullptr,
     std::size_t* outIslandDagEdges = nullptr,
-    std::span<const std::uint64_t> nodeExportCommitCost = {});
+    std::span<const std::uint64_t> nodeExportCommitCost = {},
+    const StateAccessTable* access = nullptr);
 
 } // namespace wolvrix::lib::transform::partition
 

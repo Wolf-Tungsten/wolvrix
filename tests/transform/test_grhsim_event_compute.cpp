@@ -170,6 +170,24 @@ void checkSharedRows()
     }
 }
 
+void checkBitPublications()
+{
+    for (unsigned old = 0; old < 256; ++old) {
+        for (unsigned bits = 0; bits < 256; ++bits) {
+            std::array<std::uint8_t, 10> dst{17};
+            dst.back() = 19;
+            auto expected = dst;
+            for (unsigned i = 0; i < 8; ++i) {
+                dst[i + 1] = (old >> i) & 1;
+                expected[i + 1] = (bits >> i) & 1;
+            }
+            if (grh_runtime::publishBitBytes(dst.data() + 1, bits | ~UINT64_C(255)) != (old != bits) ||
+                dst != expected)
+                throw std::runtime_error("Incorrect bit publication or change flag");
+        }
+    }
+}
+
 void checkMaskedOrBytes()
 {
     std::array<std::uint16_t, 19> enable{};
@@ -449,6 +467,7 @@ void testGrhsimEventCompute()
     if (shifted != 0) throw std::runtime_error("Out-of-range wide shift must return zero");
     checkLimb(std::uint32_t{0x89abcdef});
     checkLimb((static_cast<__uint128_t>(0xfedcba9876543210ULL) << 64) | 0x1234567887654321ULL);
+    checkBitPublications();
     checkMaskedOrBytes();
     checkReductions();
     checkDecoderRows();

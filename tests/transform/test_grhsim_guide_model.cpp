@@ -549,23 +549,23 @@ void testSplitActivityPartition(bool cyclicGroups)
     }
 }
 
-class SrcTraceFixture {
+class EvolutionFixture {
 public:
-    SrcTraceFixture()
+    explicit EvolutionFixture(const core::Graph& graph) : graph_(graph)
     {
         const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
         directory_ = std::filesystem::temp_directory_path() / ("grhsim-booldiff-test-" + std::to_string(nonce));
         require(std::filesystem::create_directory(directory_), "Cannot create booldiff test directory");
     }
 
-    ~SrcTraceFixture()
+    ~EvolutionFixture()
     {
         std::error_code ignored;
         std::filesystem::remove_all(directory_, ignored);
     }
 
-    SrcTraceFixture(const SrcTraceFixture&) = delete;
-    SrcTraceFixture& operator=(const SrcTraceFixture&) = delete;
+    EvolutionFixture(const EvolutionFixture&) = delete;
+    EvolutionFixture& operator=(const EvolutionFixture&) = delete;
 
     struct FieldSpec {
         std::string name;
@@ -586,7 +586,6 @@ public:
     struct PhaseInput {
         std::uint64_t evalIdx = 0;
         std::array<std::uint64_t, 8> pi{};
-        std::array<std::uint64_t, 10> dpi{};
         std::vector<LeafWrite> deltas;
     };
 
@@ -602,21 +601,21 @@ public:
     {
         const auto path = directory_ / fileName;
         std::ofstream out(path, std::ios::binary);
-        require(out.good(), "Cannot create GrhSrc01 trace");
+        require(out.good(), "Cannot create Evolution trace");
         const auto writeRaw = [&](const void* ptr, std::size_t bytes) {
             out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(bytes));
         };
-        out.write("GrhSrc01", 8);
-        const std::uint32_t blen = blocks.empty() ? 0u : static_cast<std::uint32_t>(blocks.front().phases.size());
-        const std::uint32_t hdr[6] = {
-            static_cast<std::uint32_t>(fields.size()),
-            1u,
-            static_cast<std::uint32_t>(blocks.size()),
-            blen,
-            margPhases,
-            0u,
-        };
+        out.write("EvoObs01", 8);
+        const auto inputs = graph_.inputPorts();
+        const std::uint32_t hdr[3] = {static_cast<std::uint32_t>(fields.size()),
+            static_cast<std::uint32_t>(inputs.size()), static_cast<std::uint32_t>(blocks.size())};
         writeRaw(hdr, sizeof(hdr));
+        for (const auto& port : inputs) {
+            const std::uint32_t meta[2] = {static_cast<std::uint32_t>(port.name.size()),
+                static_cast<std::uint32_t>(graph_.valueLogicalType(port.value).width)};
+            writeRaw(meta, sizeof(meta));
+            writeRaw(port.name.data(), port.name.size());
+        }
         for (const auto& f : fields) {
             const std::uint32_t meta[5] = {
                 static_cast<std::uint32_t>(f.name.size()), f.width, f.leafCnt, f.leafBytes, f.isArr,
@@ -625,10 +624,12 @@ public:
             if (!f.name.empty())
                 writeRaw(f.name.data(), f.name.size());
         }
-        for (const auto& f : fields)
-            writeRaw(&f.margToggle, sizeof(std::uint32_t));
-        for (const auto& f : fields)
-            writeRaw(&f.margNz, sizeof(std::uint32_t));
+        for (const auto& f : fields) {
+            const double rate = margPhases ? double(f.margToggle) / margPhases : -1.0;
+            writeRaw(&rate, sizeof(rate));
+        }
+        const std::vector<std::uint8_t> confidence(fields.size(), 100);
+        writeRaw(confidence.data(), confidence.size());
         for (const auto& b : blocks) {
             const std::uint64_t bhdr[3] = {b.startEval, b.phases.size(), b.isVal};
             writeRaw(bhdr, sizeof(bhdr));
@@ -641,8 +642,12 @@ public:
             }
             for (const auto& p : b.phases) {
                 writeRaw(&p.evalIdx, sizeof(p.evalIdx));
-                writeRaw(p.pi.data(), sizeof(p.pi));
-                writeRaw(p.dpi.data(), sizeof(p.dpi));
+                const std::uint32_t count = std::min<std::size_t>(inputs.size(), p.pi.size());
+                writeRaw(&count, sizeof(count));
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    writeRaw(&i, sizeof(i));
+                    writeRaw(&p.pi[i], sizeof(p.pi[i]));
+                }
                 const std::uint32_t dCnt = static_cast<std::uint32_t>(p.deltas.size());
                 writeRaw(&dCnt, sizeof(dCnt));
                 for (const auto& d : p.deltas) {
@@ -653,11 +658,12 @@ public:
             }
         }
         out.close();
-        require(out.good(), "Failed writing GrhSrc01 trace");
+        require(out.good(), "Failed writing Evolution trace");
         return path;
     }
 
 private:
+    const core::Graph& graph_;
     std::filesystem::path directory_;
 };
 
@@ -747,14 +753,14 @@ void testBoolDiffCoreAndMultiWorkload()
     graph.setAttr(plane, "grhsim.bitplane.names", std::vector<std::string>{"lane0", "lane1"});
 
     // Build two synthetic traces with distinct activity rates + a validation block (ignored by default).
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields1{
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields1{
         {"regA", 8, 1, 1, 0, 400, 2048},
         {"arrR", 32, 4, 1, 1, 100, 4096},
         {"lane0", 1, 1, 1, 0, 2048, 2048},
         {"lane1", 1, 1, 1, 0, 2048, 2048},
     };
-    const std::vector<SrcTraceFixture::FieldSpec> fields2{
+    const std::vector<EvolutionFixture::FieldSpec> fields2{
         {"regA", 8, 1, 1, 0, 2000, 3000},
         {"arrR", 32, 4, 1, 1, 0, 4096},
         {"lane0", 1, 1, 1, 0, 2048, 2048},
@@ -762,7 +768,7 @@ void testBoolDiffCoreAndMultiWorkload()
     };
 
     auto makeBlock = [](std::uint64_t start, std::uint8_t isVal, bool fastData, bool toggleRegEvery8) {
-        SrcTraceFixture::BlockInput blk;
+        EvolutionFixture::BlockInput blk;
         blk.startEval = start;
         blk.isVal = isVal;
         blk.initNz.push_back({0, 0, {1}});
@@ -791,17 +797,17 @@ void testBoolDiffCoreAndMultiWorkload()
     };
 
     // Trace 1 (weight 0.75): 1 train block (fastData=true -> data toggles 63/63, regA toggles 8/64) + 1 val block
-    const auto tr1 = fx.writeTrace("wl1.grhsrc", fields1, 4096, {
+    const auto tr1 = fx.writeTrace("wl1.obs", fields1, 4096, {
         makeBlock(100, 0, true, true),
         makeBlock(500, 1, false, false), // held-out val block, must be skipped
     });
     // Trace 2 (weight 0.25): 1 train block (fastData=false -> data toggles 15/63, regA toggles 0/64)
-    const auto tr2 = fx.writeTrace("wl2.grhsrc", fields2, 4096, {
+    const auto tr2 = fx.writeTrace("wl2.obs", fields2, 4096, {
         makeBlock(200, 0, false, false),
     });
 
     core::SessionStore session;
-    const std::string arg1 = "-state-trace=" + tr1.string() + ":0.75";
+    const std::string arg1 = "-evolution-observations=" + tr1.string() + ":0.75";
     guide::BoolDiffOptions traceOptions;
     traceOptions.traces = {{tr1, 0.75}, {tr2, 0.25}};
     traceOptions.sketchPhases = 64;
@@ -996,10 +1002,10 @@ void testBoolDiffCoreAndMultiWorkload()
     std::string err;
     const std::string_view missingTrace[]{"-source=bool-diff"};
     require(transform::makePass("grhsim-guide", missingTrace, err) == nullptr,
-            "bool-diff without -state-trace must fail");
+            "bool-diff without -evolution-observations must fail");
     const std::string_view badMix[]{"-source=predefined", arg1};
     require(transform::makePass("grhsim-guide", badMix, err) == nullptr,
-            "predefined with -state-trace must fail");
+            "predefined with -evolution-observations must fail");
 }
 
 void testBoolDiffTailBitMasking()
@@ -1016,9 +1022,9 @@ void testBoolDiffTailBitMasking()
     graph.addResult(inv, y);
     graph.bindOutputPort("y", y);
 
-    const SrcTraceFixture fx;
+    const EvolutionFixture fx(graph);
     const auto makeToggleBlock = [](std::uint32_t len, std::uint64_t start) {
-        SrcTraceFixture::BlockInput blk;
+        EvolutionFixture::BlockInput blk;
         blk.startEval = start;
         blk.phases.resize(len);
         for (std::uint32_t k = 0; k < len; ++k) {
@@ -1030,14 +1036,14 @@ void testBoolDiffTailBitMasking()
 
     // Test K = 1, 63, 64, 65 (64 + 1)
     for (const std::size_t kLen : {std::size_t{1}, std::size_t{63}, std::size_t{64}, std::size_t{65}}) {
-        std::vector<SrcTraceFixture::BlockInput> blocks;
+        std::vector<EvolutionFixture::BlockInput> blocks;
         if (kLen <= 64) {
             blocks.push_back(makeToggleBlock(static_cast<std::uint32_t>(kLen), 0));
         } else {
             blocks.push_back(makeToggleBlock(64, 0));
             blocks.push_back(makeToggleBlock(static_cast<std::uint32_t>(kLen - 64), 100));
         }
-        const auto path = fx.writeTrace("k" + std::to_string(kLen) + ".grhsrc", {}, 0, blocks);
+        const auto path = fx.writeTrace("k" + std::to_string(kLen) + ".obs", {}, 0, blocks);
         guide::BoolDiffOptions opts;
         opts.traces.push_back({path, 1.0});
         opts.sketchPhases = 0;
@@ -1345,14 +1351,14 @@ void testWave5PhaseConditionalAndPortableScenarios()
     graph.addResult(mulOp, mulVal);
     graph.bindOutputPort("out_mul", mulVal);
 
-    // Build two 64-phase GrhSrc01 traces (alternating clock 0,1,0,1 -> 32 rising, 31 falling in lanes 1..63).
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields{
+    // Build two 64-phase Evolution traces (alternating clock 0,1,0,1 -> 32 rising, 31 falling in lanes 1..63).
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields{
         {"core$reg_pos", 8, 1, 1, 0, 500, 500},
         {"core$reg_neg", 8, 1, 1, 0, 50, 50},
     };
     const auto makeBlock = [](std::uint64_t start, bool denseData) {
-        SrcTraceFixture::BlockInput blk;
+        EvolutionFixture::BlockInput blk;
         blk.startEval = start;
         blk.isVal = 0;
         blk.phases.resize(64);
@@ -1367,8 +1373,8 @@ void testWave5PhaseConditionalAndPortableScenarios()
         }
         return blk;
     };
-    const auto tr1 = fx.writeTrace("coremark.grhsrc", fields, 4096, {makeBlock(100, true)});
-    const auto tr2 = fx.writeTrace("microbench.grhsrc", fields, 4096, {makeBlock(200, false)});
+    const auto tr1 = fx.writeTrace("coremark.obs", fields, 4096, {makeBlock(100, true)});
+    const auto tr2 = fx.writeTrace("microbench.obs", fields, 4096, {makeBlock(200, false)});
 
     guide::BoolDiffOptions portable;
     portable.traces = {{tr1, 0.75}, {tr2, 0.25}};
@@ -1504,11 +1510,11 @@ void testWave51PhysicalCostAndTemporalPredictor()
     // - burst_sig: 8 rising edges = 1, 8 rising edges = 0, 8 = 1, 8 = 0 (trueProb=0.5, low transitions!)
     // - hot_in: changes ONLY on odd k (rising edges) when (k/2) % 2 == 0 (half of rising edges)
     // - cold_in: stays 0 everywhere (silent companion!)
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields{
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields{
         {"core$reg_a", 8, 1, 1, 0, 100, 100},
     };
-    SrcTraceFixture::BlockInput blk;
+    EvolutionFixture::BlockInput blk;
     blk.startEval = 100;
     blk.isVal = 0;
     blk.phases.resize(64);
@@ -1523,7 +1529,7 @@ void testWave51PhysicalCostAndTemporalPredictor()
         p.pi[3] = (k + 3u) / 4u;
         p.pi[4] = 0; // cold_in never changes!
     }
-    const auto tr = fx.writeTrace("coremark.grhsrc", fields, 4096, {blk});
+    const auto tr = fx.writeTrace("coremark.obs", fields, 4096, {blk});
 
     guide::BoolDiffOptions opts;
     opts.traces.push_back({tr, 1.0});
@@ -1826,8 +1832,8 @@ void testV050WordOpsBoolDiffAndSizes()
     // - k even: lo2=0, hi2=0 -> bp=0000 -> ctz=4, clz=4, pop=0; sel2=01 -> ohm=0x5A (nonzero!)
     // - k odd:  lo2=2, hi2=1 -> bp=0110 -> ctz=1, clz=1, pop=2; sel2=00 -> ohm=0x00 (zero!)
     // Every single word op toggles on ALL 63 transitions, and pop/ohm truth is exact 32/64!
-    const SrcTraceFixture fx;
-    SrcTraceFixture::BlockInput blk;
+    const EvolutionFixture fx(graph);
+    EvolutionFixture::BlockInput blk;
     blk.startEval = 0;
     blk.isVal = 0;
     blk.phases.resize(64);
@@ -1839,7 +1845,7 @@ void testV050WordOpsBoolDiffAndSizes()
         p.pi[2] = (k & 1u) ? 1u : 0u;
         p.pi[3] = (k & 1u) ? 0u : 1u;
     }
-    const auto tr = fx.writeTrace("wordops.grhsrc", {}, 4096, {blk});
+    const auto tr = fx.writeTrace("wordops.obs", {}, 4096, {blk});
     guide::BoolDiffOptions opts;
     opts.traces.push_back({tr, 1.0});
     opts.sketchPhases = 64;
@@ -2274,9 +2280,9 @@ void testPhase5PhantomDeadWeightAndMegaNodeCalibration()
     graph.addOperand(sliceArrOp, hotIn);
     graph.addResult(sliceArrOp, graph.createTemporaryValue(byte));
 
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields{};
-    SrcTraceFixture::BlockInput blk;
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields{};
+    EvolutionFixture::BlockInput blk;
     blk.startEval = 100;
     blk.isVal = 0;
     blk.phases.resize(32);
@@ -2287,7 +2293,7 @@ void testPhase5PhantomDeadWeightAndMegaNodeCalibration()
         p.pi[1] = 0; // dead_wide_in constant 0
         p.pi[2] = k + 1; // hot_in toggles every phase
     }
-    const auto tracePath = fx.writeTrace("p5a_phantom.grhsrc", fields, 64, {blk});
+    const auto tracePath = fx.writeTrace("p5a_phantom.obs", fields, 64, {blk});
 
     guide::BoolDiffOptions opts8;
     opts8.traces = {{tracePath, 1.0}};
@@ -2373,11 +2379,11 @@ void testPhase6RisingCarryAndMultiWriterGuard()
         writers.push_back(wr);
     }
 
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields{
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields{
         {"r_hot", 8, 1, 1, 0, 32, 64},
     };
-    SrcTraceFixture::BlockInput blk;
+    EvolutionFixture::BlockInput blk;
     blk.startEval = 100;
     blk.isVal = 0;
     blk.phases.resize(64);
@@ -2389,7 +2395,7 @@ void testPhase6RisingCarryAndMultiWriterGuard()
         if (k & 1u)
             p.deltas.push_back({0, 0, {static_cast<std::uint8_t>((k / 2) + 1)}});
     }
-    const auto tr = fx.writeTrace("p6a_rising.grhsrc", fields, 64, {blk});
+    const auto tr = fx.writeTrace("p6a_rising.obs", fields, 64, {blk});
 
     guide::BoolDiffOptions opts;
     opts.traces = {{tr, 1.0}};
@@ -2548,12 +2554,12 @@ void testPhase7HierRepCutModelApis()
     graph.addOperand(w1, c1V);
 
     // 128 phases (2 blocks x 64 phases = 64 clock cycles): r0 active in blk0, r1 active in blk1.
-    const SrcTraceFixture fx;
-    const std::vector<SrcTraceFixture::FieldSpec> fields{
+    const EvolutionFixture fx(graph);
+    const std::vector<EvolutionFixture::FieldSpec> fields{
         {"r0", 8, 1, 1, 0, 32, 64},
         {"r1", 8, 1, 1, 0, 32, 64},
     };
-    SrcTraceFixture::BlockInput blk0, blk1;
+    EvolutionFixture::BlockInput blk0, blk1;
     blk0.startEval = 100;
     blk0.isVal = 0;
     blk0.phases.resize(64);
@@ -2575,7 +2581,7 @@ void testPhase7HierRepCutModelApis()
         if (k & 1u)
             p1.deltas.push_back({1, 0, {static_cast<std::uint8_t>((k / 2) + 1)}});
     }
-    const auto tr = fx.writeTrace("p7a_repcut.grhsrc", fields, 128, {blk0, blk1});
+    const auto tr = fx.writeTrace("p7a_repcut.obs", fields, 128, {blk0, blk1});
 
     guide::BoolDiffOptions opts;
     opts.traces = {{tr, 1.0}};
@@ -2756,8 +2762,8 @@ void testPhase7HierRepCutModelApis()
         g2.addOperand(dpiOp, sIn);
         g2.setAttr(dpiOp, "targetImportSymbol", std::string("v_difftest_InstrCommit"));
 
-        const SrcTraceFixture fx2;
-        SrcTraceFixture::BlockInput b2;
+        const EvolutionFixture fx2(g2);
+        EvolutionFixture::BlockInput b2;
         b2.startEval = 100;
         b2.isVal = 0;
         b2.phases.resize(64);
@@ -2769,7 +2775,7 @@ void testPhase7HierRepCutModelApis()
             ph.pi[2] = static_cast<std::uint64_t>((k / 2) + 1);
             ph.pi[3] = 0;
         }
-        const auto tr2 = fx2.writeTrace("p7d_calib.grhsrc", {}, 64, {b2});
+        const auto tr2 = fx2.writeTrace("p7d_calib.obs", {}, 64, {b2});
         guide::BoolDiffOptions o2;
         o2.traces = {{tr2, 1.0}};
         o2.portableScenarios = 16;
@@ -2804,7 +2810,6 @@ void testPhase8CalibrationAndJointCover()
                 guide::computeStableRegionKey("SimTop.l_soc/core$backend.r99", 4),
             "P8A-1: computeStableRegionKey must normalize separators deterministically");
 
-    const SrcTraceFixture fx;
     const auto calTmpDir = std::filesystem::temp_directory_path() / "grhsim-p8a-test";
     std::filesystem::create_directories(calTmpDir);
     const auto calMapPath = calTmpDir / "test.grhcalmap";
@@ -2940,8 +2945,9 @@ void testPhase8CalibrationAndJointCover()
     graph.bindOutputPort("out_e", opNearHotV);
 
     // 2 workloads (64 phases each = 32 rising edges each)
+    const EvolutionFixture fx(graph);
     auto makeTrace = [&](std::string_view name) {
-        SrcTraceFixture::BlockInput blk;
+        EvolutionFixture::BlockInput blk;
         blk.startEval = 100;
         blk.isVal = 0;
         blk.phases.resize(64);
@@ -2958,8 +2964,8 @@ void testPhase8CalibrationAndJointCover()
         }
         return fx.writeTrace(name, {}, 64, {blk});
     };
-    const auto tr1 = makeTrace("p8_wl1.grhsrc");
-    const auto tr2 = makeTrace("p8_wl2.grhsrc");
+    const auto tr1 = makeTrace("p8_wl1.obs");
+    const auto tr2 = makeTrace("p8_wl2.obs");
 
     guide::BoolDiffOptions opts;
     opts.traces = {{tr1, 0.6}, {tr2, 0.4}};
@@ -3122,15 +3128,15 @@ void testPhase8CalibrationAndJointCover()
             "P8A-3: merged cover must preserve exact bitwise OR hits and inductive min union cap!");
 }
 
-void testGrhSrc02AndBoolDiffPass()
+void testEvolutionAndBoolDiffPass()
 {
     using namespace wolvrix::lib::transform::guide;
     namespace grh = wolvrix::lib::dialect::grh;
     namespace sim = wolvrix::lib::dialect::grhsim;
 
     core::Design design;
-    core::Graph& graph = design.createGraph("src02_top");
-    design.markAsTop("src02_top");
+    core::Graph& graph = design.createGraph("evolution_top");
+    design.markAsTop("evolution_top");
     const core::LogicalType bit{core::ValueType::Logic, 1, false, core::LogicDomain::TwoState, {}};
     const core::LogicalType byte{core::ValueType::Logic, 8, false, core::LogicDomain::TwoState, {}};
 
@@ -3139,7 +3145,7 @@ void testGrhSrc02AndBoolDiffPass()
         graph.bindInputPort(name, v);
         return v;
     };
-    // Create 10 inputs so the last two sit beyond the legacy 8-PI GrhSrc01 limit.
+    // Create 10 inputs so the last two sit beyond the first eight inputs.
     const auto clk = mkIn("clock", bit);
     for (int i = 0; i < 7; ++i) (void)mkIn("pad_" + std::to_string(i), bit);
     const auto hotIn = mkIn("hot_in_late", byte);
@@ -3182,17 +3188,16 @@ void testGrhSrc02AndBoolDiffPass()
     graph.addOperand(wrCold, coldAddVal);
     graph.setAttr(wrCold, "regSymbol", std::string("core$reg_cold"));
 
-    const auto tmpDir = std::filesystem::temp_directory_path() / "grhsim_test_src02";
+    const auto tmpDir = std::filesystem::temp_directory_path() / "grhsim_test_evolution";
     std::filesystem::create_directories(tmpDir);
-    const auto tracePath = tmpDir / "sample.grhsrc";
+    const auto tracePath = tmpDir / "sample.obs";
     {
         std::ofstream out(tracePath, std::ios::binary | std::ios::trunc);
-        require(out.good(), "Cannot create GrhSrc02 trace");
+        require(out.good(), "Cannot create Evolution trace");
         const auto wU32 = [&](std::uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
         const auto wU64 = [&](std::uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); };
-        out.write("GrhSrc02", 8);
-        // nFields=2, nInputs=3, nBlocks=1, flags=0, margPhases=64, reserved=0
-        wU32(2); wU32(3); wU32(1); wU32(0); wU32(64); wU32(0);
+        out.write("EvoObs01", 8);
+        wU32(2); wU32(3); wU32(1);
         // Input table (named, including >8th input port "hot_in_late" and "cold_in_late")
         const std::array<std::pair<std::string_view, std::uint32_t>, 3> ins{{
             {"clock", 1u}, {"hot_in_late", 8u}, {"cold_in_late", 8u}
@@ -3209,9 +3214,9 @@ void testGrhSrc02AndBoolDiffPass()
             wU32(8u); wU32(1u); wU32(1u); wU32(0u);
             out.write(name.data(), static_cast<std::streamsize>(name.size()));
         }
-        // Marginals: margToggle, margNz
-        wU32(32); wU32(0);
-        wU32(64); wU32(0);
+        const double rates[] = {0.5, 0.0};
+        out.write(reinterpret_cast<const char*>(rates), sizeof(rates));
+        out.put(100); out.put(100);
         // Block 0: 64 phases
         wU64(0); wU64(64); wU64(0);
         wU32(0); // nzCnt = 0
@@ -3231,14 +3236,14 @@ void testGrhSrc02AndBoolDiffPass()
                 wU32(0);
             }
         }
-        require(out.good(), "Failed writing GrhSrc02 trace");
+        require(out.good(), "Failed writing Evolution trace");
     }
 
-    // Verify pass CLI accepts -source=bool-diff -state-trace=PATH[:WEIGHT]
-    const std::string traceArg1 = "-state-trace=" + tracePath.string() + ":0.7";
-    const std::string traceArg2 = "-state-trace=" + tracePath.string() + ":0.3";
+    // Verify pass CLI accepts -source=bool-diff -evolution-observations=PATH[:WEIGHT]
+    const std::string traceArg1 = "-evolution-observations=" + tracePath.string() + ":0.7";
+    const std::string traceArg2 = "-evolution-observations=" + tracePath.string() + ":0.3";
     std::vector<std::string_view> args{
-        "-top=src02_top", "-source=bool-diff", traceArg1, traceArg2,
+        "-top=evolution_top", "-source=bool-diff", traceArg1, traceArg2,
         "-sketch-phases=64", "-cold-floor=0.02", "-guide-use=placement-only"
     };
     const auto scenarioCount = [&] {
@@ -3280,14 +3285,14 @@ void testGrhSrc02AndBoolDiffPass()
     opts.sketchPhases = 64;
     opts.coldFloor = 0.02;
     const Model model = GuideModelFixture::buildBoolDiff(graph, opts);
-    require(model.sampleCount() == 64, "GrhSrc02 must report 64 samples");
-    require(model.toggleProb(hotIn) > 0.25, "GrhSrc02 must bind named >8th input port hot_in_late");
-    require(model.toggleProb(coldIn) == 0.0, "GrhSrc02 cold_in_late must stay 0");
-    require(model.stateToggleRatePerCycle(regHot) > 0.2, "GrhSrc02 reg_hot must show active toggle rate");
-    require(model.stateToggleRatePerCycle(regCold) == 0.0, "GrhSrc02 reg_cold must show 0 toggle rate");
+    require(model.sampleCount() == 64, "Evolution must report 64 samples");
+    require(model.toggleProb(hotIn) > 0.25, "Evolution must bind named >8th input port hot_in_late");
+    require(model.toggleProb(coldIn) == 0.0, "Evolution cold_in_late must stay 0");
+    require(model.stateToggleRatePerCycle(regHot) > 0.2, "Evolution reg_hot must show active toggle rate");
+    require(model.stateToggleRatePerCycle(regCold) == 0.0, "Evolution reg_cold must show 0 toggle rate");
 
     // Verify malformed magic / oversized header throws cleanly
-    const auto badPath = tmpDir / "bad.grhsrc";
+    const auto badPath = tmpDir / "bad.obs";
     {
         std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
         out.write("BadMagic", 8);
@@ -3300,7 +3305,7 @@ void testGrhSrc02AndBoolDiffPass()
     } catch (const std::runtime_error&) {
         threw = true;
     }
-    require(threw, "Malformed GrhSrc magic must throw runtime_error");
+    require(threw, "Malformed Evolution magic must throw runtime_error");
     std::filesystem::remove_all(tmpDir);
 }
 
@@ -3333,7 +3338,7 @@ int main()
         testPhase6RisingCarryAndMultiWriterGuard();
         testPhase7HierRepCutModelApis();
         testPhase8CalibrationAndJointCover();
-        testGrhSrc02AndBoolDiffPass();
+        testEvolutionAndBoolDiffPass();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

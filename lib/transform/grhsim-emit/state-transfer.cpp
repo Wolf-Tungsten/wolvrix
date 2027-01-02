@@ -712,13 +712,14 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 const uint32_t laneBegin = p * physL;
                 const uint32_t laneEnd = std::min<uint32_t>(laneBegin + physL, static_cast<uint32_t>(count));
                 if (laneBegin >= laneEnd) continue;
+                const bool reserveCaller = p == 0 && laneEnd - laneBegin >= 4 && schedule.mtasks->freezeSchedule;
                 std::vector<std::size_t> laneLoad(laneEnd - laneBegin, 0);
                 for (std::size_t off = 0; off < laneLoad.size(); ++off)
                     laneLoad[off] = fixedLaneLoad[laneBegin + off];
                 for (uint32_t cl : cls) {
                     const auto& info = clInfo[cl];
-                    std::size_t bestOff = 0;
-                    for (std::size_t off = 1; off < laneLoad.size(); ++off) {
+                    std::size_t bestOff = reserveCaller ? 1 : 0;
+                    for (std::size_t off = bestOff + 1; off < laneLoad.size(); ++off) {
                         if (laneLoad[off] < laneLoad[bestOff] ||
                             (laneLoad[off] == laneLoad[bestOff] && (laneBegin + off) == info.origLane)) {
                             bestOff = off;
@@ -789,16 +790,18 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
 
     const uint32_t physCcdsTotal = hier ? std::max<uint32_t>(1U, cut.physicalCcdCount()) : 1U;
     const bool emitDstCcdMask = hier && hasShadows && (physCcdsTotal > 1U) && (physCcdsTotal <= 16U);
-    std::vector<std::vector<uint16_t>> shadowDstCcds;
+    // The publication head leaves 48 bytes for one sender mask per receiver bucket.
+    const auto destination = [stride = (count + 47) / 48](std::size_t lane) {
+        return UINT64_C(1) << (lane / stride);
+    };
+    std::vector<std::vector<uint64_t>> shadowDstCcds;
     if (emitDstCcdMask) {
         shadowDstCcds.resize(count);
         for (std::size_t a = 0; a < count; ++a)
             shadowDstCcds[a].assign(transfers.workers[a].states.size(), 0U);
         for (const auto& sc : shadowPlan.copies) {
             if (sc.sourceLane < count && sc.sourceBit < shadowDstCcds[sc.sourceLane].size()) {
-                const uint32_t dstCcd = cut.physicalCcdOfLane(sc.writerLane);
-                if (dstCcd < 16U)
-                    shadowDstCcds[sc.sourceLane][sc.sourceBit] |= static_cast<uint16_t>(1U << dstCcd);
+                shadowDstCcds[sc.sourceLane][sc.sourceBit] |= destination(sc.writerLane);
             }
         }
     }
@@ -811,8 +814,8 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
         const auto n = (states.size() + 63) / 64;
         const auto dirty = "dirty_words_" + id;
         std::vector<uint64_t> continuation(n);
-        std::vector<uint16_t> bitDstCcds(emitDstCcdMask ? states.size() : 0, 0U);
-        std::vector<uint16_t> wordDstCcds(emitDstCcdMask ? n : 0, 0U);
+        std::vector<uint64_t> bitDstCcds(emitDstCcdMask ? states.size() : 0, 0U);
+        std::vector<uint64_t> wordDstCcds(emitDstCcdMask ? n : 0, 0U);
         Interests local;
         std::map<std::size_t, std::string> side;
         for (std::size_t j = 0; j < states.size(); ++j) {
@@ -845,12 +848,12 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 for (auto node : row.writers) wake(node);
             // Under hierarchical RepCut, route ALL exported activations (including same-island
             // readers) through Phase 3 to eliminate Phase-2 activation races entirely.
-            uint16_t stateDst = emitDstCcdMask ? shadowDstCcds[a][j] : 0U;
+            uint64_t stateDst = emitDstCcdMask ? shadowDstCcds[a][j] : 0U;
             for (auto& [lane, bytes] : destinations) {
                 ((!hier && lane == a) ? local : receivers[lane]).add(static_cast<uint32_t>(a), static_cast<uint32_t>(j), bytes);
                 const uint32_t dstCcd = hier ? cut.physicalCcdOfLane(lane) : 0U;
                 if (emitDstCcdMask && dstCcd < 16U) {
-                    stateDst |= static_cast<uint16_t>(1U << dstCcd);
+                    stateDst |= destination(lane);
                 }
                 if (hier && pullByteCcds) {
                     const uint64_t ccdBit = (dstCcd < 64U) ? (UINT64_C(1) << dstCcd) : ~UINT64_C(0);
@@ -878,7 +881,7 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             if (!notify.empty()) side[j] = std::move(notify);
         }
         Code code{"bool again = false;"};
-        if (emitDstCcdMask) code.emplace_back("std::uint16_t grh_cur_dst = 0U;");
+        if (emitDstCcdMask) code.emplace_back("std::uint64_t grh_cur_dst = 0U;");
         if (n) {
             code.emplace_back("auto& bank = exported_changed_[" + id + "];");
             // P8D-3: Safe conditional ChangeBank init — eliminates per-cycle pre-clear loop
@@ -904,21 +907,21 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             if (emitDstCcdMask) {
                 std::string dstWords, dstUni, dstBits;
                 for (std::size_t w = 0; w < n; ++w) {
-                    const uint16_t wd = wordDstCcds[w];
+                    const uint64_t wd = wordDstCcds[w];
                     bool uni = true;
                     const std::size_t jEnd = std::min(states.size(), (w + 1) * 64);
                     for (std::size_t j = w * 64; j < jEnd; ++j) {
                         if (bitDstCcds[j] != wd) { uni = false; break; }
                     }
-                    dstWords += to_string(wd) + "U,";
+                    dstWords += to_string(wd) + "ULL,";
                     dstUni += (uni ? "1U," : "0U,");
                 }
                 for (std::size_t j = 0; j < states.size(); ++j)
-                    dstBits += to_string(bitDstCcds[j]) + "U,";
+                    dstBits += to_string(bitDstCcds[j]) + "ULL,";
                 if (dstBits.empty()) dstBits = "0U,";
-                code.emplace_back("static constexpr std::uint16_t dst_word[] = {" + dstWords + "};");
+                code.emplace_back("static constexpr std::uint64_t dst_word[] = {" + dstWords + "};");
                 code.emplace_back("static constexpr std::uint8_t dst_uni[] = {" + dstUni + "};");
-                code.emplace_back("static constexpr std::uint16_t dst_bit[] = {" + dstBits + "};");
+                code.emplace_back("static constexpr std::uint64_t dst_bit[] = {" + dstBits + "};");
             }
             if (!side.empty()) {
                 Code notify;
@@ -1021,9 +1024,9 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
             code.emplace_back("return again;");
             const std::string baseParam = count > 64 ? "grh_runtime::SenderMask& active_senders" : "std::uint64_t& active_senders";
             function(model, "bool", "p_commit_dst_" + id, std::move(code), hierGroupOf(a)).parameters =
-                baseParam + ", std::uint16_t& grh_dst_ccds";
+                baseParam + ", std::uint64_t& grh_dst_ccds";
             function(model, "bool", "p_commit_" + id,
-                     {"std::uint16_t grh_ign = 0U;", "return p_commit_dst_" + id + "(active_senders, grh_ign);"},
+                     {"std::uint64_t grh_ign = 0U;", "return p_commit_dst_" + id + "(active_senders, grh_ign);"},
                      hierGroupOf(a)).parameters = baseParam;
         } else {
             code.emplace_back("return again;");
@@ -1256,11 +1259,11 @@ void addStateTransfers(Skeleton& model, const partition::Schedule& schedule, con
                 }
                 commitDstDisp.emplace_back("default: dst_ccds = 0U; return false;\n}");
             } else {
-                commitDstDisp.emplace_back("dst_ccds = 0xffffU;");
+                commitDstDisp.emplace_back("dst_ccds = 0xffffffffffffULL;");
                 commitDstDisp.emplace_back("return commit_export_lane(lane, active_senders);");
             }
             function(model, "bool", "commit_export_lane_dst", std::move(commitDstDisp), 0).parameters =
-                "std::uint32_t lane, " + maskTy + "& active_senders, std::uint16_t& dst_ccds";
+                "std::uint32_t lane, " + maskTy + "& active_senders, std::uint64_t& dst_ccds";
         }
 
         Code commitSumDisp;

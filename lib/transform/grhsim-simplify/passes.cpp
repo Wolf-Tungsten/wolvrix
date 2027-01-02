@@ -292,6 +292,8 @@ struct Options {
     std::size_t threads = 1;
     bool requireDeadOperation = false;
     bool compactSparse = false;
+    bool columns = false;
+    bool tables = false;
     bool allGraphs = false;
     bool simplifyLeaves = false;
     bool pruneLocal = false;
@@ -451,7 +453,11 @@ public:
                         result.changed |= canonicalizeGraph(*graph, options_.threads, keepDeclared, options_.canonical);
                         break;
                     case Step::Assembly:
-                        result.changed |= rewriteExtendedAssemblies(*graph, options_.threads, keepDeclared);
+                        if (options_.tables) {
+                            result.changed |= packDecoderTables(*graph, options_.threads, keepDeclared);
+                            break;
+                        }
+                        result.changed |= rewriteExtendedAssemblies(*graph, options_.threads, keepDeclared, options_.columns);
                         break;
                     case Step::Priority:
                         result.changed |= eliminateExclusivePriorityMasks(*graph, options_.threads, keepDeclared);
@@ -618,6 +624,14 @@ std::unique_ptr<Pass> makePassForStep(std::string_view name, Step step,
         }
         if (argument == "-prune-local" && options.step == Step::Projection && seen.insert(key).second) {
             options.pruneLocal = true;
+            continue;
+        }
+        if (argument == "-tables" && options.step == Step::Assembly && seen.insert(key).second) {
+            options.tables = true;
+            continue;
+        }
+        if (argument == "-columns" && options.step == Step::Assembly && seen.insert(key).second) {
+            options.columns = true;
             continue;
         }
         if (argument == "-compact-sparse" && options.step == Step::Cheapen && seen.insert(key).second) {

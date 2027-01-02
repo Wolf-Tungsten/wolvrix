@@ -795,7 +795,6 @@ struct EmitConfig {
     std::string hierFlag = "-state-cut";
     bool strictHier = true;
     std::vector<std::string> extraGenArgs;
-    std::string stateTracePath;
 };
 
 void emitDesign(
@@ -842,15 +841,6 @@ void emitDesign(
         run(std::string("grhsim-simplify-") + step);
     run("grhsim-partition-decode");
     run("grhsim-simplify-verify");
-
-    if (!cfg.stateTracePath.empty()) {
-        const auto stArg = "-state-trace=" + cfg.stateTracePath;
-        const auto ttArg = "-target-threads=" + std::to_string(threads);
-        const auto ccArg = "-ccd-count=" + std::to_string(cacheGroups);
-        run("grhsim-guide", {"-source=bool-diff", stArg, "-sketch-phases=192", "-cold-floor=0.02",
-                             "-portable-scenarios=96",
-                             "-guide-use=placement-only", ttArg, ccArg});
-    }
 
     const auto countArg = "-sim-threads=" + std::to_string(threads);
     const auto groupArg = "-cache-groups=" + std::to_string(cacheGroups);
@@ -1545,12 +1535,12 @@ struct W15Model {
         m->stagedSmall[Isl * 8 + L] = m->epoch + Isl * 100ULL + L;
         return false;
     }
-    bool commitDst(std::uint32_t t, SenderMask& active, std::uint16_t& dst) {
+    bool commitDst(std::uint32_t t, SenderMask& active, std::uint64_t& dst) {
         if ((t % 8U) == 0U) spinWork(2500);
         canonSmall[t] = stagedSmall[t];
         canonBig[t] = stagedBig[t];
         active |= (UINT64_C(1) << t);
-        dst = 3U;
+        dst = UINT64_C(1) << (t ^ 8U);
         return false;
     }
     void pullDefer(std::uint32_t t, SenderMask mask, ShadowDeferBuf* defer) {
@@ -1574,13 +1564,15 @@ struct W15Model {
     }
 };
 
-void runCase(bool tagged) {
+void runCase(bool tagged, bool frozen = false) {
     ScheduleOptions schedOpts;
-    schedOpts.ccdWorkDonate = true;
+    schedOpts.ccdWorkDonate = !frozen;
     schedOpts.donateMinTicks = 10;
-    schedOpts.streamingShadowDrain = true;
+    if (!frozen) schedOpts.streamingShadowDrain = true;
     schedOpts.b2LightLeader = true;
     schedOpts.warmupSamples = 8;
+    if (!frozen) schedOpts.progressStripes = tagged ? 4 : 1;
+    if (!frozen) schedOpts.persistentAsyncP3 = tagged ? 3 : 2;
     ThreadPool pool(16, schedOpts);
     Runtime rt("w15");
     HierStateCutPlan plan;
@@ -1627,17 +1619,17 @@ void runCase(bool tagged) {
         },
         [](void* p) noexcept { static_cast<W15Model*>(p)->rollback(); },
         [](void*) noexcept {},
-        [](void* p, std::uint32_t t, SenderMask& mk, std::uint16_t& dst) { return static_cast<W15Model*>(p)->commitDst(t, mk, dst); },
+        [](void* p, std::uint32_t t, SenderMask& mk, std::uint64_t& dst) { return static_cast<W15Model*>(p)->commitDst(t, mk, dst); },
         b1m.data(),
         [](void* p, ShadowDeferBuf& d, bool ok) noexcept {
             auto* mp = static_cast<W15Model*>(p); drainShadowBatchBuf(mp->srcPools, mp->dstPools, d, ok);
         },
-        nullptr
+        [](void*, std::uint32_t) noexcept -> std::uint8_t { return 1U; }
     };
     auto step = [&](std::uint64_t ep) {
         m.epoch = ep;
-        return plan.run(pool, rt, &m, ep, islands, false, nullptr,
-            [](void* p, std::uint32_t t, SenderMask& mk) { std::uint16_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
+        return plan.run(pool, rt, &m, ep, islands, frozen, nullptr,
+            [](void* p, std::uint32_t t, SenderMask& mk) { std::uint64_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
             [](void* p, std::uint32_t t, SenderMask mk) { static_cast<W15Model*>(p)->pullDefer(t, mk, nullptr); },
             nullptr, [](void*, std::uint32_t) noexcept { return true; }, 0U, nullptr, nullptr, hooks);
     };
@@ -1651,12 +1643,14 @@ void runCase(bool tagged) {
             const auto exp2 = v0 * 5ULL + (ep * 13ULL + isl + 5ULL) + 23ULL;
             assert(m.val[isl][1] == exp1 && m.val[isl][2] == exp2 && m.val[isl][6] == (exp1 ^ exp2));
             const unsigned opp = (isl ^ 1U) * 8U;
+            pool.waitHierFastCcds(1ULL << (isl ^ 1U));
             assert(m.shSmallAnc[opp] == exp1 + exp2 && m.shSmallNon[opp] == exp1 + exp2);
             assert(m.shBigAnc[opp][7] == static_cast<std::uint8_t>((exp1 + exp2 + 7) & 0xffU));
             assert(m.shBigNon[opp][7] == static_cast<std::uint8_t>((exp1 + exp2 + 7) & 0xffU));
         }
     }
-    assert(m.donTotal.load() == 60ULL * 4ULL && m.stolen.load() > 0ULL);
+    assert(m.donTotal.load() == 60ULL * 4ULL);
+    assert(frozen ? m.stolen.load() == 0ULL : m.stolen.load() > 0ULL);
     std::uint64_t savedS[16]; std::memcpy(savedS, m.canonSmall, sizeof(savedS));
     std::array<std::uint8_t, 16> savedB[16]; for (int i = 0; i < 16; ++i) savedB[i] = m.canonBig[i];
     for (int em = 1; em <= 3; ++em) {
@@ -1699,7 +1693,7 @@ void runCase(bool tagged) {
             for (std::uint64_t ep = 1; ep <= 4; ++ep) {
                 m.epoch = ep;
                 (void)oooPlan.run(oooPool, oooRt, &m, ep, islands, /*freeze=*/true, nullptr,
-                    [](void* p, std::uint32_t t, SenderMask& mk) { std::uint16_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
+                    [](void* p, std::uint32_t t, SenderMask& mk) { std::uint64_t ig = 0; return static_cast<W15Model*>(p)->commitDst(t, mk, ig); },
                     [](void* p, std::uint32_t t, SenderMask mk) { static_cast<W15Model*>(p)->pullDefer(t, mk, nullptr); },
                     nullptr, [](void*, std::uint32_t) noexcept { return true; }, /*mode=*/1U);
             }
@@ -1716,6 +1710,7 @@ void runCase(bool tagged) {
 int main() {
     runCase(true);
     runCase(false);
+    runCase(false, true);
     return 0;
 }
 )CPP");
@@ -1730,8 +1725,8 @@ int main() {
     std::cerr << "[PASS] Wave15RuntimeSuite (StreamingShadowDrain + B2LightLeader + CompactDelta2 + CCDWorkDonate tagged/auto + 3x Fault/Rollback, TSan 0-race)\n";
 }
 
-void runStateTraceAndWarmStartSuite(const fs::path& root, const EmitConfig& cfg) {
-    const fs::path dir = root / "state_trace_warmstart";
+void runEvolutionAndWarmStartSuite(const fs::path& root, const EmitConfig& cfg) {
+    const fs::path dir = root / "evolution_warmstart";
     fs::create_directories(dir);
     const fs::path svPath = dir / "top.sv";
     writeFile(svPath, R"SV(
@@ -1809,7 +1804,7 @@ int main(int argc, char** argv) {
                                 "\" -I\"" WOLVRIX_MT_FST_INCLUDE "\" \"" + driverCpp.string() + "\"" +
                                 sources + " \"" WOLVRIX_MT_FST_LIBRARY "\" -lz -pthread -o \"" +
                                 binPath.string() + "\"";
-        require(std::system(cmd.c_str()) == 0, "Failed compiling state-trace/warmstart driver: " + binPath.string());
+        require(std::system(cmd.c_str()) == 0, "Failed compiling Evolution/warmstart driver: " + binPath.string());
     };
 
     const auto runAndCapture = [&](const fs::path& binPath, const std::string& args) -> std::string {
@@ -1822,86 +1817,27 @@ int main(int argc, char** argv) {
         return s;
     };
 
-    // 1. Emit 1T model with built-in StateTraceWriter (-gen-emit-state-trace=1) and capture GrhSrc02 via plusargs.
     const fs::path dir1t = dir / "m1t";
     EmitConfig traceCfg = cfg;
     traceCfg.hierFlag.clear();
     traceCfg.strictHier = false;
-    traceCfg.extraGenArgs = {"-gen-emit-state-trace=1"};
+    writeFile(dir / "profile.json", R"json({"schema":"grhsim-evolution-v1","top":"top","inputs":"0000000000000000000000000000000000000000000000000000000000000000","revision":null,"firrtl":null,"timing":false})json");
+    traceCfg.extraGenArgs = {"-gen-collect-evolution-db=" + dir.string()};
     emitDesign(svPath, dir1t, 1, 1, traceCfg, false);
     const fs::path bin1t = dir / "sim_1t";
     compileDriver(dir1t, bin1t, false);
-    const fs::path traceFile = dir / "captured.grhsrc";
-    const std::string golden = runAndCapture(
-        bin1t,
-        "+grhsim-state-trace=" + traceFile.string() +
-            " +grhsim-state-trace-start=2 +grhsim-state-trace-blocks=3"
-            " +grhsim-state-trace-length=64 +grhsim-state-trace-stride=64"
-            " +grhsim-state-trace-marginals=192");
-    require(fs::exists(traceFile) && fs::file_size(traceFile) > 64, "Captured GrhSrc02 file missing or empty");
-    {
-        std::ifstream tf(traceFile, std::ios::binary);
-        char magic[8]{};
-        tf.read(magic, 8);
-        require(std::string_view(magic, 8) == "GrhSrc02", "Captured trace magic must be GrhSrc02");
-    }
-
-    // din[3] first rises at eval 17, din[4] at 33. In [2,8) and [32,39)
-    // only late_probe changes. gap_probe is already high at the second snapshot.
-    const auto checkMarginals = [&](unsigned blocks, unsigned stride, unsigned budget,
-                                    unsigned phases, unsigned lateNz, unsigned gapToggles, unsigned gapNz) {
-        const auto path = dir / ("marginals-" + std::to_string(budget) + ".grhsrc");
-        runAndCapture(bin1t, "+grhsim-state-trace=" + path.string() +
-                      " +grhsim-state-trace-start=2 +grhsim-state-trace-length=4"
-                      " +grhsim-state-trace-blocks=" + std::to_string(blocks) +
-                      " +grhsim-state-trace-stride=" + std::to_string(stride) +
-                      " +grhsim-state-trace-marginals=" + std::to_string(budget));
-        std::ifstream in(path, std::ios::binary);
-        const auto read32 = [&] {
-            std::uint32_t v;
-            in.read(reinterpret_cast<char*>(&v), sizeof(v));
-            require(in.good(), "Truncated trace " + path.string());
-            return v;
-        };
-        in.ignore(8);
-        const auto states = read32();
-        const auto inputs = read32();
-        require(read32() == blocks, "Wrong block count in " + path.string());
-        in.ignore(4);
-        require(read32() == phases, "Wrong marginal phase count in " + path.string());
-        in.ignore(4);
-        for (unsigned i = 0; i < inputs; ++i)
-            in.ignore(4 + read32());
-        unsigned late = states, gap = states;
-        for (unsigned i = 0; i < states; ++i) {
-            std::string name(read32(), '\0');
-            in.ignore(16);
-            in.read(name.data(), name.size());
-            if (name.find("late_probe") != name.npos) late = i;
-            if (name.find("gap_probe") != name.npos) gap = i;
-        }
-        require(late < states && gap < states, "Missing marginal probes");
-        std::vector<std::uint32_t> toggles(states), nz(states);
-        for (auto& v : toggles) v = read32();
-        for (auto& v : nz) v = read32();
-        require(toggles[late] == (lateNz ? 1u : 0u) && nz[late] == lateNz,
-                "Wrong late toggle/nonzero count in " + path.string());
-        require(toggles[gap] == gapToggles && nz[gap] == gapNz,
-                "Wrong gap toggle/nonzero count in " + path.string());
-    };
-    checkMarginals(2, 30, 13, 13, 6, 0, 7);
-    checkMarginals(2, 12, 40, 32, 1, 1, 17); // [2,22) and [14,34) overlap
-    checkMarginals(2, 30, 0, 0, 0, 0, 0);
-    checkMarginals(1, 30, 34, 34, 3, 1, 19);
-    checkMarginals(0, 30, 35, 35, 4, 1, 20);
-    std::cerr << "[PASS] GrhSrc02 marginal windows and counters\n";
-
-    // 2. Pass-1 4T (2x2) guided by captured GrhSrc02 + exporting island-assign.tsv & warmstart-dag.json.
+    const fs::path slice = dir / "captured.grhsim.evolution.slice.db";
+    fs::remove(slice);
+    const auto golden = runAndCapture(bin1t, "+grhsim-evolution-output=" + slice.string() +
+        " +grhsim-evolution-start=2 +grhsim-evolution-length=192");
+    std::ifstream input(slice, std::ios::binary);
+    char magic[16]{};
+    input.read(magic, sizeof(magic));
+    require(input.good() && std::string_view(magic, 15) == "SQLite format 3", "Missing Evolution slice");
     const fs::path dirP1 = dir / "m4t_p1";
     const fs::path assignPath = dir / "island-assign.tsv";
     const fs::path dagPath = dir / "warmstart-dag.json";
     EmitConfig p1Cfg = cfg;
-    p1Cfg.stateTracePath = traceFile.string();
     p1Cfg.extraGenArgs = {
         "-gen-island-scenario-sched=1",
         "-gen-save-island-assign=" + assignPath.string(),
@@ -1949,11 +1885,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 4. Pass-2 4T (2x2) with --warmstart-islands + --warmstart-profile + GrhSrc02 bool-diff,
-    //    compiled and verified under TSan for 0-race + bit-exact output parity!
     const fs::path dirP2 = dir / "m4t_p2";
     EmitConfig p2Cfg = cfg;
-    p2Cfg.stateTracePath = traceFile.string();
     p2Cfg.extraGenArgs = {
         "-gen-island-scenario-sched=1",
         "-gen-warmstart-islands=" + assignPath.string(),
@@ -1966,7 +1899,7 @@ int main(int argc, char** argv) {
     compileDriver(dirP2, binP2, true);
     const std::string outP2 = runAndCapture(binP2, "");
     require(outP2 == golden, "Pass-2 warm-start 4T output mismatch vs 1T golden: " + outP2 + " vs " + golden);
-    std::cerr << "[PASS] StateTraceAndWarmStartSuite (GrhSrc02 capture -> bool-diff -> warmstart-dag/task-cal -> refineWarmStart 4T TSan 0-race + bit-exact)\n";
+    std::cerr << "[PASS] Evolution collection and 4T warm-start (TSan, bit-exact)\n";
 }
 
 } // namespace
@@ -1974,13 +1907,13 @@ int main(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         EmitConfig cfg;
-        bool stateTraceOnly = false;
+        bool evolutionOnly = false;
         bool includeC4 = false;
         bool testGeom = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             if (arg == "--strict-hier") cfg.strictHier = true;
-            else if (arg == "--state-trace-only") stateTraceOnly = true;
+            else if (arg == "--evolution-only") evolutionOnly = true;
             else if (arg == "--no-strict-hier") cfg.strictHier = false;
             else if (arg == "--c4") includeC4 = true;
             else if (arg == "--p8-geom") testGeom = true;
@@ -1995,8 +1928,8 @@ int main(int argc, char** argv) {
         fs::remove_all(root);
         fs::create_directories(root);
 
-        if (stateTraceOnly) {
-            runStateTraceAndWarmStartSuite(root, cfg);
+        if (evolutionOnly) {
+            runEvolutionAndWarmStartSuite(root, cfg);
             return 0;
         }
         runCoreSuite(root, cfg, includeC4);
@@ -2005,7 +1938,7 @@ int main(int argc, char** argv) {
         runP8NonCanonWidthsSuite(root, cfg, testGeom);
         runSenderMask256UnitTest(root);
         if (cfg.strictHier) runWave15RuntimeSuite(root, cfg);
-        if (cfg.strictHier) runStateTraceAndWarmStartSuite(root, cfg);
+        if (cfg.strictHier) runEvolutionAndWarmStartSuite(root, cfg);
         if (cfg.strictHier) {
             // Independent arithmetic chains feed one writer. The self-read
             // requires both data and WAR dependencies to survive the split.

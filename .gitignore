@@ -41,3 +41,14 @@ _deps
 .scala-build/
 .metals/
 *.pyc
+
+# Local GRHSIM training data and SQLite sidecars
+*.grhsim.*.db
+*.grhsim.*.db-*
+design-profile.db*
+host-uarch.db*
+*.grhsrc
+*.grhsrc.index
+grhsim-profile-??????/
+.grhsim-profile-??????/
+.grhsim-evolution-??????/

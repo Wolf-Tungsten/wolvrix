@@ -113,14 +113,21 @@
 | `GRHSIM_PARTITION_SPLIT_SHARED`、`GRHSIM_PARTITION_SPLIT_SHARED_BUDGET`、`GRHSIM_PARTITION_SPLIT_SHARED_CENSUS` | Make 默认 1、0.10、0 | 显式转发共享值拆分参数 | — |
 | `GRHSIM_SEMANTIC_DEGREE_ONE`、`GRHSIM_SEMANTIC_DEGREE_ONE_RAW_MAX` | Make 默认 off、空 | 显式转发语义收缩参数，空值不传 | — |
 | `WOLVRIX_GRHSIM_WAVEFORM`、`--emit-waveform` | Make 默认 0 | 整机驱动显式启用波形生成 | — |
-| `-source` | 默认零样本，提供 `-state-trace` 时默认为 `bool-diff` | `predefined` 从当前图生成预定义指导记录，`bool-diff` 使用一个或多个 `-state-trace=PATH[:WEIGHT]` | `grhsim-guide` |
-| `-portable-scenarios=N` | pass 默认 0，外层 CLI 使用 `--state-trace` 时默认 96 | 仅用于 `bool-diff`，从轨迹提取相关活动场景，范围 0～256，0 表示关闭 | `grhsim-guide` |
+| `-bitplanes` | 默认关闭 | 按位平面组织状态 | `grhsim-simplify-state` |
+| `-evolution-observations`、`-sketch-phases`、`-cold-floor` | 默认无轨迹、1024 相位、0.02 | 采样输入、每份轨迹的训练相位上限及冷节点下限 | `grhsim-guide` |
+| `-tables` | 关闭，发布版分层双级 FIRRTL 模型自动开启 | 将满足条件的乘积项解码逻辑改写为查表 | `grhsim-simplify-assembly` |
+| `-columns` | 关闭，发布版分层双级 FIRRTL 模型自动开启 | 合并具有相同控制条件的逐位运算，重建整字表达式，改写后再次共享等价节点 | `grhsim-simplify-assembly` |
+| `-gen-state-work` | 默认关闭 | 从历史画像导入按状态名对齐的工作量，指导分组并在生成时固定调度顺序 | — |
+| `-gen-state-access` | 默认关闭 | 从历史画像导入状态名、先验代价、读和写系数，估算组内任务的计算时间 | — |
+| `-export-profile-symbols` | 默认关闭 | 独立导出逻辑符号，供设计画像匹配 | `grhsim-guide` |
+| `-source` | 默认零样本，提供 `-evolution-observations` 时默认为 `bool-diff` | `predefined` 从当前图生成预定义指导记录，`bool-diff` 使用一个或多个 `-evolution-observations=PATH[:WEIGHT]` | `grhsim-guide` |
+| `-portable-scenarios=N` | pass 默认 0，外层 CLI 使用采样时默认 96 | 仅用于 `bool-diff`，从轨迹提取相关活动场景，范围 0～256，0 表示关闭 | `grhsim-guide` |
 | `-guide-use` | 默认 `full` | `placement-only` 限制指导信息的使用范围，不参与结构打包 | `grhsim-guide` |
 | `-target-threads`、`-ccd-count` | 单组 | 预定义模型目标线程数与组数，组数必须整除目标线程数，不替代分图布局 | `grhsim-guide` |
 | `-same-activity` | pass 关，staged 驱动开，`GRHSIM_PARTITION_SAME_ACTIVITY=0` 可关闭 | 启用指导日程第 1 步，P-26 | `grhsim-partition-merge` |
 | `-gen-partition-activity-reserve-private` | 默认关，取 `1` 开启 | 在 P-26 的合并容量中为后续 P-04 的私有生产者预留 | — |
 | `-split-activity`、`-split-activity-min-members` | 关、4，Make 显式转发 `GRHSIM_PARTITION_SPLIT_ACTIVITY` 与 `GRHSIM_PARTITION_SPLIT_ACTIVITY_MIN_MEMBERS` | 启用指导日程第 5 步并设置拆分分组下限，P-27 | `grhsim-partition-merge` |
-| `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats` |
+| `-threads` | 直接 pass 默认 1，GRHSIM 驱动默认 4 | 工作线程数 | `grhsim-simplify-*`、`grhsim-partition-*`、`grhsim-emit`、`grhsim-stats`、`grhsim-guide` |
 | `-cache-groups`、`-group-cores` | 1、仿真线程数 | 缓存簇和每簇物理核，乘积等于仿真线程数。发射时若指定则校验一致性 | `grhsim-partition-cones`、`grhsim-partition-merge`、`grhsim-emit` |
 | `-state-cut` | 关 | 尝试按状态写目标分片 | `grhsim-partition-merge` |
 | `-cluster-copies` | 0 | 跨簇复制纯表达式的操作数预算 | `grhsim-partition-merge` |

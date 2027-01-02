@@ -376,7 +376,7 @@ struct SamplingShape {
     std::vector<Statement> finalStates;
 };
 
-struct StateTracePlan {
+struct EvolutionPlan {
     struct Input {
         std::string name;
         std::string member;
@@ -558,7 +558,7 @@ struct Shape {
     std::vector<DecodeShape> decodeFamilies; // Stage-two family order.
     std::optional<SamplingShape> sampling;
     std::optional<BackdoorPlan> backdoor;
-    std::optional<StateTracePlan> stateTrace;
+    std::optional<EvolutionPlan> evolution;
     ActivityPlan activity;
     int32_t maxNativeWidth = 0;
     bool deferredOutputs = false;

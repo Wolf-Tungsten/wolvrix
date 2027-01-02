@@ -257,6 +257,7 @@ struct RepCutScenarioTable {
     std::vector<float> opLiveBlend;             // [numOps] P6A/P8A blended live body ticks
     std::vector<float> opWorkloadTicks;         // [numOps * 4] per-workload live body ticks
     std::vector<float> opActiveTicks;           // [numOps] calibrated Zen-4 body ticks when active
+    std::vector<float> stateWorkTicks;         // Optional mean residual per state writer, independent of activity
     std::vector<std::uint64_t> opScenarioBits;  // [numOps * 2] active bitmask across [0, numScenarios)
 
     // Phase-8 P8A-2: Sparse auxiliary execution-region terms (notification scatter, companion, dispatch).
@@ -481,7 +482,7 @@ private:
     static Model load(const core::Graph& graph, const std::filesystem::path& samplePrefix);
 
     // Build a calibrated short-trace Boolean-difference activity model from one
-    // or more weighted GrhSrc01/GrhSrc02 traces.
+    // or more weighted Evolution observations.
     static Model buildBoolDiff(const core::Graph& graph, const BoolDiffOptions& options);
 
     // Load measured Zen-4 RDTSC per-symbol weights (TSV: kind\tkey\tticks) into

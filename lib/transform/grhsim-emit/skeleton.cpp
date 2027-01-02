@@ -1203,6 +1203,47 @@ void compactMaskedOrs(std::span<Statement> statements)
     declarations = std::move(retained);
 }
 
+// Segment-local change flags are OR reductions. Combine only adjacent slices
+// with consecutive destinations and the same source limb and reduction.
+void packBitPublications(std::span<Statement> statements)
+{
+    struct Slice {
+        std::size_t src, index, offset, bit, slot, group, dst, cell;
+    };
+    const auto parse = [](ByteLine line, Slice& s) {
+        if (!line.take("{\nauto next = static_cast<std::uint8_t>(((static_cast<std::uint32_t>(((")
+            || !line.take("grh_runtime::loadBitIntLimb(grh_storage_") || !line.number(s.src)
+            || !line.take("[") || !line.number(s.index) || !line.take("], ") || !line.number(s.offset)
+            || !line.take("U) >> ") || !line.number(s.bit)
+            || !line.take("U) & 0x1ULL))) & 0x1ULL));\ngrh_seg_chg_")
+            || !line.number(s.slot) || !line.take("_") || !line.number(s.group)
+            || !line.take(" |= static_cast<std::uint64_t>(next != grh_storage_")
+            || !line.number(s.dst) || s.src == s.dst || !line.take("[") || !line.number(s.cell))
+            return false;
+        return line.rest == "]);\ngrh_storage_" + std::to_string(s.dst) + "[" + std::to_string(s.cell) + "] = next;\n}\n";
+    };
+    for (std::size_t i = 0; i + 8 <= statements.size(); ++i) {
+        Slice first{};
+        if (!parse({statements[i].code}, first) || first.bit > 56) continue;
+        std::size_t j = 1;
+        for (; j < 8; ++j) {
+            Slice next{};
+            if (!parse({statements[i + j].code}, next) || first.src != next.src || first.index != next.index ||
+                first.offset != next.offset || first.bit + j != next.bit || first.slot != next.slot ||
+                first.group != next.group || first.dst != next.dst || first.cell + j != next.cell)
+                break;
+        }
+        if (j != 8) continue;
+        statements[i].code = "grh_seg_chg_" + std::to_string(first.slot) + "_" + std::to_string(first.group) +
+            " |= grh_runtime::publishBitBytes(&grh_storage_" + std::to_string(first.dst) + "[" +
+            std::to_string(first.cell) + "], grh_runtime::loadBitIntLimb(grh_storage_" +
+            std::to_string(first.src) + "[" + std::to_string(first.index) + "], " +
+            std::to_string(first.offset) + "U) >> " + std::to_string(first.bit) + "U);\n";
+        for (j = 1; j < 8; ++j) statements[i + j].code.clear();
+        i += 7;
+    }
+}
+
 // After shape verification, redirect the statements emitted by accumulate().
 // Only match the generated lines, never the contents of a task string literal.
 void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicCounts, bool provenance,
@@ -1243,6 +1284,7 @@ void localizeActivity(std::span<Statement> statements, Code& code, bool dynamicC
             pos = start + it->second.size();
         }
     }
+    if (!dynamicCounts && !provenance) packBitPublications(statements);
     for (auto& statement : statements)
         if (!statement.code.empty()) code.push_back(takeStatement(statement, provenance, origin));
     for (const auto& [field, local] : masks) {
@@ -4400,7 +4442,7 @@ void emitEventDispatch(const core::Graph& graph, Skeleton& model, std::vector<Th
                   "[](void* p, const grh_runtime::ShadowDeferBuf& d) noexcept { static_cast<Impl*>(p)->flush_shadow_defer(d); }, "
                   "[](void* p) noexcept { static_cast<Impl*>(p)->rollback_exports_and_shadows(); }, "
                   "[](void* p) noexcept { static_cast<Impl*>(p)->discard_staged_exports(); }, "
-                  "[](void* p, std::uint32_t t, grh_runtime::SenderMask& m, std::uint16_t& d) { return static_cast<Impl*>(p)->commit_export_lane_dst(t, m, d); }, b1PrereqMask.data(), "
+                  "[](void* p, std::uint32_t t, grh_runtime::SenderMask& m, std::uint64_t& d) { return static_cast<Impl*>(p)->commit_export_lane_dst(t, m, d); }, b1PrereqMask.data(), "
                   "[](void* p, grh_runtime::ShadowDeferBuf& d, bool ok) noexcept { static_cast<Impl*>(p)->flush_shadow_batch(d, ok); }, "
                   "[](void* p, std::uint32_t c) noexcept { return static_cast<Impl*>(p)->round_flags_mask_ccd(c); }}"
                 : ", grh_runtime::HierStateCutPlan::ShadowHooks{false, nullptr, nullptr, nullptr, "
@@ -6614,7 +6656,7 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
         addFunction(model.functions, "void", "backdoor_mark_all_dirty", "", std::move(dirty));
     }
     const auto& primary = shape.primaryClock;
-    model.deferNegedge = primary && primary->defer && !model.stateTrace;
+    model.deferNegedge = primary && primary->defer && !model.evolution;
     if (model.deferNegedge) {
         model.privateMembers.emplace_back("bool deferred_negedge_ = false;");
         init.emplace_back("deferred_negedge_ = false;");
@@ -6658,16 +6700,16 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     const bool skipIdleResample = shape.activity.eventTwoLayer && !shape.activity.observableEventPulses &&
         !options.dynamicCounts && !shape.activity.perfCounters && !model.sampleState &&
         shape.allNbaEventGated;
-    if (model.stateTrace) {
-        model.privateMembers.push_back("grh_state_trace::Writer grh_state_trace_;");
+    if (model.evolution) {
+        model.privateMembers.push_back("grh_evolution::Writer grh_evolution_;");
     }
     Code eval;
     if (model.backdoor) eval.emplace_back("grh_backdoor_ready_ = false;");
-    if (model.stateTrace) {
+    if (model.evolution) {
         if (model.simThreads > 1)
-            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_before_eval(); }");
+            eval.emplace_back("if (grh_evolution_.needsPreSnapshot()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_evolution_before_eval(); }");
         else
-            eval.emplace_back("if (grh_state_trace_.needsPreSnapshot()) [[unlikely]] grh_state_trace_before_eval();");
+            eval.emplace_back("if (grh_evolution_.needsPreSnapshot()) [[unlikely]] grh_evolution_before_eval();");
     }
     eval.emplace_back("runtime_.beginEval();");
     if (shape.activity.perfCounters) eval.emplace_back("++perf_.evalCount;");
@@ -6772,12 +6814,12 @@ void addPublicApi(Skeleton& model, Shape& shape, const SkeletonOptions& options)
     }
     if (shape.activity.eventTwoLayer && options.dynamicCounts)
         eval.push_back("        observeDynamicCounts();");
-    if (model.stateTrace) {
+    if (model.evolution) {
         if (model.simThreads > 1)
-            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_state_trace_after_eval(); }");
+            eval.push_back("        if (grh_evolution_.wantsPostSample()) [[unlikely]] { mt_pool_.quiesceHierFast(); grh_evolution_after_eval(); }");
         else
-            eval.push_back("        if (grh_state_trace_.wantsPostSample()) [[unlikely]] grh_state_trace_after_eval();");
-        eval.push_back("        if (grh_state_trace_.active()) [[unlikely]] grh_state_trace_.finishEval();");
+            eval.push_back("        if (grh_evolution_.wantsPostSample()) [[unlikely]] grh_evolution_after_eval();");
+        eval.push_back("        if (grh_evolution_.active()) [[unlikely]] grh_evolution_.finishEval();");
     }
     eval.emplace_back("        runtime_.endEval();");
     if (!shape.activity.eventTwoLayer && options.dynamicCounts)
@@ -7717,7 +7759,7 @@ Skeleton makeSkeleton(const core::Graph& graph, const partition::Schedule& sched
             if (member.starts_with("std::array<")) member.insert(0, "alignas(64) ");
     model.sampleState = shape.sampling.has_value();
     model.backdoor = std::move(shape.backdoor);
-    model.stateTrace = std::move(shape.stateTrace);
+    model.evolution = std::move(shape.evolution);
     if (model.backdoor) {
         const auto& states = model.backdoor->states;
         for (std::size_t i = 0; i < states.size(); ++i) {

@@ -147,7 +147,9 @@ std::vector<HistogramPredicateGroup> collectHistogramPredicateGroups(const core:
 
 bool canonicalizeGraph(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
                        const CanonicalOptions& options = {});
-bool rewriteExtendedAssemblies(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
+bool packDecoderTables(core::Graph& graph, std::size_t threads, bool keepDeclared);
+std::vector<uint8_t> protectedAssemblyOps(const core::Graph& graph);
+bool rewriteExtendedAssemblies(core::Graph& graph, std::size_t threads, bool keepDeclared = true, bool columns = false);
 bool eliminateExclusivePriorityMasks(core::Graph& graph, std::size_t threads, bool keepDeclared = true);
 bool rewriteWordMatches(core::Graph& graph, std::size_t threads, bool keepDeclared = true,
                         const WordMatchOptions& options = {});

@@ -150,6 +150,7 @@ set(WOLVRIX_LIB_SOURCES
     lib/transform/grhsim-simplify/bitplane-transpose.cpp
     lib/transform/grhsim-simplify/verify.cpp
     lib/transform/grhsim-simplify/assembly-rewrite.cpp
+    lib/transform/grhsim-simplify/decoder-table.cpp
     lib/transform/grhsim-simplify/canonical.cpp
     lib/transform/grhsim-simplify/equivalence.cpp
     lib/transform/grhsim-simplify/priority.cpp

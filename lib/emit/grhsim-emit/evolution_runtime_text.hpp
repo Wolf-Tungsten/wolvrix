@@ -4,8 +4,8 @@
 
 namespace wolvrix::lib::transform::emit {
 
-// Included only in the model API source when -gen-emit-state-trace=1 is enabled.
-inline constexpr std::string_view stateTraceRuntimeHeader = R"cpp(
+// Compiled only in Evolution collection models.
+inline constexpr std::string_view evolutionRuntimeHeader = R"cpp(
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -13,6 +13,8 @@ inline constexpr std::string_view stateTraceRuntimeHeader = R"cpp(
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <sstream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -20,7 +22,7 @@ inline constexpr std::string_view stateTraceRuntimeHeader = R"cpp(
 #include <utility>
 #include <vector>
 
-namespace grh_state_trace {
+namespace grh_evolution {
 
 struct InputDesc {
     const char* name;
@@ -35,6 +37,23 @@ struct StateDesc {
     std::uint32_t leafCount;
     std::uint32_t leafBytes;
     std::uint8_t isArray;
+};
+
+struct SliceSink {
+    static constexpr std::uint32_t timingWarmup = 128;
+    bool sampling = false;
+    bool separateTiming = false;
+    std::uint64_t length = 0;
+    std::uint64_t startEval = 0;
+    std::uint32_t blockLength = 64, blockStride = 64;
+    virtual ~SliceSink() = default;
+    virtual void append(std::uint32_t sequence, std::uint64_t start,
+                        std::size_t phases, std::string_view payload) = 0;
+    virtual void finish(std::span<const InputDesc> inputs, std::span<const StateDesc> states,
+                        std::span<const std::uint8_t> modes, std::span<const std::uint32_t> toggles,
+                        std::span<const std::uint32_t> nonzero, std::uint32_t phases,
+                        std::uint64_t end) = 0;
+    virtual void publish() = 0;
 };
 
 class Writer {
@@ -59,37 +78,25 @@ public:
         std::vector<PhaseRecord> phases;
     };
 
-    explicit Writer(const grh_runtime::RuntimeOptions& runtimeOptions)
-        : opts_(runtimeOptions.stateTrace)
+    explicit Writer(std::unique_ptr<SliceSink> sink) : sink_(std::move(sink)), active_(bool(sink_))
     {
-        applyPlusargs(runtimeOptions.plusargs);
-        if (opts_.path.empty())
-            return;
-        if (opts_.blockLength == 0)
-            opts_.blockLength = 64;
-        if (opts_.blockLength > 64)
-            opts_.blockLength = 64;
-        if (opts_.blockStride < opts_.blockLength)
-            opts_.blockStride = opts_.blockLength;
-        active_ = true;
     }
 
     bool active() const noexcept { return active_ && !flushed_; }
+    std::unique_ptr<SliceSink> takeSlice() noexcept { return std::move(sink_); }
 
     bool needsPreSnapshot() const noexcept
     {
         if (!active_ || flushed_)
             return false;
-        if (opts_.blocks == 0)
-            return opts_.marginalPhases > 0 && eval_ == opts_.startEval && !initialized_;
-        return nextBlock_ < opts_.blocks && eval_ == blockStart(nextBlock_) && !inBlock_;
+        return eval_ == blockStart(nextBlock_) && !inBlock_;
     }
 
     bool wantsPostSample() const noexcept
     {
         if (!active_ || flushed_)
             return false;
-        return inBlock_ || margRemaining_ > 0;
+        return inBlock_;
     }
 
     void initTables(std::span<const InputDesc> inputs, std::span<const StateDesc> states)
@@ -110,7 +117,7 @@ public:
             if (st.leafCount == 0 || st.leafBytes == 0)
                 continue;
             const std::uint64_t tot = static_cast<std::uint64_t>(st.leafCount) * st.leafBytes;
-            if (!st.isArray || tot <= opts_.maxArraySnapshotBytes) {
+            if (!st.isArray || tot <= 4096u) {
                 trackMode_[i] = 1;
                 leafOff_[i] = totalBytes;
                 totalBytes += static_cast<std::size_t>(tot);
@@ -130,23 +137,11 @@ public:
             return;
         initTables(inputs, states);
 
-        // Split the budget evenly, including any remainder. Each window starts
-        // with the block's fresh pre-eval bytes and hashes, never the last
-        // sample before a gap. Overlapping windows share each evaluation.
-        BlockRecord* blk = nullptr;
-        if (opts_.blocks == 0) {
-            margRemaining_ = opts_.marginalPhases;
-        } else {
-            const std::uint64_t budget = opts_.marginalPhases;
-            const auto begin = budget * nextBlock_ / opts_.blocks;
-            const auto end = budget * (nextBlock_ + 1) / opts_.blocks;
-            margRemaining_ = std::max(margRemaining_, static_cast<std::uint32_t>(end - begin));
-            blocks_.emplace_back();
-            blk = &blocks_.back();
-            blk->startEval = eval_;
-            blk->phases.reserve(opts_.blockLength);
-            inBlock_ = true;
-        }
+        // Each window begins with a fresh pre-eval snapshot.
+        sink_->sampling = !sink_->separateTiming;
+        block_.startEval = eval_;
+        block_.phases.reserve(sink_->blockLength);
+        inBlock_ = true;
 
         std::array<std::uint8_t, kMaxLeafBytes> buf{};
         for (std::uint32_t si = 0; si < states_.size(); ++si) {
@@ -163,18 +158,16 @@ public:
                     std::memcpy(dst, ptr, n);
                     if (n < st.leafBytes)
                         std::memset(dst + n, 0, st.leafBytes - n);
-                    if (blk) {
-                        bool nz = false;
-                        for (std::uint32_t b = 0; b < n; ++b) {
-                            if (ptr[b] != 0) { nz = true; break; }
-                        }
-                        if (nz) {
-                            LeafDelta ld;
-                            ld.stateIdx = si;
-                            ld.leafIdx = leafIdx;
-                            ld.bytes.assign(ptr, ptr + n);
-                            blk->initNz.push_back(std::move(ld));
-                        }
+                    bool nz = false;
+                    for (std::uint32_t b = 0; b < n; ++b) {
+                        if (ptr[b] != 0) { nz = true; break; }
+                    }
+                    if (nz) {
+                        LeafDelta ld;
+                        ld.stateIdx = si;
+                        ld.leafIdx = leafIdx;
+                        ld.bytes.assign(ptr, ptr + n);
+                        block_.initNz.push_back(std::move(ld));
                     }
                 });
             } else if (mode == 2) {
@@ -200,24 +193,15 @@ public:
             return;
         initTables(inputs, states);
 
-        const bool wantMarg = margRemaining_ > 0;
-        PhaseRecord* phase = nullptr;
-        if (inBlock_) {
-            auto& blk = blocks_.back();
-            blk.phases.emplace_back();
-            phase = &blk.phases.back();
-            phase->evalIdx = eval_;
-            phase->inputs.reserve(inputs_.size());
-            for (std::uint32_t ii = 0; ii < inputs_.size(); ++ii) {
-                const std::uint64_t v = readInput(ii);
-                if (v != 0)
-                    phase->inputs.emplace_back(ii, v);
-            }
-        }
-
-        if (wantMarg) {
-            --margRemaining_;
-            ++margPhasesRecorded_;
+        if (margPhasesRecorded_ == UINT32_MAX) throw std::overflow_error("Evolution counter overflow");
+        ++margPhasesRecorded_;
+        auto& phase = block_.phases.emplace_back();
+        phase.evalIdx = eval_;
+        phase.inputs.reserve(inputs_.size());
+        for (std::uint32_t ii = 0; ii < inputs_.size(); ++ii) {
+            const std::uint64_t v = readInput(ii);
+            if (v != 0)
+                phase.inputs.emplace_back(ii, v);
         }
 
         for (std::uint32_t si = 0; si < states_.size(); ++si) {
@@ -236,25 +220,21 @@ public:
                     if (std::memcmp(prev, ptr, n) != 0) {
                         anyChanged = true;
                         std::memcpy(prev, ptr, n);
-                        if (phase) {
-                            LeafDelta ld;
-                            ld.stateIdx = si;
-                            ld.leafIdx = leafIdx;
-                            ld.bytes.assign(ptr, ptr + n);
-                            phase->deltas.push_back(std::move(ld));
-                        }
+                        LeafDelta ld;
+                        ld.stateIdx = si;
+                        ld.leafIdx = leafIdx;
+                        ld.bytes.assign(ptr, ptr + n);
+                        phase.deltas.push_back(std::move(ld));
                     }
-                    if (wantMarg && !anyNz) {
+                    if (!anyNz) {
                         for (std::uint32_t b = 0; b < n; ++b) {
                             if (ptr[b] != 0) { anyNz = true; break; }
                         }
                     }
                 });
-                if (wantMarg) {
-                    if (anyChanged) ++margToggle_[si];
-                    if (anyNz) ++margNz_[si];
-                }
-            } else if (mode == 2 && wantMarg) {
+                if (anyChanged) ++margToggle_[si];
+                if (anyNz) ++margNz_[si];
+            } else if (mode == 2) {
                 std::uint64_t h = UINT64_C(14695981039346656037);
                 bool anyNz = false;
                 visitState(st, [&](std::uint32_t, const std::uint8_t* ptr, std::uint32_t bytes) {
@@ -279,14 +259,20 @@ public:
     {
         if (!active_ || flushed_)
             return;
-        if (inBlock_ && !blocks_.empty() && blocks_.back().phases.size() >= opts_.blockLength) {
+        if (inBlock_ && block_.phases.size() >= sink_->blockLength) {
             inBlock_ = false;
-            ++nextBlock_;
+            drain();
         }
         ++eval_;
-        const bool blocksDone = (nextBlock_ >= opts_.blocks);
-        if (blocksDone && margRemaining_ == 0 && (initialized_ || opts_.marginalPhases == 0))
+        if (sink_->separateTiming && eval_ >= sink_->startEval) {
+            // Allow the workers to warm up after walking the state arrays.
+            const auto offset = (eval_ - sink_->startEval) % sink_->blockStride;
+            sink_->sampling = offset >= sink_->blockLength + SliceSink::timingWarmup;
+        }
+        if (sink_ && sink_->length && eval_ >= sink_->startEval && eval_ - sink_->startEval >= sink_->length) {
             flush();
+            return;
+        }
     }
 
     void flush()
@@ -294,13 +280,29 @@ public:
         if (!active_ || flushed_)
             return;
         flushed_ = true;
-        if (!initialized_ || (blocks_.empty() && margPhasesRecorded_ == 0))
+        sink_->sampling = false;
+        if (!margPhasesRecorded_)
             return;
 
-        std::ofstream out(opts_.path, std::ios::binary | std::ios::trunc);
-        if (!out)
-            throw std::runtime_error("Failed to open GrhSrc02 output file: " + opts_.path);
+        if (!block_.phases.empty()) drain();
+        sink_->finish(inputs_, states_, trackMode_, margToggle_, margNz_, margPhasesRecorded_, eval_);
+    }
 
+private:
+    void drain()
+    {
+        sink_->sampling = false;
+        std::ostringstream out(std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        writeRecords(out);
+        sink_->append(nextBlock_, block_.startEval, block_.phases.size(), out.view());
+        block_.initNz.clear();
+        block_.phases.clear();
+        ++nextBlock_;
+    }
+
+    void writeRecords(std::ostream& out)
+    {
         const auto writeVal = [&](const auto& v) {
             out.write(reinterpret_cast<const char*>(&v), static_cast<std::streamsize>(sizeof(v)));
         };
@@ -310,120 +312,48 @@ public:
                       static_cast<std::streamsize>(count * sizeof(*ptr)));
         };
 
-        out.write("GrhSrc02", 8);
-        std::uint32_t validBlocks = 0;
-        for (const auto& blk : blocks_)
-            if (!blk.phases.empty()) ++validBlocks;
-
-        const std::array<std::uint32_t, 6> hdr{
-            static_cast<std::uint32_t>(states_.size()),
-            static_cast<std::uint32_t>(inputs_.size()),
-            validBlocks,
-            0u,
-            margPhasesRecorded_,
-            0u,
+        const std::array<std::uint64_t, 3> bhdr{
+            block_.startEval, static_cast<std::uint64_t>(block_.phases.size()), 0ULL
         };
-        writeSpan(hdr.data(), hdr.size());
-
-        for (const auto& in : inputs_) {
-            const std::uint32_t len = static_cast<std::uint32_t>(std::strlen(in.name));
-            const std::array<std::uint32_t, 2> meta{len, in.width};
-            writeSpan(meta.data(), meta.size());
-            if (len > 0) out.write(in.name, static_cast<std::streamsize>(len));
-        }
-
-        for (const auto& st : states_) {
-            const std::uint32_t len = static_cast<std::uint32_t>(std::strlen(st.name));
-            const std::array<std::uint32_t, 5> meta{
-                len, st.width, st.leafCount, st.leafBytes, static_cast<std::uint32_t>(st.isArray)
+        writeSpan(bhdr.data(), bhdr.size());
+        const std::uint32_t nzCnt = static_cast<std::uint32_t>(block_.initNz.size());
+        writeVal(nzCnt);
+        for (const auto& rec : block_.initNz) {
+            const std::array<std::uint32_t, 3> rh{
+                rec.stateIdx, rec.leafIdx, static_cast<std::uint32_t>(rec.bytes.size())
             };
-            writeSpan(meta.data(), meta.size());
-            if (len > 0) out.write(st.name, static_cast<std::streamsize>(len));
+            writeSpan(rh.data(), rh.size());
+            writeSpan(rec.bytes.data(), rec.bytes.size());
         }
-
-        writeSpan(margToggle_.data(), margToggle_.size());
-        writeSpan(margNz_.data(), margNz_.size());
-
-        for (const auto& blk : blocks_) {
-            if (blk.phases.empty())
-                continue;
-            const std::array<std::uint64_t, 3> bhdr{
-                blk.startEval, static_cast<std::uint64_t>(blk.phases.size()), 0ULL
-            };
-            writeSpan(bhdr.data(), bhdr.size());
-            const std::uint32_t nzCnt = static_cast<std::uint32_t>(blk.initNz.size());
-            writeVal(nzCnt);
-            for (const auto& rec : blk.initNz) {
-                const std::array<std::uint32_t, 3> rh{
+        for (const auto& pr : block_.phases) {
+            writeVal(pr.evalIdx);
+            const std::uint32_t piCnt = static_cast<std::uint32_t>(pr.inputs.size());
+            writeVal(piCnt);
+            for (const auto& [idx, val] : pr.inputs) {
+                writeVal(idx);
+                writeVal(val);
+            }
+            const std::uint32_t dCnt = static_cast<std::uint32_t>(pr.deltas.size());
+            writeVal(dCnt);
+            for (const auto& rec : pr.deltas) {
+                const std::array<std::uint32_t, 3> dh{
                     rec.stateIdx, rec.leafIdx, static_cast<std::uint32_t>(rec.bytes.size())
                 };
-                writeSpan(rh.data(), rh.size());
+                writeSpan(dh.data(), dh.size());
                 writeSpan(rec.bytes.data(), rec.bytes.size());
             }
-            for (const auto& pr : blk.phases) {
-                writeVal(pr.evalIdx);
-                const std::uint32_t piCnt = static_cast<std::uint32_t>(pr.inputs.size());
-                writeVal(piCnt);
-                for (const auto& [idx, val] : pr.inputs) {
-                    writeVal(idx);
-                    writeVal(val);
-                }
-                const std::uint32_t dCnt = static_cast<std::uint32_t>(pr.deltas.size());
-                writeVal(dCnt);
-                for (const auto& rec : pr.deltas) {
-                    const std::array<std::uint32_t, 3> dh{
-                        rec.stateIdx, rec.leafIdx, static_cast<std::uint32_t>(rec.bytes.size())
-                    };
-                    writeSpan(dh.data(), dh.size());
-                    writeSpan(rec.bytes.data(), rec.bytes.size());
-                }
-            }
         }
-        out.flush();
-        if (!out)
-            throw std::runtime_error("Failed while writing GrhSrc02 file: " + opts_.path);
     }
 
-private:
     std::uint64_t blockStart(std::uint32_t idx) const noexcept
     {
-        return opts_.startEval + static_cast<std::uint64_t>(idx) * opts_.blockStride;
+        return sink_->startEval + static_cast<std::uint64_t>(idx) * sink_->blockStride;
     }
 
-    static bool parseU64(std::string_view sv, std::uint64_t& out) noexcept
-    {
-        if (sv.empty()) return false;
-        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
-        return ec == std::errc{} && ptr == sv.data() + sv.size();
-    }
-
-    void applyPlusargs(const std::vector<std::string>& plusargs)
-    {
-        for (const auto& raw : plusargs) {
-            std::string_view sv = raw;
-            if (!sv.empty() && sv.front() == '+') sv.remove_prefix(1);
-            std::uint64_t val = 0;
-            if (sv.starts_with("grhsim-state-trace=")) {
-                opts_.path = std::string(sv.substr(19));
-            } else if (sv.starts_with("grhsim-state-trace-start=") && parseU64(sv.substr(25), val)) {
-                opts_.startEval = val;
-            } else if (sv.starts_with("grhsim-state-trace-blocks=") && parseU64(sv.substr(26), val)) {
-                opts_.blocks = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 4096));
-            } else if (sv.starts_with("grhsim-state-trace-length=") && parseU64(sv.substr(26), val) && val > 0) {
-                opts_.blockLength = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 64));
-            } else if (sv.starts_with("grhsim-state-trace-stride=") && parseU64(sv.substr(26), val) && val > 0) {
-                opts_.blockStride = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 10'000'000));
-            } else if (sv.starts_with("grhsim-state-trace-marginals=") && parseU64(sv.substr(29), val)) {
-                opts_.marginalPhases = static_cast<std::uint32_t>(std::min<std::uint64_t>(val, 10'000'000));
-            }
-        }
-    }
-
-    grh_runtime::StateTraceOptions opts_{};
+    std::unique_ptr<SliceSink> sink_;
     bool active_ = false;
     bool initialized_ = false;
     bool flushed_ = false;
-    std::uint32_t margRemaining_ = 0;
     bool inBlock_ = false;
     std::uint64_t eval_ = 0;
     std::uint32_t nextBlock_ = 0;
@@ -436,7 +366,7 @@ private:
     std::vector<std::uint64_t> prevHashes_;
     std::vector<std::uint32_t> margToggle_;
     std::vector<std::uint32_t> margNz_;
-    std::vector<BlockRecord> blocks_;
+    BlockRecord block_;
 };
 
 template<class T>
@@ -480,7 +410,7 @@ void visitCell(const T& cell, std::uint32_t width, Fn&& fn)
     }
 }
 
-} // namespace grh_state_trace
+} // namespace grh_evolution
 )cpp";
 
 } // namespace wolvrix::lib::transform::emit
